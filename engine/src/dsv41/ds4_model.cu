@@ -5094,8 +5094,10 @@ struct Model::Impl {
         // read, and how well the profile guesses depends on the PC's history and the prompt: V100, 64 tokens - 376
         // of 921 likely ones unpicked, 7 GB of 84 read for nothing; Radeon 8065S, 128 and 512 tokens - 44 of 945 and
         // 21 of 1568, the early reads 9-12% faster there)
-        static const double waste = std::getenv("DS4_SPEC_WASTE") ? std::atof(std::getenv("DS4_SPEC_WASTE")) : 0.2;
-        const bool early = c.it_spec < 2u * (uint64_t) c.ring_n || (double) c.it_spec_unused <= waste * (double) c.it_spec;
+        static const double waste = std::getenv("DS4_SPEC_WASTE") ? std::atof(std::getenv("DS4_SPEC_WASTE")) : 0.35;
+        static const uint64_t spec_warm = std::getenv("DS4_SPEC_WARM") ? (uint64_t) std::max(0, std::atoi(std::getenv("DS4_SPEC_WARM"))) : 512u;
+        const uint64_t warm_n = std::max<uint64_t>(spec_warm, 2u * (uint64_t) c.ring_n);
+        const bool early = c.it_spec < warm_n || (double) c.it_spec_unused <= waste * (double) c.it_spec;
         for (int e : l.host_list) {
             if (!early) break;
             const double p = sum > 0 ? pr[e] / sum : 0.0;
