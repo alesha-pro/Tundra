@@ -13621,22 +13621,30 @@ struct Model::Impl {
             if (di < chunks.size() && chunks[di] != nullptr && chunks[di]->cs != nullptr) cudaStreamSynchronize(chunks[di]->cs);
         }
         std::vector<char> restored_dev(devs.size(), 0);
+        std::vector<size_t> bak_len(devs.size(), 0);
+        const double tr_all = now_ms();
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             if (d.tail_bak != nullptr && d.tail_bak_len > 0) {
-                const double tr = now_ms();
                 cudaSetDevice(d.id);
-                if (cudaMemcpyAsync(d.tail + d.tail_bak_b0, d.tail_bak, d.tail_bak_len, cudaMemcpyHostToDevice, d.st) == cudaSuccess &&
-                    cudaStreamSynchronize(d.st) == cudaSuccess) {
-                    restored_dev[di] = 1;
-                    lent_ms += now_ms() - tr;
-                    if (o.verbose)
-                        std::fprintf(stderr, "ds4: the prompt path's room handed back from RAM backup: %.2f GB restored to CUDA%d in %.0f ms\n",
-                                     d.tail_bak_len / 1e9, d.id, now_ms() - tr);
+                if (cudaMemcpyAsync(d.tail + d.tail_bak_b0, d.tail_bak, d.tail_bak_len, cudaMemcpyHostToDevice, d.st) == cudaSuccess) {
+                    bak_len[di] = d.tail_bak_len;
                 }
                 d.tail_bak_len = 0;
             }
         }
+        for (size_t di = 0; di < devs.size(); ++di) {
+            if (bak_len[di] == 0) continue;
+            Dev& d = devs[di];
+            cudaSetDevice(d.id);
+            if (cudaStreamSynchronize(d.st) == cudaSuccess) {
+                restored_dev[di] = 1;
+                if (o.verbose)
+                    std::fprintf(stderr, "ds4: the prompt path's room handed back from RAM backup: %.2f GB restored to CUDA%d in %.0f ms\n",
+                                 bak_len[di] / 1e9, d.id, now_ms() - tr_all);
+            }
+        }
+        lent_ms += now_ms() - tr_all;
         struct Job {
             int layer, e;
         };
