@@ -12510,10 +12510,6 @@ struct Model::Impl {
             ar.win = g.win;
             ar.R = l.ratio;
             ar.kcap = g.ix_topk;
-            sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
-                        na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, 0, &d.attn_scr);   // (a short last slab)
-            prof_mark(d, 9);
-            if (a0 == 0 && na == T) dump_sub(d, "o", l.il, p0, T, c.o, (size_t) T * HQ * 4);
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) (p0 + a0);
@@ -12521,9 +12517,20 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             fo.quant = 1;
-            finish(c.o, na * NHL, HD, HD, fo, s);
-            if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
-            x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
+            Finish fo_f16 = fo;
+            fo_f16.dst = c.o16;
+            fo_f16.dst_stride = HD;
+            bool o_fused = false;
+            sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
+                        na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, 0, &d.attn_scr,
+                        dump_l == nullptr ? &fo_f16 : nullptr, &o_fused);
+            prof_mark(d, 9);
+            if (!o_fused) {
+                if (a0 == 0 && na == T) dump_sub(d, "o", l.il, p0, T, c.o, (size_t) T * HQ * 4);
+                finish(c.o, na * NHL, HD, HD, fo, s);
+                if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
+                x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
+            }
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi) {
                 if (wo_a_16[gi] != nullptr) {
