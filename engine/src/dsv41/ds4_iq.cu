@@ -1543,11 +1543,11 @@ const IqArchTune& iq_arch_tune() {
             t.cta_per_sm_cap = 0;
             t.light_max_rows = 16;
         } else if (sm == 86 || sm == 87) {
-            // Ampere consumer (RTX 3090 / 3060): 6 MB L2, 100 KB SMEM
+            // Ampere consumer (RTX 3090 / 3060): 6 MB L2, 100 KB SMEM; fat_rows=64 verified on RTX 3090 (DS4_FAT_ROWS=0 disables)
             t.use_tc = allow_tc;
             t.wmma_dense = false;
             t.fp32_dense = false;
-            t.fat_rows_def = 0;
+            t.fat_rows_def = 64;
             t.cta_per_sm_cap = 0;
             t.light_max_rows = 16;
         } else if (sm == 80) {

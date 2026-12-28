@@ -4431,6 +4431,8 @@ struct Model::Impl {
                 // one rule (ds4_experts_rule.hpp: attn_slab_rows): the chunk's whole slab (<= 1024 rows) where the cards hold half the
                 // experts or more (4 x R9700, +9% prompt), up to 2048 rows where the VRAM is spare, the base otherwise
                 c.A = strata::ds4::attn_slab_rows(env, chunk, base, spare, bpr, rdna4() ? share : 0.0, defaults_026());
+                static const bool wcache_slab = std::getenv("DS4_ATTN_W_CACHE") == nullptr || std::atoi(std::getenv("DS4_ATTN_W_CACHE")) != 0;
+                if (env < 0 && wcache_slab && c.A < 1024) c.A = std::min(chunk, 1024);
                 if (env < 0 && c.A > base) {
                     slab_auto_grew_ = true;
                     if (di == 0 && o.verbose) {
@@ -9530,7 +9532,7 @@ struct Model::Impl {
     // back about 5 s (the plan's own table: prompt + 256 tokens, 27.2 s at 6,000 ms, 23.9 s at 800, 23.4 s at 0).
     void cache_settle() {
         if (!o.expert_cache || cache_ths.empty()) return;
-        static const double budget = env_f("DS4_SETTLE_MS", 800.0f);
+        static const double budget = env_f("DS4_SETTLE_MS", 0.0f);
         if (budget <= 0.0) return;
         const double t0 = now_ms();
         const int64_t s0 = st.swaps;
