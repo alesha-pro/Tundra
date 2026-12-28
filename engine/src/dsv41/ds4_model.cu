@@ -12981,8 +12981,12 @@ struct Model::Impl {
             for (int t : run.T) run_n += t;
             c.buffered = run_n <= buf_max;
             if (!c.fl_layers.empty()) {
-                flow_spec(c, 0, c.fl_layers[0], run.T[0]);
-                if (!flow_pump(c, err)) return false;
+                const int il0 = c.fl_layers[0];
+                const int k0 = (c.fl_yoco >= 0 && il0 >= c.fl_yoco) ? c.fl_cut_k : 0;
+                if (k0 < (int) run.T.size()) {
+                    flow_spec(c, k0, il0, fl_rows(c, k0, il0));
+                    if (!flow_pump(c, err)) return false;
+                }
             }
             if (c.lm) return run_dev_layers(di, run, err);
         }
@@ -13058,14 +13062,14 @@ struct Model::Impl {
             run.snaps(p0, T, wp);
             bool started = false;
             std::vector<char> got(srcs.size(), 0);
-            for (int il = 0; il < g.nl && run.runs(k, il); ++il) {
+            for (int il = 0; il < g.nl; ++il) {
                 if (halt_now()) return halt_end(di, err);   // (one GPU: after the layer it is on)
                 Layer& L0 = L[(size_t) il];
                 int mi = -1;
                 for (int m = 0; m < L0.nm; ++m)
                     if (member(L0, m).dev == di) mi = m;
                 if (mi < 0) continue;
-                if (!started) {   // the chunk's input: its embedding rows, or the previous group's hand-off
+                if (!started && run.runs(k, il)) {   // the chunk's input: its embedding rows, or the previous group's hand-off
                     started = true;
                     if (il == 0) {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
@@ -13125,12 +13129,13 @@ struct Model::Impl {
                                              (size_t) nr, cudaMemcpyDeviceToHost, s));
                     }
                 }
+                if (!run.runs(k, il)) continue;   // (skipped early chunk past yoco: sources already received above)
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
-                if (last && mi == 0 && il + 1 < g.nl) {   // the hand-off, once the next group took the chunk before last
+                if (last && mi == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {   // hand-off only when next group runs chunk k
                     const int nnext = L[(size_t) il + 1].nm;
-                    if (k >= 2) {
+                    if (k >= 2 && run.runs(k - 2, il + 1)) {
                         for (int m = 0; m < nnext; ++m)
                             host_wait_at_least(c.hand_ack + ((size_t) slot * 8 + m) * 32, wp.win - 2);
                         wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
@@ -13815,9 +13820,12 @@ struct Model::Impl {
         for (int il = 0; il < g.nl && yl < 0; ++il)
             if (g.ratios[(size_t) il] == 1) yl = il;
         if (yl <= 0 || !L[(size_t) yl].kv_src) return -1;
+        static const bool multi = std::getenv("DS4_YOCO_MULTI") == nullptr || std::atoi(std::getenv("DS4_YOCO_MULTI")) != 0;
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
-            if (l.nm != 1 || l.dev != L[0].dev) return -1;
+            if (l.nm != 1) return -1;
+            if (!multi && l.dev != L[0].dev) return -1;
+            if (multi && il >= yl && l.eg >= 0) return -1;
             if (il > yl && (g.ratios[(size_t) il] != 1 || l.kv_src)) return -1;
         }
         return yl;
@@ -13863,20 +13871,61 @@ struct Model::Impl {
         int skip = std::min(n - 1, n + after - keep);   // (at least the last row through every layer)
         if (inner != nullptr && !inner->empty()) skip = std::min(skip, (int) (inner->front().first - pos) - keep);
         const int a = yl > 0 && skip >= kYocoMin ? skip : 0;
-        const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
+        Run run;
+        int per = 0;
+        auto push_chunk = [&](int x, int w) {
+            run.p0.push_back(pos + x);
+            run.T.push_back(w);
+            run.seq.push_back(++win_seq);
+            per = std::max(per, w);
+        };
+        auto part_range = [&](int a0, int a1) {
+            if (a1 <= a0) return;
+            const int nc_r = (a1 - a0 + chunk - 1) / chunk;
+            const int w = (a1 - a0 + nc_r - 1) / nc_r;
+            for (int x = a0; x < a1; x += w) push_chunk(x, std::min(w, a1 - x));
+        };
+        static const bool ramp_on = [] {
+            const char* e = std::getenv("DS4_CHUNK_RAMP");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        auto part_with_ramp = [&](int a0, int a1) {
+            const int len = a1 - a0;
+            if (ramp_on && devs.size() >= 2 && chunk >= 4096 && len > 2 * chunk) {
+                const int w0 = std::max(1024, (chunk / 4) / 64 * 64);
+                const int w1 = std::max(1024, (3 * chunk / 4) / 64 * 64);
+                if (w0 + w1 < len) {
+                    push_chunk(a0, w0);
+                    push_chunk(a0 + w0, w1);
+                    part_range(a0 + w0 + w1, a1);
+                    return;
+                }
+            }
+            part_range(a0, a1);
+        };
+        if (devs.size() > 1 && a > 0) {
+            // Exact YOCO split on multi-GPU: [0, a) in KV-only chunks, then [a, n) in kept chunk(s) with cut_r = 0
+            part_with_ramp(0, a);
+            run.yoco = yl;
+            run.cut_k = (int) run.T.size();
+            run.cut_r = 0;
+            part_range(a, n);
+        } else {
+            part_with_ramp(0, n);
+            if (a > 0) {
+                run.yoco = yl;
+                int acc = 0, ck = 0;
+                while (ck < (int) run.T.size() && acc + run.T[(size_t) ck] <= a) {
+                    acc += run.T[(size_t) ck];
+                    ++ck;
+                }
+                run.cut_k = ck;
+                run.cut_r = a - acc;
+            }
+        }
+        const int nc = (int) run.T.size();
         if (std::getenv("DS4_CHUNK_LOG") != nullptr) std::fprintf(stderr, "forward_chunks n %d nc %d per %d yoco %d keep %d skip_rows %d (after %d, first point at row %d)\n", n, nc, per, yl, keep, a,
                                                        after, inner != nullptr && !inner->empty() ? (int) (inner->front().first - pos) : -1);
-        Run run;
-        for (int x = 0; x < n; x += per) {
-            run.p0.push_back(pos + x);
-            run.T.push_back(std::min(per, n - x));
-            run.seq.push_back(++win_seq);
-        }
-        if (a > 0) {
-            run.yoco = yl;
-            run.cut_k = a / per;
-            run.cut_r = a - run.cut_k * per;
-        }
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
         for (int t = 0; t < n; ++t) {
