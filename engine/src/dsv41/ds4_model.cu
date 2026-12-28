@@ -5126,7 +5126,7 @@ struct Model::Impl {
             // (the hand-offs between groups: none where one group holds every layer - a chunk's h alone is 80 KB a row)
             const bool hands = d.mi == 0 && groups.size() > 1;
             for (int sl = 0; sl < 2; ++sl) {
-                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 32, err))) return false;
+                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 128, err))) return false;
                 if (has_first && !halloc(c.emb_host[sl], C * D, err)) return false;
                 if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (eg_rb + ehd / 32), err)) return false;
                 CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
@@ -6511,7 +6511,7 @@ struct Model::Impl {
             }
             // Keep DSpark's MXFP4 experts in VRAM when >=60% of main experts fit (e.g. PRO 6000 96 GB / GB10 UMA / M5 Max UMA).
             // On tight or <60%-fit CUDA cards (32 GB 5090, 24 GB 4090/3090, 16 GB 5070 Ti/5060 Ti, 12 GB 3060) and single
-            // discrete AMD HIP GPUs <= 33 GiB (R9700 32 GB, RX 7900 XT 20 GB, RX 6700 XT 12 GB — NOT UMA Strix Halo),
+            // discrete AMD HIP GPUs <= 33 GiB (R9700 32 GB, RX 7900 XT 20 GB, RX 6700 XT 12 GB - NOT UMA Strix Halo),
             // keep DSpark's 6.72 GB experts on CPU/RAM so the 40-layer main trunk keeps 100% of VRAM.
             // Override with DS4_DSPARK_VRAM=0|1 or DS4_DSPARK_VRAM_EXP=1.
             const char* dv_env = std::getenv("DS4_DSPARK_VRAM");
@@ -14022,8 +14022,27 @@ struct Model::Impl {
                         init_pre(c.pre, T, s);
                     } else {
                         Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
-                        host_wait_at_least(a.hand_flag[slot], wp.win);
-                        xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
+                        static const bool hand_pipe = std::getenv("DS4_HAND_PIPE") != nullptr && std::atoi(std::getenv("DS4_HAND_PIPE")) != 0;
+                        if (hand_pipe && L0.nm == 1 && L[(size_t) il - 1].nm == 1 && T >= 256) {
+                            const size_t hr = (size_t) g.hc * g.dim * 4, pr = 8 * 4, kr = (size_t) topk_stride() * 4,
+                                         cr = (size_t) cand_stride() * 4;
+                            const size_t nh = (size_t) T * hr, np = (size_t) T * pr, nk_b = (size_t) T * kr;
+                            const uint8_t* hbase = a.hand[slot];
+                            for (int seg = 0; seg < 4; ++seg) {
+                                host_wait_at_least(a.hand_flag[slot] + (size_t) seg * 32, wp.win);
+                                const int s0 = (int) ((int64_t) seg * T / 4);
+                                const int s1 = (int) ((int64_t) (seg + 1) * T / 4);
+                                const int sn = s1 - s0;
+                                if (sn <= 0) continue;
+                                CK(cudaMemcpyAsync((uint8_t*) c.h + (size_t) s0 * hr, hbase + (size_t) s0 * hr, (size_t) sn * hr, cudaMemcpyHostToDevice, s));
+                                CK(cudaMemcpyAsync((uint8_t*) c.pre + (size_t) s0 * pr, hbase + nh + (size_t) s0 * pr, (size_t) sn * pr, cudaMemcpyHostToDevice, s));
+                                CK(cudaMemcpyAsync((uint8_t*) c.topk + (size_t) s0 * kr, hbase + nh + np + (size_t) s0 * kr, (size_t) sn * kr, cudaMemcpyHostToDevice, s));
+                                CK(cudaMemcpyAsync((uint8_t*) c.cand + (size_t) s0 * cr, hbase + nh + np + nk_b + (size_t) s0 * cr, (size_t) sn * cr, cudaMemcpyHostToDevice, s));
+                            }
+                        } else {
+                            host_wait_at_least(a.hand_flag[slot], wp.win);
+                            xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
+                        }
                         set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
                     }
                 }
@@ -14073,7 +14092,27 @@ struct Model::Impl {
                             host_wait_at_least(c.hand_ack + ((size_t) slot * 8 + m) * 32, wp.win - 2);
                         wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
                     }
-                    xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
+                    static const bool hand_pipe_tx = std::getenv("DS4_HAND_PIPE") != nullptr && std::atoi(std::getenv("DS4_HAND_PIPE")) != 0;
+                    if (hand_pipe_tx && L0.nm == 1 && L[(size_t) il + 1].nm == 1 && T >= 256) {
+                        const size_t hr = (size_t) g.hc * g.dim * 4, pr = 8 * 4, kr = (size_t) topk_stride() * 4,
+                                     cr = (size_t) cand_stride() * 4;
+                        const size_t nh = (size_t) T * hr, np = (size_t) T * pr, nk_b = (size_t) T * kr;
+                        uint8_t* hbase = c.hand[slot];
+                        for (int seg = 0; seg < 4; ++seg) {
+                            const int s0 = (int) ((int64_t) seg * T / 4);
+                            const int s1 = (int) ((int64_t) (seg + 1) * T / 4);
+                            const int sn = s1 - s0;
+                            if (sn > 0) {
+                                CK(cudaMemcpyAsync(hbase + (size_t) s0 * hr, (const uint8_t*) c.h + (size_t) s0 * hr, (size_t) sn * hr, cudaMemcpyDeviceToHost, s));
+                                CK(cudaMemcpyAsync(hbase + nh + (size_t) s0 * pr, (const uint8_t*) c.pre + (size_t) s0 * pr, (size_t) sn * pr, cudaMemcpyDeviceToHost, s));
+                                CK(cudaMemcpyAsync(hbase + nh + np + (size_t) s0 * kr, (const uint8_t*) c.topk + (size_t) s0 * kr, (size_t) sn * kr, cudaMemcpyDeviceToHost, s));
+                                CK(cudaMemcpyAsync(hbase + nh + np + nk_b + (size_t) s0 * cr, (const uint8_t*) c.cand + (size_t) s0 * cr, (size_t) sn * cr, cudaMemcpyDeviceToHost, s));
+                            }
+                            set_flag(c.hand_flag[slot] + (size_t) seg * 32, wp.win, s);
+                        }
+                    } else {
+                        xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
+                    }
                 }
             }
             if (di == head_dev && (size_t) k < chunk_done.size()) {
