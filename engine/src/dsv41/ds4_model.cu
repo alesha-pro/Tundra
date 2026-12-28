@@ -4599,6 +4599,17 @@ struct Model::Impl {
         }
         return true;
     }
+    bool gemm_cached(Dev& d, Chunk& c, const uint16_t* w16, int k, int n, const uint16_t* x16, int ldx, int rows,
+                     float* y, int ldy, float beta, std::string& err) {
+        if (rows <= 0) return true;
+#if !defined(STRATA_USE_HIP)
+        if (gg::iq::use_wmma_dense_gemm() && rows >= 32 &&
+            gg::iq::gemm_f16_f32_wmma(w16, k, x16, ldx, y, ldy, rows, n, k, beta, d.st))
+            return true;
+#endif
+        const float one = 1.0f;
+        return gemm_f16_ex(c, n, rows, k, one, w16, k, x16, ldx, beta, y, ldy, err);
+    }
     // ---- the busy experts (run_set): an expert of many rows as FP16 GEMMs.  The tiles decode its weights again for
     // every 64 of its rows (a prompt's chunk gives a popular expert hundreds); decoded once, to the FP16 values the tiles
     // multiply (iq::f16_rows), the library's GEMM takes them at its own speed.  DS4_FAT_ROWS=N (default: per-arch
@@ -12341,11 +12352,26 @@ struct Model::Impl {
                         ? index_slab(c.AI, ss, (p0 + (long long)T) / R + 1,
                                      l.uses_cand ? (long long)g.cand_topk * g.cand_blk : 0)
                         : IndexSlab{c.AI, ss};
+                    static const bool attn_w_cache_ix = [] {
+                        const char* e = std::getenv("DS4_ATTN_W_CACHE");
+                        return e == nullptr || std::atoi(e) != 0;
+                    }();
+                    const uint16_t* iwqb_16 = nullptr;
+                    if (attn_w_cache_ix && T > slab.rows && c.w16 != nullptr && l.i_wq_b.k > 0 && l.i_wq_b.n > 0 &&
+                        (size_t) l.i_wq_b.k * (size_t) l.i_wq_b.n <= c.w16_elems) {
+                        if (l.i_wq_b.fmt != 0) gg::rows(l.i_wq_b, c.w16, false, s);
+                        else x3::reconstruct_rows(l.i_wq_b, c.w16, false, s);
+                        iwqb_16 = c.w16;
+                    }
                     for (int a0 = 0; a0 < T; a0 += slab.rows) {
                         const int na = std::min(slab.rows, T - a0);
                         const int64_t pa = p0 + a0;
-                        if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq,
-                                  g.ix_heads * g.ix_hd, 0.0f, err))
+                        if (iwqb_16 != nullptr) {
+                            if (!gemm_cached(d, c, iwqb_16, l.i_wq_b.k, l.i_wq_b.n, c.qr16 + (size_t) a0 * g.q_lora,
+                                             g.q_lora, na, c.iq, g.ix_heads * g.ix_hd, 0.0f, err))
+                                return false;
+                        } else if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq,
+                                         g.ix_heads * g.ix_hd, 0.0f, err))
                             return false;
                         Finish fi;
                         fi.rd = g.rd;
@@ -12425,9 +12451,48 @@ struct Model::Impl {
         prof_mark(d, 7);
         // the attention in slabs: q, the sparse attention, wo_a, wo_b (this member's share) into acc
         if (NHL == 0) CK(cudaMemsetAsync(c.acc, 0, (size_t) T * D * sizeof(*c.acc), s));   // (no heads)
+        // DS4_ATTN_W_CACHE (default 1): reconstruct wq_b, wo_a[0..OG-1], wo_b to FP16 once per layer in the MoE
+        // buffers (c.y, c.sg, c.su — unused during attention) instead of re-dequantizing on every attention slab.
+        static const bool attn_w_cache = [] {
+            const char* e = std::getenv("DS4_ATTN_W_CACHE");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        uint16_t* wq_b_16 = nullptr;
+        uint16_t* wo_a_16[16] = {};
+        uint16_t* wo_b_16 = nullptr;
+        if (attn_w_cache && NHL > 0 && T > c.A && OG <= 16) {
+            struct Pool { uint8_t* p; size_t cap, off; };
+            Pool pools[3] = {
+                {reinterpret_cast<uint8_t*>(c.y),  c.y  ? (size_t) c.C * (size_t) D  * sizeof(float) : 0, 0},
+                {reinterpret_cast<uint8_t*>(c.sg), c.sg ? (size_t) c.C * (size_t) FF * sizeof(float) : 0, 0},
+                {reinterpret_cast<uint8_t*>(c.su), c.su ? (size_t) c.C * (size_t) FF * sizeof(float) : 0, 0},
+            };
+            auto cache_mat = [&](const x3::Mat& m) -> uint16_t* {
+                if (m.k <= 0 || m.n <= 0) return nullptr;
+                const size_t bytes = align256((size_t) m.k * (size_t) m.n * 2);
+                for (Pool& pl : pools) {
+                    if (pl.p != nullptr && pl.off + bytes <= pl.cap) {
+                        uint16_t* dst = reinterpret_cast<uint16_t*>(pl.p + pl.off);
+                        pl.off += bytes;
+                        if (m.fmt != 0) gg::rows(m, dst, false, s);
+                        else x3::reconstruct_rows(m, dst, false, s);
+                        return dst;
+                    }
+                }
+                return nullptr;
+            };
+            wq_b_16 = cache_mat(l.wq_b);
+            for (int gi = 0; gi < OG; ++gi) wo_a_16[gi] = cache_mat(l.wo_a[gi]);
+            wo_b_16 = cache_mat(l.wo_b);
+        }
         for (int a0 = 0; a0 < T && NHL > 0; a0 += c.A) {
             const int na = std::min(c.A, T - a0);
-            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+            if (wq_b_16 != nullptr) {
+                if (!gemm_cached(d, c, wq_b_16, l.wq_b.k, l.wq_b.n, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q,
+                                 HQ, 0.0f, err))
+                    return false;
+            } else if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err))
+                return false;
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) (p0 + a0);
@@ -12458,12 +12523,22 @@ struct Model::Impl {
             if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
             x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
             const int per = HQ / OG;
-            for (int gi = 0; gi < OG; ++gi)
-                if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
-                          OG * g.o_lora, 0.0f, err))
+            for (int gi = 0; gi < OG; ++gi) {
+                if (wo_a_16[gi] != nullptr) {
+                    if (!gemm_cached(d, c, wo_a_16[gi], l.wo_a[gi].k, l.wo_a[gi].n, c.o16 + (size_t) gi * per, HQ, na,
+                                     c.oa + (size_t) gi * g.o_lora, OG * g.o_lora, 0.0f, err))
+                        return false;
+                } else if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
+                                 OG * g.o_lora, 0.0f, err))
                     return false;
+            }
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
-            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            if (wo_b_16 != nullptr) {
+                if (!gemm_cached(d, c, wo_b_16, l.wo_b.k, l.wo_b.n, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D,
+                                 D, 0.0f, err))
+                    return false;
+            } else if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err))
+                return false;
             if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
