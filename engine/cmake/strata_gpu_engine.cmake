@@ -148,7 +148,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                                   COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c")
     endif()
   endif()
-  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact strata_fitq)
   if(STRATA_ENABLE_CUDA AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
     set(STRATA_HAVE_HC_BIGBLK ON)
     target_sources(strata_kernels PRIVATE ../downstream/pr_harvest/hc_q8_bigblk.cu)
@@ -380,7 +380,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
+    src/core/expert_cache.cpp src/core/fitq_loader.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp
     src/core/cpu_moe_pool.cpp)

@@ -6,6 +6,7 @@
 #include <string>
 #include <utility>
 
+#include "strata/artifact/fitq_probe.hpp"
 #include "tundra/core/adapter_registry.hpp"
 #include "tundra/core/cli_parser.hpp"
 
@@ -149,11 +150,20 @@ std::optional<std::string> read_gguf_architecture(std::string_view path) {
     return std::nullopt;
 }
 
+std::optional<std::string> read_fitq_architecture(std::string_view path) {
+    strata::artifact::fitq::FitqProbeResult probe;
+    if (!strata::artifact::fitq::probe_fitq_path(path, probe) || !probe.is_fitq || probe.model_type.empty()) {
+        return std::nullopt;
+    }
+    return probe.model_type;
+}
+
 SessionRoute route_session(const ExecutionConfig& requested, std::string_view family_hint,
                            const AdapterRegistry& registry) {
     SessionRoute route;
     prepare(route, requested);
     if (const auto arch = read_gguf_architecture(route.config.model_path)) route.gguf_arch = *arch;
+    else if (const auto farch = read_fitq_architecture(route.config.model_path)) route.gguf_arch = *farch;
 
     if (!family_hint.empty()) {
         route.adapter = registry.find_by_family(family_hint);
@@ -193,6 +203,7 @@ SessionRoute route_session(const ExecutionConfig& requested, IModelAdapter& adap
     SessionRoute route;
     prepare(route, requested);
     if (const auto arch = read_gguf_architecture(route.config.model_path)) route.gguf_arch = *arch;
+    else if (const auto farch = read_fitq_architecture(route.config.model_path)) route.gguf_arch = *farch;
     route.adapter = &adapter;
     settle(route);
     return route;

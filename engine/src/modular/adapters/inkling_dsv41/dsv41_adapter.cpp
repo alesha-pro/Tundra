@@ -20,7 +20,7 @@ ModelCapabilities DeepSeekV41Adapter::capabilities() const noexcept {
 }
 
 bool DeepSeekV41Adapter::probe_gguf(std::string_view arch, std::string_view path) const {
-    if (!arch.empty()) return arch == "deepseek41";
+    if (!arch.empty()) return arch == "deepseek41" || arch == "deepseek_v41" || arch == "deepseek_v41_text";
     std::error_code ec;
     return !path.empty() && fs::is_regular_file(fs::path(path) / "ds4.txt", ec);
 }

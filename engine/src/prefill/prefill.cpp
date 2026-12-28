@@ -9,6 +9,7 @@
 #include "../backends/cuda/startup.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#include "strata/core/fitq_loader.hpp"
 #include "strata/prefill/hc_pad_policy.hpp"
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
@@ -1847,6 +1848,7 @@ struct Prefill::Impl {
     bool routed_upload=false;
     int upload_depth=0;
     const core::WeightTable* wt = nullptr;
+    const core::FitqMoeStore* fitq_moe = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
     core::ExpertSource* src = nullptr;
@@ -2126,6 +2128,7 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 }  // namespace
 
 Prefill::Prefill() : impl_(new Impl) {}
+void Prefill::set_fitq_moe(const core::FitqMoeStore* m) { impl_->fitq_moe = m; }
 Prefill::~Prefill() {
     clear_taps();
     release();
@@ -3067,7 +3070,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
-    if (!m.stager) {
+    if (m.fitq_moe != nullptr && !m.fitq_moe->prepare_workspace(static_cast<uint32_t>(chunk), static_cast<uint32_t>(K), err)) {
+        return false;
+    }
+    if (!m.stager && m.fitq_moe == nullptr) {
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
         const char* stv = std::getenv("STRATA_STAGER_THREADS");   // D-5: the host copy threads of unpinned blobs
@@ -3104,7 +3110,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
         m.stager->batch = std::min(m.stager->batch, m.stager->kRing);
     }
-    pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) m.stager->kRing * (uint64_t) MAXBLOB());
+    if (m.stager) pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) m.stager->kRing * (uint64_t) MAXBLOB());
     if (!m.warmer && src != nullptr && src->warms()) {
         const char* wv = std::getenv("STRATA_PREFILL_WARM");
         if (wv != nullptr && std::atoi(wv) != 0) {
@@ -7550,7 +7556,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
                     // so it can overlap CPU grouping and the routed-only path's initial expert uploads.
                     const bool defer_shared = !stream_all && stream_ahead_enabled();
+                    if (m.fitq_moe != nullptr && m.fitq_moe->has_layer((int) l)) {
+                        if (!shared_expert()) return false;
+                        if (!m.fitq_moe->init_gated_shared(m.shared, m.sg, m.bo,
+                                                           static_cast<uint32_t>(T), static_cast<uint32_t>(N), m.cs, err)) {
+                            return false;
+                        }
+                        if (!m.fitq_moe->forward_layer((int) l, m.mixed, m.ids, m.w, m.bo,
+                                                       static_cast<uint32_t>(T), static_cast<uint32_t>(K), true, m.cs, err)) {
+                            return false;
+                        }
+                        goto pf_fitq_moe_done;
+                    }
                     if (!defer_shared && !shared_expert()) return false;
+                    {
                     // #136: STRATA_PF_FUSED=1 - the Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
                     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
                     // the streamed walk, in which every non-resident expert of the layer comes through the ring in id
@@ -10127,6 +10146,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     moe_combine_deferred = combine_deferred;
                     moe_combine_dm16 = dm16_used;
 #endif
+                    }
+                    pf_fitq_moe_done: ;
                 }
 #ifdef STRATA_WITH_LOOP
                 if (loop_on && strata::kernels::loop_adapter().dual_coda)   // strata_dual_coda_loop_v1: the block's LoRA on its HC-mixed input, added to its output

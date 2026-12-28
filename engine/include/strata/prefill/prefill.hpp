@@ -25,7 +25,7 @@
 #include <memory>
 #include <string>
 
-namespace strata::core { class PeerExperts; }
+namespace strata::core { class FitqMoeStore; class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
 #ifdef STRATA_WITH_LOOP
 namespace strata::kernels { struct LoopVisit; }
@@ -88,6 +88,7 @@ public:
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
     /// callbacks stay.  The device `init` ran on must be current.
     void reset();
+    void set_fitq_moe(const core::FitqMoeStore* m);
     /// Redirect the prompt compute stream (and optional dequant side stream) between idle runs (#8962).
     void set_compute_stream(void* stream, void* side_stream = nullptr);
 

@@ -2,8 +2,9 @@
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "strata/kernels/ngram.hpp"
-#include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
+#include "strata/artifact/fitq_reader.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/core/progress.hpp"
@@ -368,6 +369,7 @@ static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
+    std::unique_ptr<strata::artifact::fitq::FitqRowTable> fitq_table;
     uint8_t* anon = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
@@ -456,6 +458,30 @@ PleTable::~PleTable() { close(); delete impl_; }
 
 bool PleTable::open(const std::string& gguf_path, std::string& err) {
     return open(gguf_path, err, PleIoOptions{});
+}
+
+bool PleTable::open_fitq(const strata::artifact::fitq::FitqArchive& archive,
+                         const std::vector<std::string>& tensor_names,
+                         std::string& err,
+                         const PleIoOptions& io) {
+    close();
+    auto tbl = std::make_unique<strata::artifact::fitq::FitqRowTable>();
+    const auto fitq_io = (io.mode == PleIo::Direct)
+                             ? strata::artifact::fitq::FitqTableIoMode::Direct
+                             : strata::artifact::fitq::FitqTableIoMode::Mmap;
+    if (!tbl->open(archive, tensor_names, fitq_io, err)) {
+        return false;
+    }
+    if (tbl->row_dim() != static_cast<size_t>(PLE_HEAD_DIM)) {
+        err = "FITQ PLE table row_dim mismatch: got " + std::to_string(tbl->row_dim()) +
+              ", expected " + std::to_string(PLE_HEAD_DIM);
+        return false;
+    }
+    impl_->mode = io.mode;
+    impl_->n_rows = tbl->total_rows();
+    impl_->rb = static_cast<uint32_t>(tbl->row_dim());
+    impl_->fitq_table = std::move(tbl);
+    return true;
 }
 
 bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
@@ -756,6 +782,7 @@ void PleTable::close() {
     impl_->batch_rows.clear();
     impl_->batch_out_raw = nullptr;
 #endif
+    impl_->fitq_table.reset();
     impl_->reader.close();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
@@ -779,7 +806,7 @@ void PleTable::close() {
     impl_->bytes_read = 0;
 }
 
-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
+bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open() || (impl_->fitq_table && impl_->fitq_table->is_open()); }
 bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
@@ -790,7 +817,15 @@ bool PleTable::unlock() {
     impl_->locked = false;
     return true;
 }
-const char* PleTable::format() const { return impl_->fmt->name; }
+const char* PleTable::format() const {
+    if (impl_->fitq_table && impl_->fitq_table->is_open()) {
+        const auto k = impl_->fitq_table->kind();
+        if (k == strata::artifact::fitq::FitqKind::PackedRow) return "FITQ_PACKEDROW";
+        if (k == strata::artifact::fitq::FitqKind::Exact) return "FITQ_EXACT";
+        return "FITQ_INT8ROW";
+    }
+    return impl_->fmt->name;
+}
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
@@ -798,6 +833,15 @@ uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out160) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->fitq_table && impl_->fitq_table->is_open()) {
+        std::string ferr;
+        if (row >= impl_->n_rows || !impl_->fitq_table->read_row_f32(row, out160, ferr)) {
+            std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            return;
+        }
+        impl_->bytes_read += impl_->rb;
+        return;
+    }
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         uint8_t raw[PLE_ROW_BYTES_MAX];
         std::string err;
@@ -821,6 +865,12 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 
 bool PleTable::issue(const uint32_t* rows16) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->fitq_table && impl_->fitq_table->is_open()) {
+        if (impl_->pending) return false;
+        std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
+        impl_->pending = true;
+        return true;
+    }
     wait_prefetches();
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
@@ -850,6 +900,13 @@ bool PleTable::collect(float* out2560, std::string& err) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
+    if (impl_->fitq_table && impl_->fitq_table->is_open()) {
+        uint64_t r64[PLE_N_HEADS];
+        for (int h = 0; h < PLE_N_HEADS; ++h) r64[h] = impl_->rows[h];
+        if (!impl_->fitq_table->read_rows_f32(r64, PLE_N_HEADS, out2560, err)) return false;
+        impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
+        return true;
+    }
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)
@@ -868,6 +925,13 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (impl_->fitq_table && impl_->fitq_table->is_open()) {
+        std::vector<uint64_t> r64(n);
+        for (size_t i = 0; i < n; ++i) r64[i] = rows[i];
+        if (!impl_->fitq_table->read_rows_f32(r64.data(), n, out, err)) return false;
+        impl_->bytes_read += static_cast<uint64_t>(n) * impl_->rb;
+        return true;
+    }
     if (impl_->mode == PleIo::Direct) {
         // Fast path: match each requested token to any in-flight/completed prefetch slot, then collect directly
         // without issuing a second PleReader ticket or copying through RowCache.
