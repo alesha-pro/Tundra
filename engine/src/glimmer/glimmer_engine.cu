@@ -1735,6 +1735,8 @@ struct GlimmerEngine::Impl {
                               cudaGraphExec_t& exec, uint8_t& state, Fn&& body,
                               cudaGraph_t* out_raw_graph = nullptr,
                               bool warmup_first = false) {
+        // GLIMMER_DISABLE_SOLO_GRAPHS=1: never capture or replay; every caller has an eager fallback.
+        if (flags.disable_solo_graphs) return false;
         if (state == 0 && warmup_first) {
             // Run 1 eager pass first so cuBLASLt heuristic caches & lazy modules initialize outside capture.
             state = 1;
@@ -6733,6 +6735,7 @@ struct GlimmerEngine::Impl {
 
     void prewarm_solo_graphs_ada() {
         if (!ada_sm89::is_ada_sm89(ws[0].sm_major, ws[0].sm_minor)) return;
+        if (flags.disable_solo_graphs) return;
         if (model.num_gpus != 1 || has_cpu_ffn || prof_ops || paged_batch_active || max_ctx < 256) return;
         auto& w = ws[0];
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));

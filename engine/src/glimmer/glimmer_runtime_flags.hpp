@@ -273,6 +273,7 @@ struct GlimmerRuntimeFlags {
     int tap_pinned_override = -1;             // GLIMMER_TAP_PINNED (-1=auto, 0=off, 1=on)
     bool disable_iq_repack = false;           // GLIMMER_DISABLE_IQ_REPACK
     bool disable_sm86_tiled = false;          // GLIMMER_DISABLE_SM86_TILED
+    bool disable_solo_graphs = false;         // GLIMMER_DISABLE_SOLO_GRAPHS (run decode/draft eager; recovery hatch for AD103/Ada graph-capture misbehavior)
     bool fuse_q8_epi = true;                  // GLIMMER_FUSE_Q8_EPI
     bool pf_q8tile = true;                    // GLIMMER_PF_Q8TILE
     int nc_deq_mib = -1;                      // GLIMMER_NC_DEQ_MIB (-1=auto, 0=full, >0 MiB)
@@ -374,6 +375,7 @@ struct GlimmerRuntimeFlags {
         f.no_tc16 = parse_env_bool(lookup("GLIMMER_NO_TC16"), false);
         f.profile_ops = parse_env_bool(lookup("GLIMMER_PROFILE_OPS"), false);
         f.profile = (lookup("GLIMMER_PROFILE") != nullptr);
+        f.disable_solo_graphs = parse_env_bool(lookup("GLIMMER_DISABLE_SOLO_GRAPHS"), false);
 
         int splits = 0;
         if (parse_env_int_clamped_opt(lookup("GLIMMER_KV_SPLITS_T1"), 1, kMaxKvSplits, splits)) {
