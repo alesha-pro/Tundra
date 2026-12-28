@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (799)
+## Switches you can turn on (801)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -62,6 +62,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_BATCH_QSA_STREAM_OPT` | text | NVIDIA and AMD | - |
 | `STRATA_BATCH_SIDE_MIXER` | on / off | NVIDIA and AMD | - |
 | `STRATA_BATCH_WIDE_DF2` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_BATCH_WIN_MAX` | number | NVIDIA | [HARDWARE.md](../downstream/docs/HARDWARE.md) |
 | `STRATA_BATCH_YIELD_CHUNKS` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [QWEN4_35B.md](QWEN4_35B.md) |
 | `STRATA_BW_DF2_CHAIN` | on / off | NVIDIA and AMD | - |
 | `STRATA_BW_Q4` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -810,6 +811,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_VHEAD_BITPLANE` | on / off | NVIDIA and AMD | - |
 | `STRATA_VOLTA_FOREVER` | text | NVIDIA and AMD | - |
 | `STRATA_VRAM_FREE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+| `STRATA_W2_3090` | number | NVIDIA | [HARDWARE.md](../downstream/docs/HARDWARE.md) |
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_XMXG_SMALL_BELOW` | number | Intel Arc | - |

@@ -4956,6 +4956,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_WIN_MAX",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/ampere_q4.hpp",
+     "line": 29,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "downstream/docs/HARDWARE.md:25"
+   ],
+   "first_commit": "65f904d95c",
+   "first_date": "2026-12-25",
+   "since": "v0.1.0",
+   "last_commit": "2c98aec987",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "",
+   "note": "Requires STRATA_AMPERE_Q4_WIDE. On one sm_86 GPU with at least 68 SMs, a positive decimal cap enables the strict batch window planner, wide DFlash-2 and automatic draft batching. Explicit settings take precedence.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_YIELD_CHUNKS",
    "backends": [
     "cuda-hip"
@@ -102195,6 +102230,41 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/DETAILS.md:1541), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_W2_3090",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/program/ampere_q4.hpp",
+     "line": 23,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "downstream/docs/HARDWARE.md:28"
+   ],
+   "first_commit": "65f904d95c",
+   "first_date": "2026-12-25",
+   "since": "v0.1.0",
+   "last_commit": "2c98aec987",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "",
+   "note": "Requires STRATA_AMPERE_Q4_WIDE. On one sm_86 GPU with 82 SMs, only the exact string 20 requests STRATA_HC_Q8_Q4=1. An explicit STRATA_HC_Q8_Q4 takes precedence.",
    "retire_after": "",
    "retired_in": ""
   },
