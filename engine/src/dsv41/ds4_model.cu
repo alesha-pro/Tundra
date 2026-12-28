@@ -12254,13 +12254,14 @@ struct Model::Impl {
         hc_split(c.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s);
 #endif
         dump_sub(d, "mix0", l.il, p0, T, c.mix, (size_t) T * 32 * 4);
-        hc_pre_norm(c.h, c.pre, l.attn_norm, D, H, T, g.eps, c.x, s);
+        static const bool hc_x16 = std::getenv("DS4_HC_X16") == nullptr || std::atoi(std::getenv("DS4_HC_X16")) != 0;
+        hc_pre_norm(c.h, c.pre, l.attn_norm, D, H, T, g.eps, c.x, s, hc_x16 ? c.x16 : nullptr);
         dump_sub(d, "a_mix", l.il, p0, T, c.mix, (size_t) T * 32 * 4);
         dump_sub(d, "a_pre", l.il, p0, T, c.a_pre, (size_t) T * 8 * 4);
         dump_sub(d, "a_post", l.il, p0, T, c.a_post, (size_t) T * 8 * 4);
         dump_sub(d, "a_comb", l.il, p0, T, c.a_comb, (size_t) T * 64 * 4);
         dump_sub(d, "attn_x", l.il, p0, T, c.x, (size_t) T * D * 4);
-        x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+        if (!hc_x16) x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
         prof_mark(d, 5);
         if (!kv_only && (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
                          !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)))
@@ -12566,9 +12567,13 @@ struct Model::Impl {
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
 #endif
-        hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
-        if (o.layer_hooks && !l.mtp && mi == 0) o.layer_hooks->before_route(l.il, l.il, c.x, T, D, s);
-        x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+        if (hc_x16 && !(o.layer_hooks && !l.mtp && mi == 0)) {
+            hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s, c.x16);
+        } else {
+            hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
+            if (o.layer_hooks && !l.mtp && mi == 0) o.layer_hooks->before_route(l.il, l.il, c.x, T, D, s);
+            x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+        }
         gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
