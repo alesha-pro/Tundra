@@ -97442,7 +97442,7 @@
    "last_date": "2026-12-08",
    "status": "opt-in",
    "owner": "sycl",
-   "note": "Opt-in (=1), off by default: Battlemage FP32 TLA sparse prompt attention for INT8 KV (cap=2051) when built with third_party/sycl-tla (engine/sycl/src/prefill/prefill.cpp, #6366).",
+   "note": "Opt-in (=1), off by default: Battlemage FP32 TLA sparse prompt attention for INT8 KV (cap=2051) when built with a local sycl-tla checkout (CMake STRATA_SYCL_TLA_DIR, engine/sycl/src/prefill/prefill.cpp, #6366).",
    "retire_after": "",
    "retired_in": ""
   },
