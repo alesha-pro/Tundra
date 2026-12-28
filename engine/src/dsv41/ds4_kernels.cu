@@ -387,11 +387,12 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_kernel(const float* __r
 
 __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restrict__ h, const float* __restrict__ mix,
                                                            const float* __restrict__ w, int dim, int hc, float eps,
-                                                           float* __restrict__ x) {
+                                                           float* __restrict__ x, uint16_t* __restrict__ x16) {
     const int t = blockIdx.x;
     h += (size_t) t * hc * dim;
     mix += (size_t) t * 8;
     x += (size_t) t * dim;
+    if (x16 != nullptr) x16 += (size_t) t * dim;
     float r[8];
     float ss = 0.0f;
     int n = 0;
@@ -403,7 +404,11 @@ __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restri
     }
     const float inv = rsqrtf(block_sum(ss) / (float) dim + eps);
     n = 0;
-    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) x[e] = w != nullptr ? r[n] * inv * w[e] : r[n];
+    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+        const float v = w != nullptr ? r[n] * inv * w[e] : r[n];
+        x[e] = v;
+        if (x16 != nullptr) x16[e] = __half_as_ushort(__float2half_rn(v));
+    }
 }
 
 __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
@@ -2332,7 +2337,47 @@ void embed(const uint16_t* rows, int T, float* h, int dim, int hc, cudaStream_t 
     strata_ds4_launch(embed_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, rows, h, dim, hc);
 }
 
+
+// Fast RoPE-only in-place path (Project Maya v1.2.44, MIT): touches only the last f.rd values per vector
+// (8x less DRAM traffic for Q RoPE), 8 vectors per 256-thread block, bit-exact with finish_kernel.
+__global__ void __launch_bounds__(kThreads) finish_rope_only_kernel(float* __restrict__ x, int n_vec, int len,
+                                                                    long long stride, Finish f) {
+    const long long v = (long long) blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (v >= n_vec) return;
+    const int lane = threadIdx.x & 31;
+    const int pairs = f.rd >> 1;
+    const int pos = f.pos + (int) (v / f.vpp) * f.pos_step;
+    float* vr = x + v * stride + (len - f.rd);
+    const bool aligned8 = (((uintptr_t) vr & 7u) == 0u);
+    for (int i = lane; i < pairs; i += 32) {
+        float a, b;
+        if (aligned8) {
+            const float2 p = *reinterpret_cast<const float2*>(vr + 2 * i);
+            a = p.x; b = p.y;
+        } else {
+            a = vr[2 * i]; b = vr[2 * i + 1];
+        }
+        const float ang = (float) pos * f.freqs[i];
+        const float c = cosf(ang);
+        const float sn = f.inverse ? -sinf(ang) : sinf(ang);
+        const float re = fmaf(a, c, -__fmul_rn(b, sn));
+        const float im = fmaf(a, sn, __fmul_rn(b, c));
+        if (aligned8) {
+            *reinterpret_cast<float2*>(vr + 2 * i) = make_float2(re, im);
+        } else {
+            vr[2 * i] = re; vr[2 * i + 1] = im;
+        }
+    }
+}
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s) {
+#if !defined(STRATA_METAL)
+    static const bool rope_fast = std::getenv("DS4_ROPE_FAST") != nullptr && std::atoi(std::getenv("DS4_ROPE_FAST")) != 0;
+    if (rope_fast && n_vec > 0 && f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.pdst == nullptr &&
+        f.rd > 0 && (f.rd & 1) == 0 && f.freqs != nullptr) {
+        strata_ds4_launch(finish_rope_only_kernel, cdiv(n_vec, kThreads / 32), kThreads, 0, s, x, n_vec, len, stride, f);
+        return;
+    }
+#endif
     if (len > kFinMax * kThreads) {
         std::fprintf(stderr, "ds4 finish: a vector of %d values is more than %d\n", len, kFinMax * kThreads);
         return;
@@ -2390,11 +2435,11 @@ void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, 
 }
 
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
-                 cudaStream_t s) {
+                 cudaStream_t s, uint16_t* x16) {
 #if defined(STRATA_METAL)
-    if (strata::dsv41::metal_host::hc_pre_norm(h, mix, w, dim, hc, T, eps, x)) return;
+    if (x16 == nullptr && strata::dsv41::metal_host::hc_pre_norm(h, mix, w, dim, hc, T, eps, x)) return;
 #endif
-    strata_ds4_launch(hc_pre_norm_kernel, T, 1024, 0, s, h, mix, w, dim, hc, eps, x);
+    strata_ds4_launch(hc_pre_norm_kernel, T, 1024, 0, s, h, mix, w, dim, hc, eps, x, x16);
 }
 void hc_post(const float* y, const float* res, const float* post, const float* comb, int dim, int hc, int T,
              float* out, cudaStream_t s) {
@@ -2434,8 +2479,63 @@ void moe_sort(const int* idx, int T, int k, const int* vs, int n_vs, int* bounds
     strata_ds4_launch(bounds_scan_kernel, 1, 32, 0, s, bounds, n_vs);
     strata_ds4_launch(moe_sort_kernel<true>, n_vs, kThreads, 0, s, idx, T, k, vs, bounds, row_tok, pos);
 }
+
+// 1 block of 256 threads per token, float4 vectorized (Project Maya v1.2.44, MIT): bit-exact IEEE FP32 FMA order.
+__global__ void __launch_bounds__(kThreads) moe_combine_f4_kernel(float* __restrict__ acc, const float* __restrict__ y,
+                                                                  const int* __restrict__ pos,
+                                                                  const float* __restrict__ w, int k, int r0, int r1,
+                                                                  int dim4) {
+    __shared__ int s_r[kPicks];
+    __shared__ float s_w[kPicks];
+    __shared__ int s_n;
+    const int t = blockIdx.x;
+    if (threadIdx.x == 0) {
+        int n = 0;
+        const int* pt = pos + (size_t) t * kPicks;
+        const float* wt = w + (size_t) t * kPicks;
+        for (int i = 0; i < k; ++i) {
+            const int r = pt[i];
+            if (r >= r0 && r < r1) {
+                s_r[n] = r - r0;
+                s_w[n] = wt[i];
+                ++n;
+            }
+        }
+        s_n = n;
+    }
+    __syncthreads();
+    const int n = s_n;
+    if (n == 0) return;
+    int hr[kPicks];
+    float hw[kPicks];
+#pragma unroll
+    for (int i = 0; i < kPicks; ++i) {
+        if (i < n) { hr[i] = s_r[i]; hw[i] = s_w[i]; }
+    }
+    float4* a4 = reinterpret_cast<float4*>(acc) + (size_t) t * dim4;
+    const float4* y4 = reinterpret_cast<const float4*>(y);
+    for (int q = threadIdx.x; q < dim4; q += kThreads) {
+        float4 a = a4[q];
+        for (int i = 0; i < n; ++i) {
+            const float4 yv = y4[(size_t) hr[i] * dim4 + q];
+            const float wi = hw[i];
+            a.x = __fmaf_rn(wi, yv.x, a.x);
+            a.y = __fmaf_rn(wi, yv.y, a.y);
+            a.z = __fmaf_rn(wi, yv.z, a.z);
+            a.w = __fmaf_rn(wi, yv.w, a.w);
+        }
+        a4[q] = a;
+    }
+}
 void moe_combine(float* acc, const float* y, const int* pos, const float* w, int T, int k, int r0, int r1, int dim,
                  cudaStream_t s) {
+#if !defined(STRATA_METAL)
+    static const bool comb_f4 = std::getenv("DS4_COMBINE_F4") != nullptr && std::atoi(std::getenv("DS4_COMBINE_F4")) != 0;
+    if (comb_f4 && T >= 16 && r1 > r0 && (dim & 3) == 0 && (((uintptr_t) acc & 15u) == 0u) && (((uintptr_t) y & 15u) == 0u)) {
+        strata_ds4_launch(moe_combine_f4_kernel, T, kThreads, 0, s, acc, y, pos, w, k, r0, r1, dim / 4);
+        return;
+    }
+#endif
     if (r1 > r0 && T > 0) {
 #if defined(STRATA_METAL)
         if (strata::dsv41::metal_host::moe_combine(acc, y, pos, w, T, k, r0, r1, dim)) return;
