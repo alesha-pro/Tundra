@@ -5133,6 +5133,25 @@ struct KvaTap {
 };
 }  // namespace
 
+// STRATA_DBG_ROUTE_OVERRIDE accounting (the research hook in run_impl): the records of the file once it is read (-1 before,
+// -2 when it is rejected) and how many of them a chunk has used. Prefill::run says both after each call, and
+// route_override_done checks them when the engine ends.
+namespace {
+std::atomic<int64_t> g_ovr_records{-1};
+std::atomic<int64_t> g_ovr_applied{0};
+std::atomic<int64_t> g_ovr_reported{0};
+}  // namespace
+
+bool Prefill::route_override_done(std::string& err) {
+    if (std::getenv("STRATA_DBG_ROUTE_OVERRIDE") == nullptr) return true;
+    const int64_t k = g_ovr_records.load(), a = g_ovr_applied.load();
+    if (k == -1) { err = "STRATA_DBG_ROUTE_OVERRIDE: the file was never read (no prompt went through the prefill)"; return false; }
+    if (k < 0) { err = "STRATA_DBG_ROUTE_OVERRIDE: the file was rejected"; return false; }
+    std::fprintf(stderr, "route override: %lld of %lld records applied\n", (long long) a, (long long) k);
+    if (a < k) { err = "STRATA_DBG_ROUTE_OVERRIDE: " + std::to_string(k - a) + " of " + std::to_string(k) + " records were never applied"; return false; }
+    return true;
+}
+
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     // force_chunk is for this run only: taken before any early return can leave it to the next one
@@ -7463,17 +7482,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 while (i < s.size()) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size(); int v = std::atoi(s.substr(i, j - i).c_str()); if (v >= 0 && v < 64) r[(size_t) v] = true; i = j + 1; }
                                 return r;
                             }();
-                            static int64_t posl[64] = {};
+                            static std::vector<int64_t> posl((size_t) m.g->n_layers, 0);   // per layer, the tokens it has routed since the process started
                             struct Ovr { std::vector<int32_t> ids; std::vector<float> w; };
                             // The override file: records of int32 layer, position, T, then T x K int32 ids, then T x K f32 weights. It may
                             // name only some layers and positions, but a file that cannot be read whole, or a record that cannot be meant
-                            // for this model, is an error: a run must not pass for an overridden one when it is not.
+                            // for this model, is an error: a run must not pass for an overridden one when it is not. A position counts the tokens
+                            // its layer has routed since the process started, as the STRATA_DBG_FEAT dump numbers them, so a file made from
+                            // the dump of a sequence of requests fits the same sequence; a record must start where a chunk of its layer
+                            // starts, and every record must be used before the engine ends (route_override_done).
                             static std::string ovr_bad;
                             static std::map<std::pair<int32_t, int32_t>, Ovr> ovr = [&] {
                                 std::map<std::pair<int32_t, int32_t>, Ovr> mp;
                                 if (ovr_path == nullptr) return mp;
                                 std::FILE* f = std::fopen(ovr_path, "rb");
-                                if (f == nullptr) { ovr_bad = "the file cannot be read"; return mp; }
+                                if (f == nullptr) { ovr_bad = "the file cannot be read"; g_ovr_records.store(-2); return mp; }
                                 int32_t h[3];
                                 size_t got = 0;
                                 while (ovr_bad.empty() && (got = std::fread(h, 1, sizeof h, f)) == sizeof h) {
@@ -7489,11 +7511,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (ovr_bad.empty() && mp.empty()) ovr_bad = "no records";
                                 std::fclose(f);
                                 if (ovr_bad.empty()) std::fprintf(stderr, "route override: %zu records\n", mp.size());
+                                g_ovr_records.store(ovr_bad.empty() ? (int64_t) mp.size() : -2);
                                 return mp;
                             }();
                             if (!ovr_bad.empty()) { err = "prefill: STRATA_DBG_ROUTE_OVERRIDE: " + ovr_bad; return false; }
-                            const int32_t pos = (int32_t) posl[l & 63];
-                            posl[l & 63] += T;
+                            const int32_t pos = (int32_t) posl[(size_t) l];
+                            posl[(size_t) l] += T;
                             cudaStreamSynchronize((cudaStream_t) m.cs);
                             if (ff != nullptr) {
                                 std::vector<int32_t> hid((size_t) T * K); std::vector<float> hw((size_t) T * K);
@@ -7510,10 +7533,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                                 if (!ok || std::fflush(ff) != 0) { err = "prefill: STRATA_DBG_FEAT: the record cannot be written"; return false; }
                             }
+                            const auto inside = ovr.lower_bound({(int32_t) l, pos + 1});   // a record this chunk runs past is never used
+                            if (inside != ovr.end() && inside->first.first == (int32_t) l && (int64_t) inside->first.second < (int64_t) pos + T) {
+                                err = "prefill: STRATA_DBG_ROUTE_OVERRIDE: the record at layer " + std::to_string(l) + ", position " +
+                                      std::to_string(inside->first.second) + " starts inside the chunk at positions " + std::to_string(pos) + ".." +
+                                      std::to_string((int64_t) pos + T - 1);
+                                return false;
+                            }
                             auto it = ovr.find({(int32_t) l, pos});
                             if (it != ovr.end() && (int64_t) it->second.ids.size() == T * K) {
                                 if (cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
                                     cudaMemcpy(m.w, it->second.w.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "prefill: STRATA_DBG_ROUTE_OVERRIDE: the record cannot be copied"; return false; }
+                                g_ovr_applied.fetch_add(1);
                             } else if (it != ovr.end()) {
                                 err = "prefill: STRATA_DBG_ROUTE_OVERRIDE: SIZE MISMATCH at layer " + std::to_string(l) + ", position " + std::to_string(pos) + ": the record has " +
                                       std::to_string(it->second.ids.size() / K) + " tokens, the chunk " + std::to_string(T);
@@ -13847,6 +13878,12 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     if (!drain_ok) {
         err = drain_err;
         return false;
+    }
+    // STRATA_DBG_ROUTE_OVERRIDE: the records this call used, and how many of the file's records are used so far
+    if (const int64_t k = g_ovr_records.load(); k >= 0) {
+        const int64_t a = g_ovr_applied.load();
+        std::fprintf(stderr, "route override: %lld records applied by this prefill, %lld of %lld in all\n",
+                     (long long) (a - g_ovr_reported.exchange(a)), (long long) a, (long long) k);
     }
     // STRATA_MMQ_DIRECT=1 with STRATA_MMQ_DIRECT_LOG=1 (a check, not a default): each stage's totals so far - how many
     // resident experts its prompt MMQ read in their slots, of all its resident and streamed ones

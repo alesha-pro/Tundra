@@ -37591,6 +37591,9 @@ int main(int argc, char** argv) {
             }
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
+        std::string ovr_err;   // STRATA_DBG_ROUTE_OVERRIDE: the run fails unless every record of the file was used
+        const bool ovr_done = strata::prefill::Prefill::route_override_done(ovr_err);
+        if (!ovr_done) std::fprintf(stderr, "strata serve: %s\n", ovr_err.c_str());
         // --conversation-spill-persist: a graceful stop writes what the SSD tier lacks - the evictions still queued, the live
         // conversation, then the parked ones - so a restart finds them.  Bounded: the server waits ENGINE_QUIT_WAIT_S (20 s)
         // for the engine to end.
@@ -37621,7 +37624,7 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
         std::_Exit(0);
 #endif
-        return 0;
+        return ovr_done ? 0 : 1;
     }
 
     // ---- plan v0.3 P5: the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop
@@ -40052,6 +40055,11 @@ int main(int argc, char** argv) {
     }
     cudaFree(sbuf);
     cudaFree(arena);
+    std::string ovr_err;   // STRATA_DBG_ROUTE_OVERRIDE: the run fails unless every record of the file was used
+    if (!strata::prefill::Prefill::route_override_done(ovr_err)) {
+        std::fprintf(stderr, "strata: %s\n", ovr_err.c_str());
+        return 1;
+    }
     return 0;
 }
 
