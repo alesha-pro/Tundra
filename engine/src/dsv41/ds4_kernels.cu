@@ -504,6 +504,52 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const float* __restr
     if (lane == 0) y[(size_t) t * ldy + row] = acc;
 }
 
+#if !defined(STRATA_METAL)
+// a prompt's rows (Project Maya v1.2.44, MIT): W read once per kGemvT tokens, not once a token; each (token, row) sums in
+// the one-token kernel's order, so the same bits.  DS4_ROUTER_ROWS=0: the one-token kernel for every row
+constexpr int kGemvT = 8, kGemvK = 128;
+template <typename TW, int WPB = kThreads / 32, int NT = kGemvT>
+__global__ void __launch_bounds__(WPB * 32) gemv_f32_rows_kernel(const TW* __restrict__ W, const float* __restrict__ x,
+                                                                 int n, int k, int T, float* __restrict__ y, int ldy) {
+    constexpr int B = WPB * 32;
+    __shared__ float4 xs[NT][kGemvK];
+    const int row = blockIdx.x * WPB + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, t0 = blockIdx.y * NT, nt = min(NT, T - t0), k4 = k / 4;
+    const TW* w = W + (size_t) min(row, n - 1) * k;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    for (int c0 = 0; c0 < k4; c0 += kGemvK) {
+        const int nc = min(kGemvK, k4 - c0);
+        __syncthreads();
+        for (int i = (int) threadIdx.x; i < nt * kGemvK; i += B) {
+            const int t = i / kGemvK, c = i % kGemvK;
+            if (c < nc) xs[t][c] = ((const float4*) (x + (size_t) (t0 + t) * k))[c0 + c];
+        }
+        __syncthreads();
+        for (int c = lane; c < nc; c += 32) {
+            const float4 a = ((const float4*) w)[c0 + c];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t >= nt) break;
+                const float4 b = xs[t][c];
+                acc[t] = fmaf(a.x, b.x, acc[t]);
+                acc[t] = fmaf(a.y, b.y, acc[t]);
+                acc[t] = fmaf(a.z, b.z, acc[t]);
+                acc[t] = fmaf(a.w, b.w, acc[t]);
+            }
+        }
+    }
+    if (row >= n) return;
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+        if (t < nt) {
+            const float s = warp_sum(acc[t]);
+            if (lane == 0) y[(size_t) (t0 + t) * ldy + row] = s;
+        }
+}
+#endif
+
 // ---------------------------------------------------------------- the router
 // A pick that never came out: every score left is NaN (the gate's input went non-finite), so nothing beat -FLT_MAX and the
 // index is still the 0x7fffffff it started as - and the next line read sc[0x7fffffff] (shared memory), then vram[0x7fffffff] /
@@ -2415,6 +2461,14 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
 #if defined(STRATA_METAL)
     if (T > 0 && ::strata::dsv41::metal_host::gemv_f32(W, x, n, k, T, y, ldy)) return;
+#endif
+#if !defined(STRATA_METAL)
+    static const bool rows = std::getenv("DS4_ROUTER_ROWS") != nullptr && std::atoi(std::getenv("DS4_ROUTER_ROWS")) != 0;
+    if (rows && T >= 32 && (k & 3) == 0) {
+        strata_ds4_launch(gemv_f32_rows_kernel<float>, dim3(cdiv(n, kThreads / 32), cdiv(T, kGemvT)), kThreads, 0, s, W, x, n, k,
+                          T, y, ldy);
+        return;
+    }
 #endif
     if (T > 0) strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
