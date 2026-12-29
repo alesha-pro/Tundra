@@ -18,7 +18,8 @@ Checks (each prints ok / FAIL; the exit code is the number of failures):
   5. the same file, only the first request, then QUIT: exit 1 and "records were never applied" on stderr
   6. an override file made from the first request's records only, two requests: the second prefill says
      "0 records applied by this prefill", exit 0 at QUIT
-  7. an override file that does not exist: the request answers ERR, exit 1 at QUIT (the file was rejected)
+  7. an override file that does not exist: the request answers ERR with the reason and the server ends with exit 1 (a prompt
+     read that fails ends --serve at once, so the check when the engine ends never runs)
   8. a STRATA_DBG_FEAT path that cannot be written (a directory): the request answers ERR
 """
 import os
@@ -201,8 +202,8 @@ def main():
 
         rc, _, err, ends = run(engine, model_args, cache0, ovr(d / "no_such_file.bin"), [REQ_A])
         refused = len(ends) == 1 and bool(ends[0]) and ends[0].startswith("ERR")
-        check(refused and rc == 1 and any("the file was rejected" in ln for ln in err),
-              f"7. override file that does not exist: ERR, exit 1 at QUIT (rc {rc})")
+        check(refused and "STRATA_DBG_ROUTE_OVERRIDE: the file cannot be read" in ends[0] and rc == 1,
+              f"7. override file that does not exist: ERR with the reason, exit 1 (rc {rc})")
         rc, _, err, ends = run(engine, model_args, cache0, {"STRATA_DBG_FEAT": str(d), "STRATA_DBG_FEAT_LAYERS": "-1"}, [REQ_A])
         check(len(ends) == 1 and bool(ends[0]) and ends[0].startswith("ERR"), f"8. STRATA_DBG_FEAT path that cannot be written: ERR (rc {rc})")
     return fails
