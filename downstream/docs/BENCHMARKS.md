@@ -32,6 +32,28 @@ for the fastest prompt processing. Both modes use GSQ-RCO IQ3_XXS.
 Medians of four runs at 300 W. Decode used 36 input and 256 output
 tokens. The separate prefill test used 2048 input tokens.
 
+### RTX 4090 (24 GB), long prompts
+
+The [Qwen4 profile generator](../../configs/prepare.py) uses `"--prefill", "auto"`.
+Keep that setting as a starting point. For a profile pinned to a small
+chunk, test replacing `"--prefill", "512"` with `"--prefill", "4096"`.
+
+On one RTX 4090 under WSL2, both 4096 and auto roughly doubled prompt
+throughput compared with 512 for the Qwen4-35B-A3B GSQ-RCO IQ3_XXS pack.
+The engine reported an auto chunk limit of 32768 on this setup.
+
+| `--prefill` | Code A (19,965 tokens) | Code B (19,964 tokens) | Russian text (19,567 tokens) |
+| --- | ---: | ---: | ---: |
+| 512 | 4747 | 5020 | 4982 |
+| 4096 | 9681 | 10431 | 10206 |
+| auto | 9449 | 10746 | 10176 |
+
+Prompt tokens per second from the v0.2.1 Linux CUDA 12.8 release, one
+sample per cell, zero reused tokens. DFlash-2 Q4_0, 256K INT8 KV,
+10,240 expert slots and direct n-gram reads from NVMe. These measurements
+cover prompt processing only. Other packs and VRAM budgets can favor
+different chunk sizes.
+
 ## Qwen3.8-Flash-Next
 
 **Two cards** deliver 96% of the four-card code rate. Three nearly
