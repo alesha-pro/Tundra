@@ -150,8 +150,8 @@ public:
         in_flight_ = true;
 
         const uint64_t next_g = gen_.load(std::memory_order_relaxed) + 1;
-        gen_.store(next_g, std::memory_order_release);
-        if (sleeping_.load(std::memory_order_acquire) > 0) {
+        gen_.store(next_g, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
         }
@@ -248,10 +248,10 @@ private:
                 }
             }
             if (cur_g == seen && !stop_.load(std::memory_order_acquire)) {
-                sleeping_.fetch_add(1, std::memory_order_acq_rel);
+                sleeping_.fetch_add(1, std::memory_order_seq_cst);
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [&]() {
-                    return gen_.load(std::memory_order_acquire) != seen || stop_.load(std::memory_order_acquire);
+                    return gen_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_seq_cst);
                 });
                 sleeping_.fetch_sub(1, std::memory_order_acq_rel);
                 cur_g = gen_.load(std::memory_order_acquire);
