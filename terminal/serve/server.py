@@ -9732,6 +9732,9 @@ def make_handler(svc: Service):
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
 
+        def version_string(self):                           # the default adds a space before the empty sys_version
+            return self.server_version
+
         def log_message(self, fmt, *args):
             pass
 
