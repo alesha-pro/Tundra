@@ -5916,11 +5916,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
     // STRATA_DBG_FEAT / STRATA_DBG_ROUTE_OVERRIDE (research hooks in the prefill) count positions once per process: refused
-    // with --batch/--slots, and with --serve unless the prompt cache is off (route_hooks.hpp)
+    // with --batch/--slots, and with --serve unless the prompt cache and the short reads are off (route_hooks.hpp)
     {
         const std::string why = strata::prefill::route_hooks::mode_conflict(std::getenv("STRATA_DBG_FEAT") != nullptr,
                                                                              std::getenv("STRATA_DBG_ROUTE_OVERRIDE") != nullptr,
-                                                                             o.serve, o.batch, o.prompt_cache);
+                                                                             o.serve, o.batch, o.prompt_cache, o.short_read);
         if (!why.empty()) { std::fprintf(stderr, "strata generate: %s\n", why.c_str()); return 2; }
     }
     // STRATA_PRIMARY_DEVICE: which VISIBLE device the engine's own session runs on.  The Windows HIP runtime

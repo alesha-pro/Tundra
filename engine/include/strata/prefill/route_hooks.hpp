@@ -5,7 +5,9 @@
 // Positions: a position counts the tokens its layer has routed since the process started, as the STRATA_DBG_FEAT dump
 // numbers them, so an override file made from the dump of a sequence of requests to one --serve process fits the same
 // sequence.  There is one counter per process, so the hooks refuse --batch/--slots (requests in parallel would share
-// it) and, with --serve, a prompt cache (a cached prefix skips the prefill, so its positions would not be counted).
+// it) and, with --serve, a prompt cache (a cached prefix skips the prefill, so its positions would not be counted) and short
+// reads (a part of a prompt no longer than --short-read is read through the verify windows, not the prefill, so its positions
+// would not be counted either).
 // One request may still run the prefill from several threads: the stages of a layer split run their layers at once,
 // so State takes a lock in every call and writes a STRATA_DBG_FEAT record whole under it.
 #pragma once
@@ -24,8 +26,9 @@
 namespace strata::prefill::route_hooks {
 
 /// The start-up rule: "" when the hooks may run in this mode, otherwise the reason (strata-generate exits 2 with it).
-/// `batch` is the --batch/--slots value (its slots path runs from 1), `prompt_cache` the --prompt-cache value.
-inline std::string mode_conflict(bool feat_set, bool override_set, bool serve, int batch, int prompt_cache) {
+/// `batch` is the --batch/--slots value (its slots path runs from 1), `prompt_cache` the --prompt-cache value, `short_read` the
+/// --short-read value.
+inline std::string mode_conflict(bool feat_set, bool override_set, bool serve, int batch, int prompt_cache, int64_t short_read) {
     if (!feat_set && !override_set) return "";
     const std::string which = feat_set && override_set ? "STRATA_DBG_FEAT and STRATA_DBG_ROUTE_OVERRIDE"
                               : feat_set              ? "STRATA_DBG_FEAT"
@@ -35,6 +38,9 @@ inline std::string mode_conflict(bool feat_set, bool override_set, bool serve, i
     if (serve && prompt_cache > 0)
         return which + ": the routing research hooks need --prompt-cache 0 with --serve (a cached prefix skips the prefill, "
                        "and its positions would not be counted)";
+    if (serve && short_read > 0)
+        return which + ": the routing research hooks need --short-read 0 with --serve (a short part of a prompt is read through "
+                       "the verify windows, not the prefill, and its positions would not be counted)";
     return "";
 }
 

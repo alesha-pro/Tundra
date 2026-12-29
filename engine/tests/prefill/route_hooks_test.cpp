@@ -81,25 +81,32 @@ std::string rejected(const char* name, const std::vector<char>& b) {
 
 void test_mode_conflict() {
     // no hook: every mode is fine
-    CHECK(rh::mode_conflict(false, false, true, 4, 6).empty());
-    // a hook in a single run or in --serve with the prompt cache off: fine
-    CHECK(rh::mode_conflict(true, false, false, 0, 6).empty());
-    CHECK(rh::mode_conflict(false, true, true, 0, 0).empty());
-    CHECK(rh::mode_conflict(true, true, true, 0, 0).empty());
+    CHECK(rh::mode_conflict(false, false, true, 4, 6, 64).empty());
+    // a hook in a single run (the short reads are a --serve path) or in --serve with the prompt cache and the short reads off: fine
+    CHECK(rh::mode_conflict(true, false, false, 0, 6, 64).empty());
+    CHECK(rh::mode_conflict(false, true, true, 0, 0, 0).empty());
+    CHECK(rh::mode_conflict(true, true, true, 0, 0, 0).empty());
     // --batch/--slots from 1 (the slots path runs from 1), with either hook or both
-    CHECK(rh::mode_conflict(false, true, false, 1, 0) ==
+    CHECK(rh::mode_conflict(false, true, false, 1, 0, 0) ==
           "STRATA_DBG_ROUTE_OVERRIDE: the routing research hooks count positions once per process and do not run with --batch/--slots");
-    CHECK(rh::mode_conflict(true, false, true, 2, 0) ==
+    CHECK(rh::mode_conflict(true, false, true, 2, 0, 0) ==
           "STRATA_DBG_FEAT: the routing research hooks count positions once per process and do not run with --batch/--slots");
-    CHECK(rh::mode_conflict(true, true, true, 4, 6) ==
+    CHECK(rh::mode_conflict(true, true, true, 4, 6, 64) ==
           "STRATA_DBG_FEAT and STRATA_DBG_ROUTE_OVERRIDE: the routing research hooks count positions once per process and do not run with --batch/--slots");
     // --serve with the prompt cache on
-    CHECK(rh::mode_conflict(false, true, true, 0, 6) ==
+    CHECK(rh::mode_conflict(false, true, true, 0, 6, 0) ==
           "STRATA_DBG_ROUTE_OVERRIDE: the routing research hooks need --prompt-cache 0 with --serve (a cached prefix skips the "
           "prefill, and its positions would not be counted)");
-    CHECK(rh::mode_conflict(true, false, true, 0, 1) ==
+    CHECK(rh::mode_conflict(true, false, true, 0, 1, 64) ==
           "STRATA_DBG_FEAT: the routing research hooks need --prompt-cache 0 with --serve (a cached prefix skips the prefill, and "
           "its positions would not be counted)");
+    // --serve with the prompt cache off and the short reads on (64 is the default)
+    CHECK(rh::mode_conflict(true, false, true, 0, 0, 64) ==
+          "STRATA_DBG_FEAT: the routing research hooks need --short-read 0 with --serve (a short part of a prompt is read through "
+          "the verify windows, not the prefill, and its positions would not be counted)");
+    CHECK(rh::mode_conflict(false, true, true, 0, 0, 1) ==
+          "STRATA_DBG_ROUTE_OVERRIDE: the routing research hooks need --short-read 0 with --serve (a short part of a prompt is read "
+          "through the verify windows, not the prefill, and its positions would not be counted)");
 }
 
 void test_damaged_files() {

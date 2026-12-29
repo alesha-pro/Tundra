@@ -4,14 +4,16 @@
   python route_hooks_serve_test.py STRATA_GENERATE [--k 8] -- MODEL_ARGS...
 
 MODEL_ARGS are the engine's model and placement arguments (for example --native model.gguf --kv int8 --expert-cache auto); the test
-adds --serve and its own --prompt-cache / --batch.  Needs a model and a GPU, so it is not registered with ctest; without arguments it
+adds --serve and its own --prompt-cache / --short-read / --batch.  Needs a model and a GPU, so it is not registered with ctest; without arguments it
 prints SKIPPED and exits 0.  --k is the model's experts per token (the dump records do not carry it).
 
 Checks (each prints ok / FAIL; the exit code is the number of failures):
   1. a hook with --batch 1 is refused at start-up: exit 2 and the message of route_hooks::mode_conflict
   2. a hook with --serve and the default prompt cache is refused at start-up: exit 2 and the message
-  3. a dump of two requests to one process (--prompt-cache 0): both DONE, exit 0 at QUIT, and every layer's second record starts
-     where its first ends (positions run on across requests)
+  2b. a hook with --serve, --prompt-cache 0 and the default short reads is refused at start-up: exit 2 and the message
+  3. a dump of two requests to one process (--prompt-cache 0 --short-read 0): both DONE, exit 0 at QUIT, both requests wrote
+     records for every layer, and every layer's second record starts where its first ends (positions run on across requests).
+     The second request has 64 ids, no more than the default --short-read: with short reads on it would not reach the prefill
   4. an override file made from that dump, the same two requests: both DONE, "M of M in all" after the second, exit 0 at QUIT
   5. the same file, only the first request, then QUIT: exit 1 and "records were never applied" on stderr
   6. an override file made from the first request's records only, two requests: the second prefill says
@@ -38,6 +40,8 @@ MSG_BATCH = ("strata generate: STRATA_DBG_FEAT: the routing research hooks count
              "--batch/--slots")
 MSG_CACHE = ("strata generate: STRATA_DBG_ROUTE_OVERRIDE: the routing research hooks need --prompt-cache 0 with --serve (a cached "
              "prefix skips the prefill, and its positions would not be counted)")
+MSG_SHORT = ("strata generate: STRATA_DBG_FEAT: the routing research hooks need --short-read 0 with --serve (a short part of a prompt "
+             "is read through the verify windows, not the prefill, and its positions would not be counted)")
 
 fails = 0
 
@@ -104,14 +108,17 @@ def run(engine, model_args, extra, env_extra, requests, on_end=None):
 
 
 def parse_dump(data, k):
-    """STRATA_DBG_FEAT records without router inputs: int32 layer, position, T, flag; T x K u16 ids; T x K bf16 weights."""
+    """STRATA_DBG_FEAT records without router inputs: int32 layer, position, T, flag; T x K u16 ids; T x K bf16 weights.
+    None when the bytes do not end at a record's end or a record has router inputs (STRATA_DBG_FEAT_LAYERS is none here)."""
     recs, off = [], 0
     while off < len(data):
+        if off + 16 > len(data):
+            return None
         layer, pos, t, flag = struct.unpack_from("<4i", data, off)
         off += 16
-        if flag:
-            raise ValueError("a record with router inputs (STRATA_DBG_FEAT_LAYERS is set to none by this test)")
         n = t * k
+        if flag or t <= 0 or off + 4 * n > len(data):
+            return None
         ids = struct.unpack_from(f"<{n}H", data, off)
         off += 2 * n
         w16 = struct.unpack_from(f"<{n}H", data, off)
@@ -137,7 +144,7 @@ def main():
     sep = argv.index("--")
     engine, opts, model_args = argv[0], argv[1:sep], argv[sep + 1:]
     k = int(opts[opts.index("--k") + 1]) if "--k" in opts else 8
-    cache0 = ["--prompt-cache", "0"]
+    cache0 = ["--prompt-cache", "0", "--short-read", "0"]
     with tempfile.TemporaryDirectory(prefix="route_hooks_serve_") as td:
         d = Path(td)
         dump, ovr_both, ovr_first = d / "dump.bin", d / "override_both.bin", d / "override_first.bin"
@@ -147,6 +154,8 @@ def main():
         check(rc == 2 and MSG_BATCH in err, f"1. hook with --batch 1: exit 2 and the message (rc {rc})")
         rc, _, err, _ = run(engine, model_args, [], {"STRATA_DBG_ROUTE_OVERRIDE": str(ovr_both)}, [])
         check(rc == 2 and MSG_CACHE in err, f"2. hook with --serve and the prompt cache on: exit 2 and the message (rc {rc})")
+        rc, _, err, _ = run(engine, model_args, ["--prompt-cache", "0"], feat, [])
+        check(rc == 2 and MSG_SHORT in err, f"2b. hook with --serve and the short reads on: exit 2 and the message (rc {rc})")
 
         sizes = []   # the dump's size after each answer: the records each request wrote (the dump is flushed per record)
         rc, _, err, ends = run(engine, model_args, cache0, feat, [REQ_A, REQ_B],
@@ -155,6 +164,8 @@ def main():
         data = dump.read_bytes() if dump.exists() else b""
         recs = parse_dump(data, k)
         first = parse_dump(data[:sizes[0]], k) if sizes else []
+        whole = recs is not None and first is not None   # a dump cut inside a record after a request is a failure, not a crash
+        recs, first = recs or [], first or []
         by_layer = {}
         for r in recs:
             by_layer.setdefault(r[0], []).append(r)
@@ -162,9 +173,10 @@ def main():
                                         for v in by_layer.values())
         second = recs[len(first):]   # the second request's records: every layer, none at position 0
         second_on = bool(first) and bool(second) and {r[0] for r in second} == set(by_layer) and all(r[1] > 0 for r in second)
-        check(done and rc == 0 and run_on and second_on,
-              f"3. dump of two requests: both DONE, exit 0, positions run on ({len(first)} + {len(recs) - len(first)} records, rc {rc})")
-        if not first or len(first) == len(recs):
+        check(whole and done and rc == 0 and run_on and second_on,
+              f"3. dump of two requests: both DONE, exit 0, positions run on ({len(first)} + {len(recs) - len(first)} records, "
+              f"{'whole' if whole else 'cut inside a record'}, rc {rc})")
+        if not whole or not first or len(first) == len(recs):
             print("  (no dump of two requests: checks 4-6 cannot run)")
             return fails + 3
         write_override(ovr_both, recs)
