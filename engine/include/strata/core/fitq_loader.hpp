@@ -61,7 +61,8 @@ public:
         uint32_t M,
         uint32_t N,
         void* stream,
-        std::string& err) const;
+        std::string& err,
+        bool accumulate = false) const;
 
 private:
     struct Impl;

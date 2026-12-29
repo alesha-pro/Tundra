@@ -171,6 +171,108 @@ fitq_quantize_a8_f32_kernel(
     }
 }
 
+// Fused register-only FWHT-128 + normative block-128 A8 quantization kernel.
+// Eliminates global d_x_rot round-trip and merges 2 launches into 1 whenever rot_in == 128 and eff_blk == 128.
+// Grid: ceil(M * n_blocks / 4), Block: 128 (4 warps; 1 warp = 1 block of 128 elements, 4 floats/lane).
+__global__ void __launch_bounds__(128, 8)
+fitq_fwht128_quantize_a8_f32_kernel(
+    const float* __restrict__ x_in,
+    uint32_t M,
+    uint32_t K,
+    uint32_t n_blocks,
+    const uint32_t* __restrict__ signs,
+    int8_t* __restrict__ a_out,
+    float* __restrict__ scale_out,
+    int32_t* __restrict__ sum_out) {
+    const uint32_t warp_in_blk = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t gblk = blockIdx.x * 4u + warp_in_blk;
+    if (gblk >= M * n_blocks) return;
+
+    const uint32_t row = gblk / n_blocks;
+    const uint32_t blk = gblk - row * n_blocks;
+    const uint32_t col_base = blk * 128u;
+    const size_t base = static_cast<size_t>(row) * static_cast<size_t>(K) + static_cast<size_t>(col_base);
+    const uint32_t off = lane * 4u;
+
+    const float4 vf = *reinterpret_cast<const float4*>(x_in + base + off);
+    float v0 = vf.x, v1 = vf.y, v2 = vf.z, v3 = vf.w;
+
+    if (signs != nullptr) {
+        const uint32_t gc = col_base + off;
+        const uint32_t sw = signs[gc >> 5];
+        const uint32_t sh = gc & 31u;
+        if ((sw >> (sh + 0u)) & 1u) v0 = -v0;
+        if ((sw >> (sh + 1u)) & 1u) v1 = -v1;
+        if ((sw >> (sh + 2u)) & 1u) v2 = -v2;
+        if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
+    }
+
+    // In-thread Sylvester butterflies for stride 1 and stride 2.
+    {
+        const float a0 = v0 + v1, a1 = v0 - v1;
+        const float a2 = v2 + v3, a3 = v2 - v3;
+        v0 = a0 + a2; v2 = a0 - a2;
+        v1 = a1 + a3; v3 = a1 - a3;
+    }
+
+    // Warp-shuffle Sylvester butterflies for strides 4, 8, 16, 32, 64.
+    #pragma unroll
+    for (int xb = 1; xb <= 16; xb <<= 1) {
+        const bool hi = (lane & static_cast<uint32_t>(xb)) != 0u;
+        const float o0 = __shfl_xor_sync(0xFFFFFFFFu, v0, xb);
+        const float o1 = __shfl_xor_sync(0xFFFFFFFFu, v1, xb);
+        const float o2 = __shfl_xor_sync(0xFFFFFFFFu, v2, xb);
+        const float o3 = __shfl_xor_sync(0xFFFFFFFFu, v3, xb);
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    v0 *= kInvSqrt128;
+    v1 *= kInvSqrt128;
+    v2 *= kInvSqrt128;
+    v3 *= kInvSqrt128;
+
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    #pragma unroll
+    for (int xb = 16; xb >= 1; xb >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, xb));
+    }
+    if (amax < 1e-8f) amax = 1e-8f;
+    const float s_inv = 127.0f / amax;
+
+    auto qclamp = [s_inv](float x) -> int32_t {
+        float r = rintf(x * s_inv);
+        if (r < -127.0f) r = -127.0f;
+        if (r > 127.0f) r = 127.0f;
+        return static_cast<int32_t>(r);
+    };
+    const int32_t q0 = qclamp(v0);
+    const int32_t q1 = qclamp(v1);
+    const int32_t q2 = qclamp(v2);
+    const int32_t q3 = qclamp(v3);
+
+    const uint32_t packed =
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    *reinterpret_cast<uint32_t*>(a_out + base + off) = packed;
+
+    int32_t s = q0 + q1 + q2 + q3;
+    #pragma unroll
+    for (int xb = 16; xb >= 1; xb >>= 1) {
+        s += __shfl_xor_sync(0xFFFFFFFFu, s, xb);
+    }
+    if (lane == 0u) {
+        scale_out[gblk] = amax / 127.0f;
+        if (sum_out != nullptr) sum_out[gblk] = s;
+    }
+}
+
 }  // namespace
 
 // ---- FitqWorkspace ----
@@ -195,12 +297,13 @@ void FitqWorkspace::release() noexcept {
     if (d_w_i8)    { cudaFree(d_w_i8);    d_w_i8 = nullptr; }
     if (d_acc_i32) { cudaFree(d_acc_i32); d_acc_i32 = nullptr; }
     if (d_y_tmp)   { cudaFree(d_y_tmp);   d_y_tmp = nullptr; }
-    if (d_moe_mid) { cudaFree(d_moe_mid); d_moe_mid = nullptr; }
-    if (d_moe_act) { cudaFree(d_moe_act); d_moe_act = nullptr; }
-    if (d_moe_out) { cudaFree(d_moe_out); d_moe_out = nullptr; }
-    if (cublas_)   { cublasDestroy(cublas_); cublas_ = nullptr; }
+    if (d_moe_mid)  { cudaFree(d_moe_mid);  d_moe_mid = nullptr; }
+    if (d_moe_act)  { cudaFree(d_moe_act);  d_moe_act = nullptr; }
+    if (d_moe_out)  { cudaFree(d_moe_out);  d_moe_out = nullptr; }
+    if (d_moe_plan) { cudaFree(d_moe_plan); d_moe_plan = nullptr; }
+    if (cublas_)    { cublasDestroy(cublas_); cublas_ = nullptr; }
     cap_x_rot_ = cap_x_q_ = cap_x_blk_ = cap_w_i8_ = cap_acc_i32_ = cap_y_tmp_ = 0;
-    cap_moe_mid_ = cap_moe_act_ = cap_moe_out_ = 0;
+    cap_moe_mid_ = cap_moe_act_ = cap_moe_out_ = cap_moe_plan_ = 0;
 }
 
 template <typename T>
@@ -249,10 +352,23 @@ bool FitqWorkspace::ensure_out_tmp(size_t max_elements, std::string& err) {
 
 bool FitqWorkspace::ensure_moe_tmp(size_t max_tokens, size_t max_topk, size_t max_inter, size_t max_hidden, std::string& err) {
     const size_t slots = max_tokens * max_topk;
-    if (!ensure_buf(d_moe_mid, cap_moe_mid_, slots * 2u * max_inter, "d_moe_mid", err)) return false;
-    if (!ensure_buf(d_moe_act, cap_moe_act_, slots * max_inter, "d_moe_act", err)) return false;
-    if (!ensure_buf(d_moe_out, cap_moe_out_, slots * max_hidden, "d_moe_out", err)) return false;
+    if (max_inter > 0) {
+        if (!ensure_buf(d_moe_mid, cap_moe_mid_, slots * 2u * max_inter, "d_moe_mid", err)) return false;
+    }
+    if (max_hidden > 0) {
+        if (!ensure_buf(d_moe_act, cap_moe_act_, slots * max_inter, "d_moe_act", err)) return false;
+        if (!ensure_buf(d_moe_out, cap_moe_out_, slots * max_hidden, "d_moe_out", err)) return false;
+    }
     return true;
+}
+
+bool FitqWorkspace::ensure_moe_plan(size_t max_experts, size_t max_slots, std::string& err) {
+    // Layout: [1 n_work] + 3 * max_work (eid, off, cnt) + 2 * max_slots (sorted_slot, sorted_tok)
+    //       + max_experts (exp_cnt) + (max_experts + 1) (exp_off).
+    // max_work <= max_experts + max_slots / 32 + 16 (covers both decode and BM=32 prefill tiles).
+    const size_t max_work = max_experts + max_slots + 16u;
+    const size_t need = 16u + 3u * max_work + 2u * max_slots + 2u * max_experts + 16u;
+    return ensure_buf(d_moe_plan, cap_moe_plan_, need, "d_moe_plan", err);
 }
 
 static bool launch_fwht_f32(
@@ -303,9 +419,6 @@ bool fitq_rotate_quantize_a8_f32(
     int32_t* d_x_sum,
     cudaStream_t stream,
     std::string& err) {
-    if (!launch_fwht_f32(d_x_in, d_x_rot_scratch, M, K, rot_in, d_sign_in, true, stream, err)) {
-        return false;
-    }
     const uint32_t eff_blk = static_cast<uint32_t>(
         strata::quant::fitq::effective_a8_block_size(K, a8_block_size));
     if (eff_blk == 0 || (K % eff_blk) != 0) {
@@ -313,6 +426,16 @@ bool fitq_rotate_quantize_a8_f32(
         return false;
     }
     const uint32_t n_blocks = K / eff_blk;
+    if (rot_in == 128u && eff_blk == 128u && (K % 128u) == 0u) {
+        const uint32_t total_blks = M * n_blocks;
+        const uint32_t grid = (total_blks + 3u) >> 2;
+        fitq_fwht128_quantize_a8_f32_kernel<<<grid, 128, 0, stream>>>(
+            d_x_in, M, K, n_blocks, d_sign_in, d_x_q, d_x_scale, d_x_sum);
+        return cuda_check(cudaGetLastError(), "fitq_fwht128_quantize_a8_f32_kernel", err);
+    }
+    if (!launch_fwht_f32(d_x_in, d_x_rot_scratch, M, K, rot_in, d_sign_in, true, stream, err)) {
+        return false;
+    }
     const uint32_t grid = M * n_blocks;
     fitq_quantize_a8_f32_kernel<<<grid, 128, 0, stream>>>(
         d_x_rot_scratch, K, eff_blk, n_blocks, d_x_q, d_x_scale, d_x_sum);

@@ -6304,10 +6304,11 @@ int main(int argc, char** argv) {
         o.native_bf16 = o.native_bf16_extra = true;
         o.native_moe_combine = true;
         o.native_gdn = true;
+        o.native_router = true;
+        o.native_qsa = true;
         o.native_qsa_indexer = true;
         o.native_rope = true;
         o.native_ple_postops = true;
-        o.gr_fp32_activations = true;
         o.gr_native_mmvf = true;
         o.stream_token = true;
         o.expert_cache = 0;

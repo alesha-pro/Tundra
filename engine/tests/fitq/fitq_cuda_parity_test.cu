@@ -319,73 +319,91 @@ void test_mixed_code_moe_parity(FitqWorkspace& ws, cudaStream_t stream) {
     layer.d_gate_up = d_gu_arr;
     layer.d_down = d_dn_arr;
 
-    auto h_x = rand_f32(kM * kHidden, 0x9999u, 0.4f);
-    std::vector<int32_t> h_ids = {0, 2, 1, 3, 2, 0};
-    std::vector<float> h_wts = {0.6f, 0.4f, 0.7f, 0.3f, 0.55f, 0.45f};
-
-    // CPU reference MoE forward
-    std::vector<float> cpu_y(kM * kHidden, 0.0f);
-    for (uint32_t m = 0; m < kM; ++m) {
-        for (uint32_t k = 0; k < kTopK; ++k) {
-            const uint32_t eid = static_cast<uint32_t>(h_ids[m * kTopK + k]);
-            const float wt = h_wts[m * kTopK + k];
-            std::vector<float> mid(2u * kInter), act(kInter), out_e(kHidden);
-            CHECK(linear_forward_ref_f32(
-                      *code_spec(kGuCodes[eid]), gu_w[eid].data(), gu_sr[eid].data(), nullptr,
-                      0.1f, TileOrder::InputMajor, 1, 2u * kInter, kHidden, 128, h_gu_sin.data(),
-                      128, gu_sout[eid].data(), 128, h_x.data() + m * kHidden, mid.data()),
-                  "cpu moe gu");
-            for (uint32_t i = 0; i < kInter; ++i) {
-                const float g = mid[i];
-                act[i] = (g / (1.0f + std::exp(-g))) * mid[kInter + i];
-            }
-            CHECK(linear_forward_ref_f32(
-                      *code_spec(kDnCodes[eid]), dn_w[eid].data(), dn_sr[eid].data(), nullptr,
-                      (kDnCodes[eid] == FitqCode::Plain8) ? 1.0f : 0.1f, TileOrder::InputMajor,
-                      1, kHidden, kInter, 128, dn_sin[eid].data(), 128, dn_sout[eid].data(), 128,
-                      act.data(), out_e.data()),
-                  "cpu moe down");
-            for (uint32_t h = 0; h < kHidden; ++h) cpu_y[m * kHidden + h] += wt * out_e[h];
+    // Test decode (M=1, 3, 9) AND Ampere INT8 Tensor Core prefill BM=64 (M=37, 64) & BM=128 (M=128) + accumulate=true
+    for (uint32_t test_m : {1u, kM, 9u, 37u, 64u, 128u}) {
+        auto h_x = rand_f32(test_m * kHidden, 0x9999u + test_m * 17u, 0.4f);
+        std::vector<int32_t> h_ids(test_m * kTopK);
+        std::vector<float> h_wts(test_m * kTopK);
+        uint32_t s = 0x5151u + test_m * 31u;
+        for (uint32_t m = 0; m < test_m; ++m) {
+            const int32_t e0 = static_cast<int32_t>(xorshift32(s) % kExperts);
+            const int32_t e1 = static_cast<int32_t>((e0 + 1 + (xorshift32(s) % (kExperts - 1))) % kExperts);
+            h_ids[m * kTopK + 0] = e0;
+            h_ids[m * kTopK + 1] = e1;
+            const float w0 = 0.35f + 0.3f * static_cast<float>(xorshift32(s) & 255u) / 255.0f;
+            h_wts[m * kTopK + 0] = w0;
+            h_wts[m * kTopK + 1] = 1.0f - w0;
         }
+        const bool do_acc = (test_m == 9u || test_m == 37u);
+        auto h_seed = rand_f32(test_m * kHidden, 0xCAFEu + test_m, 0.2f);
+
+        std::vector<float> cpu_y(test_m * kHidden, 0.0f);
+        if (do_acc) cpu_y = h_seed;
+        for (uint32_t m = 0; m < test_m; ++m) {
+            for (uint32_t k = 0; k < kTopK; ++k) {
+                const uint32_t eid = static_cast<uint32_t>(h_ids[m * kTopK + k]);
+                const float wt = h_wts[m * kTopK + k];
+                std::vector<float> mid(2u * kInter), act(kInter), out_e(kHidden);
+                CHECK(linear_forward_ref_f32(
+                          *code_spec(kGuCodes[eid]), gu_w[eid].data(), gu_sr[eid].data(), nullptr,
+                          0.1f, TileOrder::InputMajor, 1, 2u * kInter, kHidden, 128, h_gu_sin.data(),
+                          128, gu_sout[eid].data(), 128, h_x.data() + m * kHidden, mid.data()),
+                      "cpu moe gu");
+                for (uint32_t i = 0; i < kInter; ++i) {
+                    const float g = mid[i];
+                    act[i] = (g / (1.0f + std::exp(-g))) * mid[kInter + i];
+                }
+                CHECK(linear_forward_ref_f32(
+                          *code_spec(kDnCodes[eid]), dn_w[eid].data(), dn_sr[eid].data(), nullptr,
+                          (kDnCodes[eid] == FitqCode::Plain8) ? 1.0f : 0.1f, TileOrder::InputMajor,
+                          1, kHidden, kInter, 128, dn_sin[eid].data(), 128, dn_sout[eid].data(), 128,
+                          act.data(), out_e.data()),
+                      "cpu moe down");
+                for (uint32_t h = 0; h < kHidden; ++h) cpu_y[m * kHidden + h] += wt * out_e[h];
+            }
+        }
+
+        float* d_x = nullptr;
+        float* d_y = nullptr;
+        int32_t* d_ids = nullptr;
+        float* d_wts = nullptr;
+        CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess, "malloc x");
+        CHECK(cudaMalloc(&d_y, cpu_y.size() * sizeof(float)) == cudaSuccess, "malloc y");
+        CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)) == cudaSuccess, "malloc ids");
+        CHECK(cudaMalloc(&d_wts, h_wts.size() * sizeof(float)) == cudaSuccess, "malloc wts");
+        CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "copy x");
+        if (do_acc) {
+            CHECK(cudaMemcpyAsync(d_y, h_seed.data(), h_seed.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "copy seed");
+        }
+        CHECK(cudaMemcpyAsync(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "copy ids");
+        CHECK(cudaMemcpyAsync(d_wts, h_wts.data(), h_wts.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "copy wts");
+
+        if (!fitq_moe_forward_f32(layer, ws, d_x, d_ids, d_wts, d_y, test_m, kTopK, do_acc, stream, err)) {
+            std::fprintf(stderr, "FAIL fitq_moe_forward_f32(M=%u): %s\n", test_m, err.c_str());
+            ++g_failures;
+        }
+
+        std::vector<float> gpu_y(cpu_y.size());
+        CHECK(cudaMemcpyAsync(gpu_y.data(), d_y, gpu_y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "copy y");
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync moe");
+
+        float max_diff = 0.0f;
+        float max_ref = 1e-6f;
+        for (size_t i = 0; i < cpu_y.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(cpu_y[i] - gpu_y[i]));
+            max_ref = std::max(max_ref, std::fabs(cpu_y[i]));
+        }
+        if (max_diff > 2e-3f * max_ref + 5e-4f) {
+            std::fprintf(stderr, "FAIL mixed-code MoE parity (M=%u, acc=%d): max_diff=%g max_ref=%g\n",
+                         test_m, do_acc ? 1 : 0, static_cast<double>(max_diff), static_cast<double>(max_ref));
+            ++g_failures;
+        }
+
+        cudaFree(d_x);
+        cudaFree(d_y);
+        cudaFree(d_ids);
+        cudaFree(d_wts);
     }
-
-    float* d_x = nullptr;
-    float* d_y = nullptr;
-    int32_t* d_ids = nullptr;
-    float* d_wts = nullptr;
-    CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess, "malloc x");
-    CHECK(cudaMalloc(&d_y, cpu_y.size() * sizeof(float)) == cudaSuccess, "malloc y");
-    CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)) == cudaSuccess, "malloc ids");
-    CHECK(cudaMalloc(&d_wts, h_wts.size() * sizeof(float)) == cudaSuccess, "malloc wts");
-    CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "copy x");
-    CHECK(cudaMemcpyAsync(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "copy ids");
-    CHECK(cudaMemcpyAsync(d_wts, h_wts.data(), h_wts.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "copy wts");
-
-    if (!fitq_moe_forward_f32(layer, ws, d_x, d_ids, d_wts, d_y, kM, kTopK, false, stream, err)) {
-        std::fprintf(stderr, "FAIL fitq_moe_forward_f32: %s\n", err.c_str());
-        ++g_failures;
-    }
-
-    std::vector<float> gpu_y(cpu_y.size());
-    CHECK(cudaMemcpyAsync(gpu_y.data(), d_y, gpu_y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "copy y");
-    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync moe");
-
-    float max_diff = 0.0f;
-    float max_ref = 1e-6f;
-    for (size_t i = 0; i < cpu_y.size(); ++i) {
-        max_diff = std::max(max_diff, std::fabs(cpu_y[i] - gpu_y[i]));
-        max_ref = std::max(max_ref, std::fabs(cpu_y[i]));
-    }
-    if (max_diff > 2e-3f * max_ref + 5e-4f) {
-        std::fprintf(stderr, "FAIL mixed-code MoE parity: max_diff=%g max_ref=%g\n",
-                     static_cast<double>(max_diff), static_cast<double>(max_ref));
-        ++g_failures;
-    }
-
-    cudaFree(d_x);
-    cudaFree(d_y);
-    cudaFree(d_ids);
-    cudaFree(d_wts);
     cudaFree(d_gu_arr);
     cudaFree(d_dn_arr);
     cudaFree(d_gu_sin);

@@ -117,31 +117,34 @@ public:
     bool ensure_gemm_i32(size_t max_elements, std::string& err);
     bool ensure_out_tmp(size_t max_elements, std::string& err);
     bool ensure_moe_tmp(size_t max_tokens, size_t max_topk, size_t max_inter, size_t max_hidden, std::string& err);
+    bool ensure_moe_plan(size_t max_experts, size_t max_slots, std::string& err);
 
     cublasHandle_t cublas() const noexcept { return cublas_; }
 
-    float*    d_x_rot   = nullptr;
-    int8_t*   d_x_q     = nullptr;
-    float*    d_x_scale = nullptr;
-    int32_t*  d_x_sum   = nullptr;
-    int8_t*   d_w_i8    = nullptr;
-    int32_t*  d_acc_i32 = nullptr;
-    float*    d_y_tmp   = nullptr;
-    float*    d_moe_mid = nullptr;  // [M * top_k * 2 * inter_dim]
-    float*    d_moe_act = nullptr;  // [M * top_k * inter_dim]
-    float*    d_moe_out = nullptr;  // [M * top_k * hidden_dim]
+    float*    d_x_rot    = nullptr;
+    int8_t*   d_x_q      = nullptr;
+    float*    d_x_scale  = nullptr;
+    int32_t*  d_x_sum    = nullptr;
+    int8_t*   d_w_i8     = nullptr;
+    int32_t*  d_acc_i32  = nullptr;
+    float*    d_y_tmp    = nullptr;
+    float*    d_moe_mid  = nullptr;  // [M * top_k * 2 * inter_dim]
+    float*    d_moe_act  = nullptr;  // [M * top_k * inter_dim]
+    float*    d_moe_out  = nullptr;  // [M * top_k * hidden_dim] (used only by fallback paths)
+    int32_t*  d_moe_plan = nullptr;  // GPU expert bucketing / tile work queue
 
 private:
     cublasHandle_t cublas_ = nullptr;
-    size_t cap_x_rot_   = 0;
-    size_t cap_x_q_     = 0;
-    size_t cap_x_blk_   = 0;
-    size_t cap_w_i8_    = 0;
-    size_t cap_acc_i32_ = 0;
-    size_t cap_y_tmp_   = 0;
-    size_t cap_moe_mid_ = 0;
-    size_t cap_moe_act_ = 0;
-    size_t cap_moe_out_ = 0;
+    size_t cap_x_rot_    = 0;
+    size_t cap_x_q_      = 0;
+    size_t cap_x_blk_    = 0;
+    size_t cap_w_i8_     = 0;
+    size_t cap_acc_i32_  = 0;
+    size_t cap_y_tmp_    = 0;
+    size_t cap_moe_mid_  = 0;
+    size_t cap_moe_act_  = 0;
+    size_t cap_moe_out_  = 0;
+    size_t cap_moe_plan_ = 0;
 };
 
 // Device bytes needed for one FitqUploadMatrixDesc (256-byte aligned sub-regions).
@@ -241,7 +244,8 @@ bool fitq_moe_forward_f32(
     cudaStream_t stream,
     std::string& err);
 
-// Write d_bo[m, h] = d_shared[m, h] * sigmoid(d_sg[m]) (used to seed MoE output before accumulate=true).
+// Write or add d_bo[m, h] (+)= d_shared[m, h] * sigmoid(d_sg[m]).
+// When d_sg == nullptr, gate weight is 1.0f.
 bool fitq_init_gated_shared_f32(
     const float* d_shared,
     const float* d_sg,
@@ -249,7 +253,8 @@ bool fitq_init_gated_shared_f32(
     uint32_t M,
     uint32_t N,
     cudaStream_t stream,
-    std::string& err);
+    std::string& err,
+    bool accumulate = false);
 
 #endif  // STRATA_FITQ_HAVE_CUDA
 

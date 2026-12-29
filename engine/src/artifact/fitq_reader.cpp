@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <set>
 
 #if defined(_WIN32)
@@ -1334,7 +1335,7 @@ struct FitqRowTable::Impl {
         std::string exact_dtype;
         float unit = 1.0f;
         std::vector<uint16_t> scales_fp16;
-        std::unique_ptr<strata::platform::DirectFile> direct;
+        size_t direct_idx = SIZE_MAX;
         uint32_t direct_align = 4096;
     };
 
@@ -1364,13 +1365,61 @@ struct FitqRowTable::Impl {
         return false;
     }
 
+    bool decode_row_f32(const Segment& seg, uint64_t local, const uint8_t* raw, float* out, std::string& err) const {
+        if (kind == FitqKind::Exact) {
+            if (!decode_exact_row_f32(raw, seg.exact_dtype, row_dim, out)) {
+                err = "FitqRowTable: exact row decode failed";
+                return false;
+            }
+            return true;
+        }
+        if (kind == FitqKind::Int8Row) {
+            const uint16_t sc = seg.scales_fp16[static_cast<size_t>(local)];
+            strata::quant::fitq::decode_int8row_f32(raw, sc, row_dim, out);
+            return true;
+        }
+        const uint16_t sc = seg.scales_fp16[static_cast<size_t>(local)];
+        const FitqCodeSpec* spec = strata::quant::fitq::code_spec(seg.code);
+        if (!spec || !strata::quant::fitq::decode_packedrow_f32(
+                         *spec, reinterpret_cast<const uint32_t*>(raw), sc, seg.unit, row_dim, out)) {
+            err = "FitqRowTable: packedrow decode failed";
+            return false;
+        }
+        return true;
+    }
+
+    const Segment* find_seg(uint64_t row_idx) const noexcept {
+        if (row_idx >= total_rows || segments.empty()) return nullptr;
+        auto it = std::upper_bound(
+            segments.begin(), segments.end(), row_idx,
+            [](uint64_t r, const Segment& s) { return r < s.row_begin; });
+        if (it == segments.begin()) return nullptr;
+        --it;
+        if (row_idx >= it->row_begin && row_idx < it->row_begin + it->row_count) return &(*it);
+        return nullptr;
+    }
+
+    static constexpr size_t kWaveMax = 512;
+    static constexpr uint64_t kEmptyTag = ~0ull;
+
     bool open = false;
     FitqKind kind = FitqKind::Unknown;
     FitqTableIoMode io_mode = FitqTableIoMode::Mmap;
     size_t row_dim = 0;
+    size_t uniform_row_bytes = 0;
     uint64_t total_rows = 0;
     std::vector<Segment> segments;
     std::vector<std::unique_ptr<FitqArchive::MappedShard>> owned_maps;
+    std::vector<std::unique_ptr<strata::platform::DirectFile>> direct_files;
+
+    // Reusable aligned staging slab & direct-mapped in-RAM row cache for Direct mode (protected by io_mu).
+    mutable std::mutex io_mu;
+    void* slab_buf = nullptr;
+    size_t slab_stride = 0;
+    size_t cache_slots = 0;   // power of 2 when enabled
+    uint32_t cache_shift = 0;
+    mutable std::vector<uint64_t> cache_tags;
+    mutable std::vector<uint8_t> cache_raw;
 };
 
 FitqRowTable::FitqRowTable() : impl_(std::make_unique<Impl>()) {}
@@ -1378,11 +1427,21 @@ FitqRowTable::~FitqRowTable() { close(); }
 
 void FitqRowTable::close() {
     if (!impl_) return;
+    if (impl_->slab_buf) {
+        strata::platform::DirectFile::free_aligned(impl_->slab_buf);
+        impl_->slab_buf = nullptr;
+    }
+    impl_->slab_stride = 0;
+    impl_->cache_slots = 0;
+    impl_->cache_tags.clear();
+    impl_->cache_raw.clear();
     impl_->open = false;
     impl_->kind = FitqKind::Unknown;
     impl_->row_dim = 0;
+    impl_->uniform_row_bytes = 0;
     impl_->total_rows = 0;
     impl_->segments.clear();
+    impl_->direct_files.clear();
     impl_->owned_maps.clear();
 }
 
@@ -1402,7 +1461,10 @@ bool FitqRowTable::open(const FitqArchive& archive, const std::vector<std::strin
 
     impl_->io_mode = io_mode;
     std::unordered_map<std::string, const uint8_t*> mapped_by_path;
+    std::unordered_map<std::string, size_t> direct_by_path;
     uint64_t cursor = 0;
+    size_t max_read_stride = 4096;
+    bool row_bytes_uniform = true;
 
     for (const auto& name : tensor_names) {
         const FitqTensor* t = archive.find(name);
@@ -1475,13 +1537,29 @@ bool FitqRowTable::open(const FitqArchive& archive, const std::vector<std::strin
             }
         }
 
+        if (impl_->uniform_row_bytes == 0) {
+            impl_->uniform_row_bytes = seg.row_bytes;
+        } else if (impl_->uniform_row_bytes != seg.row_bytes) {
+            row_bytes_uniform = false;
+        }
+
         if (io_mode == FitqTableIoMode::Direct) {
-            seg.direct = std::make_unique<strata::platform::DirectFile>();
-            if (!seg.direct->open(seg.file_path, err)) {
-                close();
-                return false;
+            auto dit = direct_by_path.find(seg.file_path);
+            if (dit == direct_by_path.end()) {
+                auto df = std::make_unique<strata::platform::DirectFile>();
+                if (!df->open(seg.file_path, err)) {
+                    close();
+                    return false;
+                }
+                const size_t idx = impl_->direct_files.size();
+                impl_->direct_files.push_back(std::move(df));
+                dit = direct_by_path.emplace(seg.file_path, idx).first;
             }
-            seg.direct_align = seg.direct->sector_alignment();
+            seg.direct_idx = dit->second;
+            seg.direct_align = impl_->direct_files[seg.direct_idx]->sector_alignment();
+            const size_t worst = static_cast<size_t>(
+                ((seg.row_bytes + 2ull * seg.direct_align - 1ull) / seg.direct_align) * seg.direct_align);
+            if (worst > max_read_stride) max_read_stride = worst;
         } else {
             auto it = mapped_by_path.find(seg.file_path);
             if (it == mapped_by_path.end()) {
@@ -1499,6 +1577,27 @@ bool FitqRowTable::open(const FitqArchive& archive, const std::vector<std::strin
 
         cursor += rows;
         impl_->segments.push_back(std::move(seg));
+    }
+
+    if (io_mode == FitqTableIoMode::Direct) {
+        impl_->slab_stride = max_read_stride;
+        impl_->slab_buf = strata::platform::DirectFile::alloc_aligned(Impl::kWaveMax * impl_->slab_stride);
+        if (!impl_->slab_buf) {
+            close();
+            err = "FitqRowTable: failed to allocate aligned I/O staging slab";
+            return false;
+        }
+        // Bounded direct-mapped in-RAM row cache (up to 1M rows matching Tundra's --ple-row-cache default).
+        if (row_bytes_uniform && impl_->uniform_row_bytes > 0 && cursor > 1024) {
+            size_t slots = (impl_->uniform_row_bytes <= 512) ? (1u << 20) : (1u << 16);  // 1,048,576 or 65,536
+            while (slots > 1024 && slots > cursor) slots >>= 1;
+            uint32_t bits = 0;
+            for (size_t s = slots; s > 1; s >>= 1) ++bits;
+            impl_->cache_slots = slots;
+            impl_->cache_shift = 64u - bits;
+            impl_->cache_tags.assign(slots, Impl::kEmptyTag);
+            impl_->cache_raw.resize(slots * impl_->uniform_row_bytes);
+        }
     }
 
     impl_->total_rows = cursor;
@@ -1522,150 +1621,148 @@ bool FitqRowTable::read_rows_f32(const uint64_t* row_indices, size_t count, floa
     }
 
     const size_t dim = impl_->row_dim;
-    auto find_seg = [&](uint64_t row_idx) -> const Impl::Segment* {
-        for (const auto& s : impl_->segments) {
-            if (row_idx >= s.row_begin && row_idx < s.row_begin + s.row_count) return &s;
-        }
-        return nullptr;
-    };
 
     if (impl_->io_mode == FitqTableIoMode::Mmap) {
         for (size_t i = 0; i < count; ++i) {
-            const Impl::Segment* seg = find_seg(row_indices[i]);
+            const Impl::Segment* seg = impl_->find_seg(row_indices[i]);
             if (!seg) {
                 err = "FitqRowTable: row index out of range: " + std::to_string(row_indices[i]);
                 return false;
             }
             const uint64_t local = row_indices[i] - seg->row_begin;
             const uint8_t* raw = seg->mmap_data + local * seg->row_bytes;
-            if (impl_->kind == FitqKind::Exact) {
-                if (!Impl::decode_exact_row_f32(raw, seg->exact_dtype, dim, out_f32 + i * dim)) {
-                    err = "FitqRowTable: exact row decode failed";
-                    return false;
-                }
-            } else if (impl_->kind == FitqKind::Int8Row) {
-                const uint16_t sc = seg->scales_fp16[static_cast<size_t>(local)];
-                strata::quant::fitq::decode_int8row_f32(raw, sc, dim, out_f32 + i * dim);
-            } else {
-                const uint16_t sc = seg->scales_fp16[static_cast<size_t>(local)];
-                const FitqCodeSpec* spec = strata::quant::fitq::code_spec(seg->code);
-                if (!spec || !strata::quant::fitq::decode_packedrow_f32(
-                                 *spec, reinterpret_cast<const uint32_t*>(raw), sc, seg->unit, dim, out_f32 + i * dim)) {
-                    err = "FitqRowTable: packedrow decode failed";
-                    return false;
-                }
-            }
+            if (!impl_->decode_row_f32(*seg, local, raw, out_f32 + i * dim, err)) return false;
         }
         return true;
     }
 
-    // Direct I/O batch path: align every read to hardware sector_alignment().
-    struct Pending {
+    // Direct I/O batch path:
+    //   1) Serve hot rows directly from the bounded direct-mapped RAM row cache.
+    //   2) Deduplicate cache misses across the batch.
+    //   3) Issue waves of up to kWaveMax=256 parallel O_DIRECT reads across shared per-file DirectFiles
+    //      using the pre-allocated aligned staging slab (zero per-call malloc/free).
+    std::lock_guard<std::mutex> lk(impl_->io_mu);
+
+    const bool use_cache = (impl_->cache_slots > 0);
+    const size_t rb = impl_->uniform_row_bytes;
+
+    struct MissInfo {
+        uint64_t row_idx = 0;
         const Impl::Segment* seg = nullptr;
         uint64_t local = 0;
-        size_t out_idx = 0;
-        size_t inner_off = 0;
-        void* buf = nullptr;
+        size_t first_out = 0;
     };
-    std::vector<Pending> pendings;
-    pendings.reserve(count);
+    struct DupCopy {
+        size_t dst_out = 0;
+        size_t src_out = 0;
+    };
 
-    auto cleanup = [&]() {
-        for (auto& p : pendings) {
-            if (p.buf) strata::platform::DirectFile::free_aligned(p.buf);
-        }
-        pendings.clear();
-    };
+    std::vector<MissInfo> misses;
+    std::vector<DupCopy> dups;
+    std::unordered_map<uint64_t, size_t> seen_miss;
+    if (count >= 32) {
+        misses.reserve(count / 2 + 16);
+        seen_miss.reserve(count);
+    } else {
+        misses.reserve(count);
+    }
 
     for (size_t i = 0; i < count; ++i) {
-        const Impl::Segment* seg = find_seg(row_indices[i]);
-        if (!seg || !seg->direct) {
-            cleanup();
-            err = "FitqRowTable: row index out of range: " + std::to_string(row_indices[i]);
+        const uint64_t r = row_indices[i];
+        const Impl::Segment* seg = impl_->find_seg(r);
+        if (!seg || seg->direct_idx >= impl_->direct_files.size()) {
+            err = "FitqRowTable: row index out of range: " + std::to_string(r);
             return false;
         }
-        const uint64_t local = row_indices[i] - seg->row_begin;
-        const uint64_t abs_off = seg->data_offset + local * seg->row_bytes;
-        const uint64_t align = seg->direct_align;
-        const uint64_t aligned_off = abs_off & ~(align - 1ull);
-        const size_t inner = static_cast<size_t>(abs_off - aligned_off);
-        const uint64_t aligned_len = ((static_cast<uint64_t>(inner) + seg->row_bytes + align - 1ull) / align) * align;
+        const uint64_t local = r - seg->row_begin;
+        if (use_cache) {
+            const size_t slot = static_cast<size_t>((r * 0x9E3779B97F4A7C15ull) >> impl_->cache_shift);
+            if (impl_->cache_tags[slot] == r) {
+                if (!impl_->decode_row_f32(*seg, local, impl_->cache_raw.data() + slot * rb, out_f32 + i * dim, err)) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        if (count >= 16) {
+            auto it = seen_miss.find(r);
+            if (it != seen_miss.end()) {
+                dups.push_back(DupCopy{i, it->second});
+                continue;
+            }
+            seen_miss.emplace(r, i);
+        }
+        misses.push_back(MissInfo{r, seg, local, i});
+    }
 
-        void* buf = strata::platform::DirectFile::alloc_aligned(static_cast<size_t>(aligned_len));
-        if (!buf) {
-            cleanup();
-            err = "FitqRowTable: aligned allocation failed";
-            return false;
-        }
-        pendings.push_back(Pending{seg, local, i, inner, buf});
-        if (!seg->direct->submit(aligned_off, buf, static_cast<uint32_t>(aligned_len), i, err)) {
-            cleanup();
-            return false;
+    if (!misses.empty()) {
+        const size_t n_files = impl_->direct_files.size();
+        std::vector<size_t> file_need(n_files, 0);
+        std::vector<size_t> wave_inner(Impl::kWaveMax, 0);
+        std::vector<strata::platform::Completion> comps(64);
+        auto* slab = static_cast<uint8_t*>(impl_->slab_buf);
+
+        for (size_t w0 = 0; w0 < misses.size(); w0 += Impl::kWaveMax) {
+            const size_t wn = std::min<size_t>(Impl::kWaveMax, misses.size() - w0);
+            std::fill(file_need.begin(), file_need.end(), 0);
+
+            for (size_t j = 0; j < wn; ++j) {
+                const auto& m = misses[w0 + j];
+                const uint64_t abs_off = m.seg->data_offset + m.local * m.seg->row_bytes;
+                const uint64_t align = m.seg->direct_align;
+                const uint64_t aligned_off = abs_off & ~(align - 1ull);
+                const size_t inner = static_cast<size_t>(abs_off - aligned_off);
+                const uint64_t aligned_len =
+                    ((static_cast<uint64_t>(inner) + m.seg->row_bytes + align - 1ull) / align) * align;
+                wave_inner[j] = inner;
+                void* buf = slab + j * impl_->slab_stride;
+                if (!impl_->direct_files[m.seg->direct_idx]->submit(
+                        aligned_off, buf, static_cast<uint32_t>(aligned_len), j, err)) {
+                    return false;
+                }
+                ++file_need[m.seg->direct_idx];
+            }
+
+            for (size_t fi = 0; fi < n_files; ++fi) {
+                size_t got = 0;
+                const size_t need = file_need[fi];
+                while (got < need) {
+                    const int n = impl_->direct_files[fi]->wait(comps.data(), static_cast<int>(comps.size()), -1);
+                    if (n <= 0) {
+                        err = "FitqRowTable: DirectFile wait error";
+                        return false;
+                    }
+                    for (int k = 0; k < n; ++k) {
+                        if (comps[k].tag == strata::platform::DirectFile::WAKE_TAG) continue;
+                        if (!comps[k].ok || comps[k].tag >= wn) {
+                            err = "FitqRowTable: DirectFile read failed";
+                            return false;
+                        }
+                        const size_t j = static_cast<size_t>(comps[k].tag);
+                        const auto& m = misses[w0 + j];
+                        const size_t inner = wave_inner[j];
+                        if (comps[k].bytes < inner + m.seg->row_bytes) {
+                            err = "FitqRowTable: short direct read";
+                            return false;
+                        }
+                        const uint8_t* raw = slab + j * impl_->slab_stride + inner;
+                        if (use_cache) {
+                            const size_t slot = static_cast<size_t>((m.row_idx * 0x9E3779B97F4A7C15ull) >> impl_->cache_shift);
+                            impl_->cache_tags[slot] = m.row_idx;
+                            std::memcpy(impl_->cache_raw.data() + slot * rb, raw, rb);
+                        }
+                        if (!impl_->decode_row_f32(*m.seg, m.local, raw, out_f32 + m.first_out * dim, err)) {
+                            return false;
+                        }
+                        ++got;
+                    }
+                }
+            }
         }
     }
 
-    // Collect completions per unique DirectFile
-    std::vector<bool> done(count, false);
-    size_t completed = 0;
-    std::vector<strata::platform::Completion> comps(64);
-    for (const auto& seg : impl_->segments) {
-        size_t need_here = 0;
-        for (const auto& p : pendings) {
-            if (p.seg == &seg) ++need_here;
-        }
-        size_t got_here = 0;
-        while (got_here < need_here) {
-            const int n = seg.direct->wait(comps.data(), static_cast<int>(comps.size()), -1);
-            if (n <= 0) {
-                cleanup();
-                err = "FitqRowTable: DirectFile wait error";
-                return false;
-            }
-            for (int k = 0; k < n; ++k) {
-                if (comps[k].tag == strata::platform::DirectFile::WAKE_TAG) continue;
-                if (!comps[k].ok || comps[k].tag >= pendings.size()) {
-                    cleanup();
-                    err = "FitqRowTable: DirectFile read failed";
-                    return false;
-                }
-                const auto& p = pendings[static_cast<size_t>(comps[k].tag)];
-                if (comps[k].bytes < p.inner_off + p.seg->row_bytes) {
-                    cleanup();
-                    err = "FitqRowTable: short direct read";
-                    return false;
-                }
-                const uint8_t* raw = static_cast<const uint8_t*>(p.buf) + p.inner_off;
-                if (impl_->kind == FitqKind::Exact) {
-                    if (!Impl::decode_exact_row_f32(raw, p.seg->exact_dtype, dim, out_f32 + p.out_idx * dim)) {
-                        cleanup();
-                        err = "FitqRowTable: exact direct decode failed";
-                        return false;
-                    }
-                } else if (impl_->kind == FitqKind::Int8Row) {
-                    const uint16_t sc = p.seg->scales_fp16[static_cast<size_t>(p.local)];
-                    strata::quant::fitq::decode_int8row_f32(raw, sc, dim, out_f32 + p.out_idx * dim);
-                } else {
-                    const uint16_t sc = p.seg->scales_fp16[static_cast<size_t>(p.local)];
-                    const FitqCodeSpec* spec = strata::quant::fitq::code_spec(p.seg->code);
-                    if (!spec || !strata::quant::fitq::decode_packedrow_f32(
-                                     *spec, reinterpret_cast<const uint32_t*>(raw), sc, p.seg->unit,
-                                     dim, out_f32 + p.out_idx * dim)) {
-                        cleanup();
-                        err = "FitqRowTable: packedrow direct decode failed";
-                        return false;
-                    }
-                }
-                done[p.out_idx] = true;
-                ++got_here;
-                ++completed;
-            }
-        }
-    }
-
-    cleanup();
-    if (completed != count) {
-        err = "FitqRowTable: incomplete batch";
-        return false;
+    for (const auto& d : dups) {
+        std::memcpy(out_f32 + d.dst_out * dim, out_f32 + d.src_out * dim, dim * sizeof(float));
     }
     return true;
 }

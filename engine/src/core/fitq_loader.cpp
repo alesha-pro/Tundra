@@ -2,6 +2,7 @@
 // src/core/fitq_loader.cpp - Thin bridge loading FITQ 2.0 and deprecated FITQ 1.0 checkpoints into
 // Tundra's WeightTable, NativeHead, NativeEmbed, and FitqMoeStore via model-agnostic strata_fitq.
 #include "strata/core/fitq_loader.hpp"
+#include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/weights.hpp"
 
@@ -331,7 +332,9 @@ struct FitqMoeStore::Impl {
     std::vector<strata::kernels::fitq::FitqMoeLayerDevice> layers;
     std::vector<void*> desc_allocs;
     std::vector<void*> sign_allocs;
-    mutable strata::kernels::fitq::FitqWorkspace ws;
+    mutable uint32_t decode_max_m = 0;
+    mutable strata::kernels::fitq::FitqWorkspace ws_decode;
+    mutable strata::kernels::fitq::FitqWorkspace ws_prefill;
 };
 
 FitqMoeStore::FitqMoeStore() : impl_(std::make_unique<Impl>()) {}
@@ -339,7 +342,9 @@ FitqMoeStore::~FitqMoeStore() { unload(); }
 
 void FitqMoeStore::unload() noexcept {
     if (!impl_) return;
-    impl_->ws.release();
+    impl_->ws_decode.release();
+    impl_->ws_prefill.release();
+    impl_->decode_max_m = 0;
     for (void* p : impl_->desc_allocs) cudaFree(p);
     for (void* p : impl_->sign_allocs) cudaFree(p);
     if (impl_->d_arena) cudaFree(impl_->d_arena);
@@ -362,11 +367,14 @@ uint64_t FitqMoeStore::weight_bytes() const noexcept { return impl_ ? impl_->tot
 
 bool FitqMoeStore::prepare_workspace(uint32_t max_tokens, uint32_t top_k, std::string& err) const {
     if (!loaded()) return true;
-    const uint32_t chunk_m = std::min<uint32_t>(max_tokens, 256u);
+    const uint32_t chunk_m = std::min<uint32_t>(max_tokens, 64u);
     const uint32_t slots = chunk_m * top_k;
     const uint32_t max_k = std::max(impl_->hidden_dim, impl_->inter_dim);
-    if (!impl_->ws.ensure_act(slots, max_k, 16u, err)) return false;
-    if (!impl_->ws.ensure_moe_tmp(chunk_m, top_k, impl_->inter_dim, impl_->hidden_dim, err)) return false;
+    const uint32_t n_exp = impl_->layers.empty() ? 256u : impl_->layers[0].n_experts;
+    if (!impl_->ws_decode.ensure_act(slots, max_k, 16u, err)) return false;
+    if (!impl_->ws_decode.ensure_moe_tmp(chunk_m, top_k, impl_->inter_dim, impl_->hidden_dim, err)) return false;
+    if (!impl_->ws_decode.ensure_moe_plan(n_exp, slots, err)) return false;
+    impl_->decode_max_m = std::max(impl_->decode_max_m, chunk_m);
     return true;
 }
 
@@ -722,9 +730,11 @@ bool FitqMoeStore::forward_layer(
         err = "FitqMoeStore::forward_layer: layer " + std::to_string(layer) + " not loaded";
         return false;
     }
+    // Keep ws_decode pointers immutable for captured CUDA verify graphs; prefill (M > decode_max_m) uses ws_prefill.
+    auto& ws = (M <= impl_->decode_max_m && impl_->decode_max_m > 0u) ? impl_->ws_decode : impl_->ws_prefill;
     return strata::kernels::fitq::fitq_moe_forward_f32(
         impl_->layers[static_cast<size_t>(layer - impl_->layer_lo)],
-        impl_->ws, d_x_in, d_expert_ids, d_expert_weights, d_y_out, M, top_k, accumulate,
+        ws, d_x_in, d_expert_ids, d_expert_weights, d_y_out, M, top_k, accumulate,
         static_cast<cudaStream_t>(stream), err);
 }
 
@@ -735,9 +745,10 @@ bool FitqMoeStore::init_gated_shared(
     uint32_t M,
     uint32_t N,
     void* stream,
-    std::string& err) const {
+    std::string& err,
+    bool accumulate) const {
     return strata::kernels::fitq::fitq_init_gated_shared_f32(
-        d_shared, d_sg, d_bo, M, N, static_cast<cudaStream_t>(stream), err);
+        d_shared, d_sg, d_bo, M, N, static_cast<cudaStream_t>(stream), err, accumulate);
 }
 
 // ---- WeightTable::fitq_pool_bytes & load_fitq ----
@@ -770,15 +781,16 @@ bool WeightTable::fitq_pool_bytes(const FitqArchive& archive, const ModelGeometr
     add(static_cast<uint64_t>(HCN) * static_cast<uint64_t>(HCLR) * 2ull);
     add(static_cast<uint64_t>(HCLR) * static_cast<uint64_t>(HCN) * 2ull);
 
+    const bool use_hc_q8 = (HCN % 32 == 0 && HCLR % 32 == 0);
     for (int L = layer_lo; L < layer_hi; ++L) {
         add(static_cast<uint64_t>(HCN) * 4ull);
         add(static_cast<uint64_t>(HCN) * static_cast<uint64_t>(HC) * 2ull);
-        add(static_cast<uint64_t>(HCLR) * static_cast<uint64_t>(HCN) * 2ull);
-        add(static_cast<uint64_t>(HCN) * static_cast<uint64_t>(HCLR) * 2ull);
+        add(use_hc_q8 ? q8_0_bytes(HCLR, HCN) : (static_cast<uint64_t>(HCLR) * static_cast<uint64_t>(HCN) * 2ull));
+        add(use_hc_q8 ? q8_0_bytes(HCN, HCLR) : (static_cast<uint64_t>(HCN) * static_cast<uint64_t>(HCLR) * 2ull));
         add(static_cast<uint64_t>(HCN) * 4ull);
         add(static_cast<uint64_t>(HCN) * static_cast<uint64_t>(HC) * 2ull);
-        add(static_cast<uint64_t>(HCLR) * static_cast<uint64_t>(HCN) * 2ull);
-        add(static_cast<uint64_t>(HCN) * static_cast<uint64_t>(HCLR) * 2ull);
+        add(use_hc_q8 ? q8_0_bytes(HCLR, HCN) : (static_cast<uint64_t>(HCLR) * static_cast<uint64_t>(HCN) * 2ull));
+        add(use_hc_q8 ? q8_0_bytes(HCN, HCLR) : (static_cast<uint64_t>(HCN) * static_cast<uint64_t>(HCLR) * 2ull));
         add(static_cast<uint64_t>(N) * static_cast<uint64_t>(NE) * 2ull);
         add(static_cast<uint64_t>(N) * 2ull);
         add(q8_0_bytes(FF, N));
@@ -945,12 +957,18 @@ bool WeightTable::load_fitq(const FitqArchive& archive, const ModelGeometry& g, 
         return put_bf16_host(gname, ne0, ne1, hb);
     };
 
+    size_t q8_inplace_packed = 0;
+    uint64_t q8_inplace_bytes = 0;
     auto load_decoded_q8 = [&](const std::string& fname, const std::string& gname, int64_t ne0, int64_t ne1,
                                GdnPerm perm, bool is_hc) -> bool {
         const FitqTensor* t = archive.find(fname);
         if (!t) { err = "FITQ: missing tensor '" + fname + "'"; return false; }
         const uint64_t nb = q8_0_bytes(ne1, ne0);
         uint8_t* dp = alloc(nb);
+        const bool do_inplace =
+            !is_hc && gname != "blk.1.ple_key.weight" &&
+            strata::kernels::native_q8_0_inplace_enabled() &&
+            strata::kernels::native_q8_0_inplace_eligible(static_cast<int>(ne0), static_cast<int>(ne1));
 
         if (perm == GdnPerm::None && t->kind != FitqKind::Exact) {
             strata::kernels::fitq::FitqUploadMatrixDesc probe{};
@@ -971,6 +989,15 @@ bool WeightTable::load_fitq(const FitqArchive& archive, const ModelGeometry& g, 
             if (ok) ok = ck_cuda(cudaStreamSynchronize(cs), gname.c_str(), err);
             cudaFree(d_tmp);
             if (!ok) return false;
+            if (do_inplace) {
+                std::vector<uint8_t> raw_q8(nb), packed_q8(nb);
+                if (!ck_cuda(cudaMemcpy(raw_q8.data(), dp, nb, cudaMemcpyDeviceToHost), gname.c_str(), err)) return false;
+                strata::kernels::native_q8_0_pack_host(raw_q8.data(), packed_q8.data(), static_cast<int>(ne0), static_cast<int>(ne1));
+                if (!ck_cuda(cudaMemcpy(dp, packed_q8.data(), nb, cudaMemcpyHostToDevice), gname.c_str(), err)) return false;
+                strata::kernels::native_q8_0_packed_register(dp, dp, static_cast<int>(ne0), static_cast<int>(ne1));
+                ++q8_inplace_packed;
+                q8_inplace_bytes += nb;
+            }
         } else {
             if (!decode_fitq_matrix_to_gpu_f32(archive, *t, d_f32_tmp, cs, err)) return false;
             std::vector<float> hf(static_cast<size_t>(ne1 * ne0));
@@ -979,8 +1006,18 @@ bool WeightTable::load_fitq(const FitqArchive& archive, const ModelGeometry& g, 
             apply_gdn_perm_host(hf, ne1, ne0, static_cast<int>(HV), static_cast<int>(HD), perm);
             std::vector<uint8_t> hq(nb);
             quantize_rows_f32_to_q8_0(hf.data(), hq.data(), ne1, ne0);
-            if (!ck_cuda(cudaMemcpyAsync(dp, hq.data(), nb, cudaMemcpyHostToDevice, cs), gname.c_str(), err) ||
-                !ck_cuda(cudaStreamSynchronize(cs), gname.c_str(), err)) return false;
+            if (do_inplace) {
+                std::vector<uint8_t> packed_q8(nb);
+                strata::kernels::native_q8_0_pack_host(hq.data(), packed_q8.data(), static_cast<int>(ne0), static_cast<int>(ne1));
+                if (!ck_cuda(cudaMemcpyAsync(dp, packed_q8.data(), nb, cudaMemcpyHostToDevice, cs), gname.c_str(), err) ||
+                    !ck_cuda(cudaStreamSynchronize(cs), gname.c_str(), err)) return false;
+                strata::kernels::native_q8_0_packed_register(dp, dp, static_cast<int>(ne0), static_cast<int>(ne1));
+                ++q8_inplace_packed;
+                q8_inplace_bytes += nb;
+            } else {
+                if (!ck_cuda(cudaMemcpyAsync(dp, hq.data(), nb, cudaMemcpyHostToDevice, cs), gname.c_str(), err) ||
+                    !ck_cuda(cudaStreamSynchronize(cs), gname.c_str(), err)) return false;
+            }
         }
 
         WeightRef r{};
@@ -988,6 +1025,7 @@ bool WeightTable::load_fitq(const FitqArchive& archive, const ModelGeometry& g, 
         if (is_hc) {
             r.kind = WeightKind::Bf16InF32;
             r.hc_q8 = dp;
+            r.bytes = nb;
             r.resident = false;
         } else {
             r.kind = WeightKind::Verbatim;
@@ -1025,18 +1063,24 @@ bool WeightTable::load_fitq(const FitqArchive& archive, const ModelGeometry& g, 
         return false;
     }
 
+    const bool use_hc_q8 = (HCN % 32 == 0 && HCLR % 32 == 0);
+    auto load_hc_mat = [&](const std::string& fn, const std::string& gn, int64_t ne0, int64_t ne1) -> bool {
+        return use_hc_q8 ? load_decoded_q8(fn, gn, ne0, ne1, GdnPerm::None, true)
+                         : load_decoded_bf16(fn, gn, ne0, ne1);
+    };
+
     for (int L = layer_lo; L < layer_hi; ++L) {
         const std::string fp = layers_pfx + std::to_string(L) + ".";
         const std::string gp = "blk." + std::to_string(L) + ".";
 
         if (!load_norm_f32(fp + "attn_hyper_connection.hc_norm.weight", gp + "hc_attn_norm.weight", HCN, true) ||
             !load_exact_bf16(fp + "attn_hyper_connection.block_inject_weight.weight", gp + "hc_attn_inject.weight", HCN, HC) ||
-            !load_decoded_bf16(fp + "attn_hyper_connection.input_mix_weight_down.weight", gp + "hc_attn_down.weight", HCN, HCLR) ||
-            !load_decoded_bf16(fp + "attn_hyper_connection.input_mix_weight_up.weight", gp + "hc_attn_up.weight", HCLR, HCN) ||
+            !load_hc_mat(fp + "attn_hyper_connection.input_mix_weight_down.weight", gp + "hc_attn_down.weight", HCN, HCLR) ||
+            !load_hc_mat(fp + "attn_hyper_connection.input_mix_weight_up.weight", gp + "hc_attn_up.weight", HCLR, HCN) ||
             !load_norm_f32(fp + "mlp_hyper_connection.hc_norm.weight", gp + "hc_ffn_norm.weight", HCN, true) ||
             !load_exact_bf16(fp + "mlp_hyper_connection.block_inject_weight.weight", gp + "hc_ffn_inject.weight", HCN, HC) ||
-            !load_decoded_bf16(fp + "mlp_hyper_connection.input_mix_weight_down.weight", gp + "hc_ffn_down.weight", HCN, HCLR) ||
-            !load_decoded_bf16(fp + "mlp_hyper_connection.input_mix_weight_up.weight", gp + "hc_ffn_up.weight", HCLR, HCN) ||
+            !load_hc_mat(fp + "mlp_hyper_connection.input_mix_weight_down.weight", gp + "hc_ffn_down.weight", HCN, HCLR) ||
+            !load_hc_mat(fp + "mlp_hyper_connection.input_mix_weight_up.weight", gp + "hc_ffn_up.weight", HCLR, HCN) ||
             !load_exact_bf16(fp + "mlp.gate.weight", gp + "ffn_gate_inp.weight", N, NE) ||
             !load_exact_bf16(fp + "mlp.shared_expert_gate.weight", gp + "ffn_gate_inp_shexp.weight", N, 0) ||
             !load_decoded_q8(fp + "mlp.shared_expert.gate_proj.weight", gp + "ffn_gate_shexp.weight", N, FF, GdnPerm::None, false) ||
@@ -1130,6 +1174,13 @@ bool WeightTable::load_fitq(const FitqArchive& archive, const ModelGeometry& g, 
     }
 
     cleanup();
+    if (q8_inplace_packed > 0) {
+        std::fprintf(stderr, "strata: FITQ dense Q8_0 packed in-place (%zu matrices, %.1f MiB, +0.0 MiB VRAM)\n",
+                     q8_inplace_packed, static_cast<double>(q8_inplace_bytes) / 1048576.0);
+    }
+    if (use_hc_q8 && !NativeDense::prepare_fitq_hc_q8(*this, err)) {
+        return false;
+    }
     report_.tensors = table_.size();
     report_.arena_bytes = align_up_256(pos);
     report_.upload_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
@@ -1245,7 +1296,10 @@ bool NativeHead::load_fitq(const FitqArchive& archive, int64_t n_in, int64_t n_o
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {
             bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
-            if (bitplane_ != nullptr) ++bitplane_gen_;
+            if (bitplane_ != nullptr) {
+                ++bitplane_gen_;
+                std::fprintf(stderr, "strata: FITQ exact bit-plane LM head enabled (Q8_0)\n");
+            }
         } else {
             (void) cudaGetLastError();
         }
@@ -1326,7 +1380,7 @@ bool FitqMoeStore::forward_layer(int, const float*, const int32_t*, const float*
     err = "FITQ execution requires CUDA build";
     return false;
 }
-bool FitqMoeStore::init_gated_shared(const float*, const float*, float*, uint32_t, uint32_t, void*, std::string& err) const {
+bool FitqMoeStore::init_gated_shared(const float*, const float*, float*, uint32_t, uint32_t, void*, std::string& err, bool) const {
     err = "FITQ execution requires CUDA build";
     return false;
 }

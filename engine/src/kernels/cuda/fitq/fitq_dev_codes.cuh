@@ -391,4 +391,168 @@ __device__ __forceinline__ void decode_half_row_const(
     }
 }
 
+// Lane-invariant precomputed metadata for all planar V=4 FITQ 2.0 codes with fb in {0,1,2,4}
+// (fq2p5, fq3, fq3p5, fq4, fq4p5, fq5p5, fq6) and deprecated v1 t3p5, t4, t6.
+// Computed ONCE per warp lane before the K-loop so every 16x16 tile decodes in ~14 ALU ops with zero branches.
+struct PrecomputedV4Lane {
+    uint32_t k0_0, k1_0, k0_1, k1_1;
+    uint32_t xor_mask;
+    uint32_t fw_mask;
+    uint8_t  i0_a, i0_b, i1_a, i1_b;
+    uint8_t  off0, off1, rshift, q_mode;  // q_mode: 0=Q2, 1=Q3, 2=Q4
+    uint8_t  fw_idx, fs0, fs1, delta_sh;  // t0=even, t1=t0+1 share fw_idx for fb in {0,1,2,4}; base for fb==3
+    uint8_t  sc_mode;                     // 0: sc=1, 1: sc=3, 2: fb3 (sc=4, delta=7)
+    uint8_t  w_words;
+    uint8_t  valid;
+};
+
+__host__ __device__ __forceinline__ bool is_precomputed_v4_code(uint8_t code_u8) {
+    switch (static_cast<FitqCode>(code_u8)) {
+        case FitqCode::Fq2p5: case FitqCode::Fq3: case FitqCode::Fq3p5:
+        case FitqCode::Fq4:   case FitqCode::Fq4p5: case FitqCode::Fq5:
+        case FitqCode::Fq5p5: case FitqCode::Fq6:
+#ifdef TUNDRA_FITQ_V1
+        case FitqCode::V1_T3p5: case FitqCode::V1_T4: case FitqCode::V1_T5: case FitqCode::V1_T6:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
+__device__ __forceinline__ PrecomputedV4Lane precompute_v4_lane(uint8_t code_u8, int row_in_tile, int half) {
+    PrecomputedV4Lane p{};
+    int wc = 0, ksc = 0, L = 0, fb = 0;
+    uint32_t xor_m = 0u;
+    uint8_t qm = 0u, ww = 0u, dsh = 0u, scm = 0u;
+    switch (static_cast<FitqCode>(code_u8)) {
+        case FitqCode::Fq2p5:  qm = 1u; wc = 20; ksc = 10; L = 32; fb = 0; scm = 0u; dsh = 0u; ww = 20u; break;
+        case FitqCode::Fq3:    qm = 0u; wc = 16; ksc = 8;  L = 32; fb = 1; scm = 0u; dsh = 3u; ww = 24u; break;
+        case FitqCode::Fq3p5:  qm = 0u; wc = 12; ksc = 6;  L = 24; fb = 2; scm = 0u; dsh = 2u; ww = 28u; break;
+        case FitqCode::Fq4:    qm = 1u; wc = 16; ksc = 8;  L = 32; fb = 2; scm = 0u; dsh = 2u; ww = 32u; break;
+        case FitqCode::Fq4p5:  qm = 1u; wc = 20; ksc = 10; L = 32; fb = 2; scm = 0u; dsh = 2u; ww = 36u; break;
+        case FitqCode::Fq5:    qm = 1u; wc = 16; ksc = 8;  L = 32; fb = 3; scm = 2u; dsh = 0u; ww = 40u; xor_m = 0x80808080u; break;
+        case FitqCode::Fq5p5:  qm = 1u; wc = 12; ksc = 6;  L = 24; fb = 4; scm = 1u; dsh = 2u; ww = 44u; xor_m = 0x80808080u; break;
+        case FitqCode::Fq6:    qm = 2u; wc = 16; ksc = 8;  L = 32; fb = 4; scm = 1u; dsh = 2u; ww = 48u; xor_m = 0x80808080u; break;
+#ifdef TUNDRA_FITQ_V1
+        case FitqCode::V1_T3p5: qm = 0u; wc = 12; ksc = 6; L = 24; fb = 2; scm = 0u; dsh = 2u; ww = 28u; break;
+        case FitqCode::V1_T4:   qm = 1u; wc = 16; ksc = 8; L = 32; fb = 2; scm = 0u; dsh = 2u; ww = 32u; break;
+        case FitqCode::V1_T5:   qm = 1u; wc = 16; ksc = 8; L = 32; fb = 3; scm = 2u; dsh = 0u; ww = 40u; xor_m = 0x80808080u; break;
+        case FitqCode::V1_T6:   qm = 2u; wc = 16; ksc = 8; L = 32; fb = 4; scm = 1u; dsh = 2u; ww = 48u; xor_m = 0x80808080u; break;
+#endif
+        default:
+            p.valid = 0u;
+            return p;
+    }
+
+    const int B = wc << 5;
+    const int t0 = 4 * row_in_tile + 2 * half;  // always even
+    const int t1 = t0 + 1;
+    int s0 = (t0 + 1) * ksc - L; if (s0 < 0) s0 += B;
+    int s1 = (t1 + 1) * ksc - L; if (s1 < 0) s1 += B;
+    const int i0a = s0 >> 5, i0b = (i0a + 1 == wc) ? 0 : (i0a + 1);
+    const int i1a = s1 >> 5, i1b = (i1a + 1 == wc) ? 0 : (i1a + 1);
+
+    p.i0_a = static_cast<uint8_t>(i0a);
+    p.i0_b = static_cast<uint8_t>(i0b);
+    p.i1_a = static_cast<uint8_t>(i1a);
+    p.i1_b = static_cast<uint8_t>(i1b);
+    p.off0 = static_cast<uint8_t>(s0 & 31);
+    p.off1 = static_cast<uint8_t>(s1 & 31);
+    p.rshift = static_cast<uint8_t>(32 - L);
+    p.q_mode = qm;
+    p.w_words = ww;
+    p.sc_mode = scm;
+    p.delta_sh = dsh;
+    p.xor_mask = xor_m;
+
+    const int ph0 = half ? 2 : 0;
+    const int ph1 = half ? 3 : 1;
+    p.k0_0 = hash_k0(ph0);
+    p.k1_0 = hash_k1(ph0);
+    p.k0_1 = hash_k0(ph1);
+    p.k1_1 = hash_k1(ph1);
+
+    if (fb == 0) {
+        p.fw_idx = 0u; p.fs0 = 0u; p.fs1 = 0u; p.fw_mask = 0u;
+    } else if (fb == 1) {
+        p.fw_idx = static_cast<uint8_t>(wc + (t0 >> 3));
+        p.fs0 = static_cast<uint8_t>(t0 & 7);
+        p.fs1 = static_cast<uint8_t>(t1 & 7);
+        p.fw_mask = 0x01010101u;
+    } else if (fb == 2) {
+        p.fw_idx = static_cast<uint8_t>(wc + (t0 >> 2));
+        p.fs0 = static_cast<uint8_t>(2 * (t0 & 3));
+        p.fs1 = static_cast<uint8_t>(2 * (t1 & 3));
+        p.fw_mask = 0x03030303u;
+    } else if (fb == 3) {
+        p.fw_idx = static_cast<uint8_t>(wc + 3 * (t0 >> 3));
+        p.fs0 = static_cast<uint8_t>(t0 & 7);  // always 0, 2, 4, or 6
+        p.fs1 = 0u;
+        p.fw_mask = 0x07070707u;
+    } else {
+        p.fw_idx = static_cast<uint8_t>(wc + (t0 >> 1));
+        p.fs0 = 0u;
+        p.fs1 = 4u;
+        p.fw_mask = 0x0F0F0F0Fu;
+    }
+    p.valid = 1u;
+    return p;
+}
+
+__device__ __forceinline__ void decode_half_row_precomputed(
+    const PrecomputedV4Lane& p,
+    const uint32_t* __restrict__ sw,
+    uint32_t& q0,
+    uint32_t& q1) {
+    const uint32_t st0 = __funnelshift_l(sw[p.i0_b], sw[p.i0_a], p.off0) >> p.rshift;
+    const uint32_t st1 = __funnelshift_l(sw[p.i1_b], sw[p.i1_a], p.off1) >> p.rshift;
+    const uint32_t A0 = st0 * p.k0_0;
+    const uint32_t A1 = st1 * p.k0_1;
+    uint32_t c0 = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4) & 0x0F0F0F0Fu);
+    uint32_t c1 = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4) & 0x0F0F0F0Fu);
+    if (p.sc_mode == 0u) {
+        // Fast path for >96% of experts (fq2p5, fq3, fq3p5, fq4, fq4p5, v1 t3p5, t4): sc=1, xor=0, no q4/fb3.
+        if (p.q_mode != 0u) {
+            c0 += (st0 * p.k1_0) & 0x0F0F0F0Fu;
+            c1 += (st1 * p.k1_1) & 0x0F0F0F0Fu;
+        }
+        const uint32_t fw = sw[p.fw_idx];
+        q0 = c0 + (((fw >> p.fs0) & p.fw_mask) << p.delta_sh);
+        q1 = c1 + (((fw >> p.fs1) & p.fw_mask) << p.delta_sh);
+        return;
+    }
+    if (p.q_mode != 0u) {
+        const uint32_t B0 = st0 * p.k1_0;
+        const uint32_t B1 = st1 * p.k1_1;
+        c0 += (B0 & 0x0F0F0F0Fu);
+        c1 += (B1 & 0x0F0F0F0Fu);
+        if (p.q_mode == 2u) {
+            c0 += ((B0 >> 4) & 0x0F0F0F0Fu);
+            c1 += ((B1 >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+    if (p.sc_mode == 2u) {
+        const uint32_t g0 = sw[p.fw_idx + 0u];
+        const uint32_t g1 = sw[p.fw_idx + 1u];
+        const uint32_t g2 = sw[p.fw_idx + 2u];
+        uint32_t f0, f1;
+        if (p.fs0 == 0u)      { f0 = g0 & 0x07070707u; f1 = (g0 >> 3) & 0x07070707u; }
+        else if (p.fs0 == 2u) { f0 = g1 & 0x07070707u; f1 = (g1 >> 3) & 0x07070707u; }
+        else if (p.fs0 == 4u) { f0 = g2 & 0x07070707u; f1 = (g2 >> 3) & 0x07070707u; }
+        else {
+            f0 = ((g0 >> 6) & 0x03030303u) | ((g1 >> 4) & 0x04040404u);
+            f1 = ((g1 >> 7) & 0x01010101u) | ((g2 >> 5) & 0x06060606u);
+        }
+        q0 = ((c0 << 2) + 7u * f0) ^ p.xor_mask;
+        q1 = ((c1 << 2) + 7u * f1) ^ p.xor_mask;
+        return;
+    }
+    c0 += (c0 << 1);
+    c1 += (c1 << 1);
+    const uint32_t fw = sw[p.fw_idx];
+    q0 = (c0 + (((fw >> p.fs0) & p.fw_mask) << p.delta_sh)) ^ p.xor_mask;
+    q1 = (c1 + (((fw >> p.fs1) & p.fw_mask) << p.delta_sh)) ^ p.xor_mask;
+}
+
 }  // namespace strata::kernels::fitq::dev

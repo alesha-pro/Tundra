@@ -5092,7 +5092,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-            if (sg_gated_[grp]) {
+            if (sg_gated_[grp] && !fitq_layer) {
                 const auto& layout = strata::kernels::cpu::expert_layout();
                 const auto* fmt = layout.native && (size_t) l < layout.fmt.size() ? &layout.fmt[(size_t) l] : nullptr;
                 const operations::MoEBlockDesc op{n, {(int) K, (int) N, (int) g.n_ff},
@@ -5131,7 +5131,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else if (!qdedup && !q8_ffn) {
                 quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             }
-        } else
+        } else if (!fitq_layer)
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
         stamp(l, 18, grp);
         return true;
@@ -5161,20 +5161,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                 layer_ar_, l));
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         if (fitq_moe_ != nullptr && fitq_moe_->has_layer((int) l)) {
+            // Overlap routed FITQ MoE on cs with shared expert running concurrently on sh_cs_.
+            if (!fitq_moe_->forward_layer((int) l, mixed_ + tb * N, ids_ + tb * K, w_ + tb * K, bo_ + tb * N,
+                                          static_cast<uint32_t>(n), static_cast<uint32_t>(K), false, cs, err)) {
+                return false;
+            }
             if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
                 cudaStreamWaitEvent(cs, ev_join_, 0);
             }
-            if (sg_gated_[grp]) {
-                if (!fitq_moe_->init_gated_shared(shared_ + tb * N, sh_g_ + tb, bo_ + tb * N,
-                                                  static_cast<uint32_t>(n), static_cast<uint32_t>(N), cs, err)) {
-                    return false;
-                }
-            } else {
-                cudaMemcpyAsync(bo_ + tb * N, shared_ + tb * N, (size_t) n * (size_t) N * sizeof(float),
-                                cudaMemcpyDeviceToDevice, cs);
-            }
-            if (!fitq_moe_->forward_layer((int) l, mixed_ + tb * N, ids_ + tb * K, w_ + tb * K, bo_ + tb * N,
-                                          static_cast<uint32_t>(n), static_cast<uint32_t>(K), true, cs, err)) {
+            if (!fitq_moe_->init_gated_shared(shared_ + tb * N, sg_gated_[grp] ? (sh_g_ + tb) : nullptr, bo_ + tb * N,
+                                              static_cast<uint32_t>(n), static_cast<uint32_t>(N), cs, err, true)) {
                 return false;
             }
             goto post_fitq_combine_done;
