@@ -31,7 +31,7 @@ jobs:
     steps:
       - run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y git ninja-build python3-pip build-essential
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git libssl-dev ninja-build python3-pip build-essential
           python3 -m pip install cmake==3.31.10
       - uses: actions/checkout@v4
         with:
