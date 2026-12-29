@@ -153,6 +153,7 @@
 #endif
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/suffix_batch.hpp"
+#include "strata/prefill/route_hooks.hpp"
 #include "strata/prefill/kva.hpp"
 #include "strata/prefill/kva_floor.hpp"
 #include "strata/prefill/prefill.hpp"
@@ -5914,6 +5915,14 @@ int main(int argc, char** argv) {
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
+    // STRATA_DBG_FEAT / STRATA_DBG_ROUTE_OVERRIDE (research hooks in the prefill) count positions once per process: refused
+    // with --batch/--slots, and with --serve unless the prompt cache is off (route_hooks.hpp)
+    {
+        const std::string why = strata::prefill::route_hooks::mode_conflict(std::getenv("STRATA_DBG_FEAT") != nullptr,
+                                                                             std::getenv("STRATA_DBG_ROUTE_OVERRIDE") != nullptr,
+                                                                             o.serve, o.batch, o.prompt_cache);
+        if (!why.empty()) { std::fprintf(stderr, "strata generate: %s\n", why.c_str()); return 2; }
+    }
     // STRATA_PRIMARY_DEVICE: which VISIBLE device the engine's own session runs on.  The Windows HIP runtime
     // enumerates the cards in a fixed order no HIP_VISIBLE_DEVICES list can change (it only filters), so with a
     // slower card first a run could only put the model on it (RX 6600 before RX 6800).  0 (unset) is upstream's
@@ -37622,7 +37631,7 @@ int main(int argc, char** argv) {
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
         std::fflush(stdout);
         std::fflush(stderr);
-        std::_Exit(0);
+        std::_Exit(ovr_done ? 0 : 1);
 #endif
         return ovr_done ? 0 : 1;
     }

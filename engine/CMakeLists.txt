@@ -626,6 +626,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(ple_batch_cap_test PRIVATE include)
   target_compile_features(ple_batch_cap_test PRIVATE cxx_std_17)
   add_test(NAME ple_batch_cap_test COMMAND ple_batch_cap_test)
+  # STRATA_DBG_FEAT / STRATA_DBG_ROUTE_OVERRIDE research hooks: start-up rule, override file reader, position counter, writer (header-only, no GPU).
+  add_executable(route_hooks_test tests/prefill/route_hooks_test.cpp)
+  target_include_directories(route_hooks_test PRIVATE include)
+  target_compile_features(route_hooks_test PRIVATE cxx_std_17)
+  add_test(NAME route_hooks_test COMMAND route_hooks_test)
   # Qwen4-35B-A3B Phase 1 (PRs 1.1-1.5) standalone logic verification suite (no GPU).
   add_executable(test_q4_phase1_logic tests/qwen4/test_q4_phase1_logic.cpp)
   target_include_directories(test_q4_phase1_logic PRIVATE include)
