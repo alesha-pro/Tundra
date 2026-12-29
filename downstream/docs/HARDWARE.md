@@ -16,6 +16,18 @@ the card. The measured speeds here cover one RTX 3090.
 | RTX A6000 | 48 GB | `sm_86` | Use `ampere-first`. |
 | A100 | 40 or 80 GB | `sm_80` | Use `ampere-80` or `ampere-pair`. |
 
+### Optional Q4 profile settings
+
+Builds with `STRATA_AMPERE_Q4_WIDE` read these settings on a single
+`sm_86` GPU with at least 68 SMs. Explicit settings take precedence over
+the defaults the profile sets.
+
+- `STRATA_BATCH_WIN_MAX=24` requests a verification window cap of 24 rows.
+  It enables the strict window planner, wide DFlash-2 and automatic draft
+  batching by default. The planner clamps the cap to its supported range.
+- `STRATA_W2_3090=20` sets `STRATA_HC_Q8_Q4=1` by default on an 82-SM GPU.
+  Other values and other SM counts leave this setting alone.
+
 ## Choosing weights
 
 Start with the [model commands](../../README.md#models). Use one folder per pack.
