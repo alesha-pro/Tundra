@@ -19233,8 +19233,8 @@ int main(int argc, char** argv) {
             SpillWaitScope(std::atomic<bool>& a, std::atomic<uint64_t>& fb)
                 : active(a), flush_bytes(fb), prev(strata::core::progress().where.load(std::memory_order_relaxed)) {
                 strata::core::progress_at("request: waiting for SSD conversation spill");
-                active.store(true, std::memory_order_release);
-                const uint64_t cur_fb = flush_bytes.load(std::memory_order_acquire);
+                active.store(true, std::memory_order_seq_cst);
+                const uint64_t cur_fb = flush_bytes.load(std::memory_order_seq_cst);
                 if (cur_fb > 0) strata::core::progress_allow(strata::core::session_phase_limit_s(cur_fb));
                 else strata::core::progress_beat();
             }
@@ -19254,16 +19254,16 @@ int main(int argc, char** argv) {
                 strata::core::SessionWriteOptions wopts;
                 const char* prev_where = foreground ? strata::core::progress().where.load(std::memory_order_relaxed) : nullptr;
                 wopts.progress = [&](uint64_t done, uint64_t) {
-                    spill_flush_bytes.store(0, std::memory_order_release);
-                    if (foreground || spill_wait_active.load(std::memory_order_acquire)) {
+                    spill_flush_bytes.store(0, std::memory_order_seq_cst);
+                    if (foreground || spill_wait_active.load(std::memory_order_seq_cst)) {
                         if (foreground)
                             strata::core::progress_at("request: writing parked conversation to SSD, MiB", (int64_t) (done >> 20));
                         strata::core::progress_allow(0);
                     }
                 };
                 wopts.phase = [&](const char* phase, uint64_t bytes) {
-                    spill_flush_bytes.store(bytes, std::memory_order_release);
-                    if (foreground || spill_wait_active.load(std::memory_order_acquire)) {
+                    spill_flush_bytes.store(bytes, std::memory_order_seq_cst);
+                    if (foreground || spill_wait_active.load(std::memory_order_seq_cst)) {
                         if (foreground) strata::core::progress_at(phase);
                         strata::core::progress_allow(strata::core::session_phase_limit_s(bytes));
                     }
