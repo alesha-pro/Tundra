@@ -352,6 +352,22 @@ class OtherFamilies(unittest.TestCase):
             errors = refused(NANO, *words)
             self.assertTrue(errors and "Nano does not take it" in errors[0], (words, errors))
 
+    def test_nano_on_four_cards(self):
+        # the profile configs/prepare.py writes is for one card: its split options stop the engine's four-card mode
+        written = ["--model", "/m/nano", "--ctx", "262144", "--placement", "split", "--dense-quant", "q6all", "--split-fast", "--cpu-q8", "--mtp", "1",
+                   "--vram-reserve-gb", "0.5", "--route-packet", "--split-early-cpu", "--cache-budget", "4"]
+        sm86 = {**NANO, "exe": "/opt/tundra/tundra-nemochonk-sm86", "args": written}
+        four = ["--model", "/m/nano", "--ctx", "262144", "--dense-quant", "q6all", "--mtp", "1", "--vram-reserve-gb", "0.5"]
+        self.assertEqual(modular_env.apply(sm86, asked("--tp", "4"))["args"],
+                         four + ["--gpus", "4", "--placement", "tp4", "--graphs", "--chunk", "2048", "--tp-rsag", "1", "--tp-pp-bf16", "1", "--tp-stripes", "16"])
+        three = [*written, "--gpus", "3", "--graphs", "--split-pipe", "--chunk", "1024", "--tp-pp-bf16", "0"]     # a layer split gives way, the user's choices stay
+        self.assertEqual(modular_env.apply({**sm86, "args": three}, asked("--tp", "4", "--specdec", "off"))["args"],
+                         [*(w for w in four if w not in ("--mtp", "1")), "--chunk", "1024", "--tp-pp-bf16", "0", "--gpus", "4", "--placement", "tp4", "--graphs",
+                          "--tp-rsag", "1", "--tp-stripes", "16", "--mtp", "0"])
+        self.assertEqual(modular_env.apply(sm86, asked("--tp", "1"))["args"], written)
+        self.assertIn("use tundra-nemochonk-sm86", refused(NANO, "--tp", "4")[0])                 # the GGUF engine has no such mode
+        self.assertIn("--gpus 2", refused(sm86, "--tp", "2")[0])
+
     def test_inkling(self):
         out = modular_env.apply(INKLING, asked("--offload", "ram", "--specdec", "dspark", "--cvec", "bank.gguf"))
         self.assertEqual((pair(out["args"], "--draft"), pair(out["args"], "--control-bank"), "--ssd-experts" in out["args"]),

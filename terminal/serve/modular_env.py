@@ -11,7 +11,8 @@ family's engine cannot take stops the start with a ModularFlagError (exit code 2
     qwen4     -           --ple-io ram | --ple-io direct               "drafting": dflash2 | mtp | off    --control-vector-scaled FILE:S,...
                           --mmap-experts                                                                  --control-vector-layer-range A B
     glimmer   -           -                                            --draft FILE kept | left out       --cvec FILE (SM86)
-    nano      -           ram is the engine's own rule                 --mtp 1 | --mtp 0                  --cvec FILE (SM86)
+    nano      --tp 4      ram is the engine's own rule                 --mtp 1 | --mtp 0                  --cvec FILE (SM86)
+              (SM86)
     inkling   -           --ssd-experts left out | added               --draft dspark | --draft off       --control-bank FILE or --cvec FILE
     dsv41     --tp N      --mmap-experts off | on                      "drafting": auto | off             -
 
@@ -566,6 +567,12 @@ def _glimmer(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
         _refuse("--specdec dflash2", label, 'the profile names no drafter file: add "--draft", "DRAFTER.gguf" to its args')
 
 
+#: What a Nano SM86 profile says about its layer split, with the words after each flag.  The engine's four-card mode
+#: stops at most of them.
+_NANO_SPLIT = (("--split-fast", 0), ("--split-pipe", 0), ("--split-early-cpu", 0), ("--route-packet", 0), ("--cpu-q8", 0),
+               ("--cache-budget", 1), ("--stage-min", 1), ("--expert-profile", 1), ("--fixed-slots", 1))
+
+
 def _nano(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
     _native_vector(args, config, label, 39, "tundra-nemochonk-sm86")
     if config.lora:
@@ -575,6 +582,17 @@ def _nano(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
         for item in config.lora:
             spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
             args.cfg["args"] += ["--lora", spec]
+    if config.tp == 4:
+        if _program(cfg) != "tundra-nemochonk-sm86":
+            _refuse("--tp 4", label + " does not take it", "use tundra-nemochonk-sm86")
+        for flag, values in _NANO_SPLIT:
+            args.drop(flag, values)
+        args.put("--gpus", "4")
+        args.put("--placement", "tp4")
+        args.put("--graphs")
+        for flag, value in (("--chunk", "2048"), ("--tp-rsag", "1"), ("--tp-pp-bf16", "1"), ("--tp-stripes", "16")):
+            if not args.has(flag):
+                args.put(flag, value)                # the prompt settings of engine/src/nemochonk/sm86/wave2.sh
     if config.specdec == "off":
         cfg.pop("nemochonk_dmtp5", None)             # the drafter's key: a key that is gone means off (serve/nemochonk_kind.py)
         for flag in ("--dmtp5", "--spec-pack", "--mtp-dir", "--mtp-gguf"):

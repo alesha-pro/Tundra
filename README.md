@@ -112,7 +112,7 @@ bin/tundra serve --config inkling.json --cvec models/inkling/refusal-directions/
 </details>
 <details><summary><img src="docs/media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
 
-**[Full model guide, benchmarks and presets →](docs/models/mistral-5-nano-95b.md)** · [alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata](https://huggingface.co/alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata) uses MXFP4, embedded Vision and MTP. Prefer GGUF? [Unsloth weights](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) have a [separate setup](downstream/docs/BUILDING.md#model-profiles).
+**[Full model guide, benchmarks and presets →](docs/models/mistral-5-nano-95b.md)** · [alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata](https://huggingface.co/alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata) uses MXFP4, embedded Vision and MTP. Add `--tp 4` for four 24 GB GPUs. Prefer GGUF? [Unsloth weights](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) have a [separate setup](downstream/docs/BUILDING.md#model-profiles).
 
 ```sh
 hf download alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata --include "consolidated*" --include "params.json" --include "tekken.json" --include "mistral5-nano-cvec-uncensored.ncb" --local-dir models/nano
