@@ -933,4 +933,51 @@ void NativeDense::hc_bf16_release(void* stream, int slot, int cls) {
     cudaEventRecord(g_hc_ev[dev][slot], (cudaStream_t) stream);
     g_hc_ev_set[dev][slot] = true;
 }
+
+bool NativeDense::prepare_fitq_hc_q8(WeightTable& table, std::string& err) {
+    if (strata::kernels::fused_gr_hc_soa128_enabled()) {
+        size_t soa_repacked = 0;
+        for (auto& [name, ref] : table.table_) {
+            if (ref.hc_q8 == nullptr || name.rfind("blk.", 0) != 0 || !hc_q8_name(name)) continue;
+            const bool is_down = name.ends_with("_down.weight");
+            const bool is_up = name.ends_with("_up.weight");
+            if (!is_down && !is_up) continue;
+            if (!strata::kernels::fused_gr_hc_soa128_repack_inplace((uint8_t*) ref.hc_q8, ref.ne0, ref.ne1, is_up, nullptr)) {
+                err = "FITQ HC_SOA128: failed to repack " + name;
+                return false;
+            }
+            strata::kernels::bigblk::note_repack();
+            ++soa_repacked;
+        }
+        if (soa_repacked > 0) {
+            std::fprintf(stderr, "strata: FITQ HC Q8_0 + SOA128 enabled (%zu matrices repacked in-place, +0.0 MiB VRAM)\n",
+                         soa_repacked);
+        }
+    }
+    uint64_t elems = 0;
+    for (const auto& [name, ref] : table.table_) {
+        if (ref.hc_q8 != nullptr && ref.data == nullptr) elems = (std::max)(elems, (uint64_t) ref.elements);
+    }
+    int dev = 0;
+    if (elems != 0 && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_hc_scratch[dev][0][0] == nullptr) {
+        for (int c = 0; c < 2; ++c) {
+            for (int i = 0; i < 2; ++i) {
+                void* b = nullptr;
+                if (cudaMalloc(&b, (size_t) elems * 2) != cudaSuccess) {
+                    err = "FITQ HC_Q8: scratch alloc failed";
+                    return false;
+                }
+                g_hc_scratch[dev][c][i] = b;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (g_hc_ev[dev][i] == nullptr &&
+                cudaEventCreateWithFlags(&g_hc_ev[dev][i], cudaEventDisableTiming) != cudaSuccess) {
+                err = "FITQ HC_Q8: scratch event create failed";
+                return false;
+            }
+        }
+    }
+    return true;
+}
 } // namespace strata::core

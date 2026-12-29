@@ -18,6 +18,7 @@
 #include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/fitq_loader.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
@@ -1436,11 +1437,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyLongT) + " tokens";
         return false;
     }
-    if (hits.d_res == nullptr || hits.blob <= 0 || (hits.n_slots > 0 && hits.cache_base == nullptr)) {
+    if (fitq_moe_ == nullptr && (hits.d_res == nullptr || hits.blob <= 0 || (hits.n_slots > 0 && hits.cache_base == nullptr))) {
         err = "verify: needs the profile-filled VRAM expert tier (--expert-profile and --expert-cache); with "
               "--expert-cache auto, no VRAM was left for it - the 'no VRAM is left for the expert cache' line above "
               "says how much is short and what makes room (a smaller --max-context, --kv q4_0, setup --draft-vocab en, "
               "images on the CPU)";
+        return false;
+    }
+    if (fitq_moe_ != nullptr && !fitq_moe_->prepare_workspace(static_cast<uint32_t>(max_t_), static_cast<uint32_t>(ss.k), err)) {
         return false;
     }
     std::string why;
@@ -4930,7 +4934,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
-        if (layer_ar_here) {
+        const bool fitq_layer = (fitq_moe_ != nullptr && fitq_moe_->has_layer((int) l));
+        if (fitq_layer) {
+            if (sh_fork_late) {
+                note_prio_fork(cs);
+                cudaEventRecord(ev_fork_, cs);
+                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+            }
+        } else if (layer_ar_here) {
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
 #endif
@@ -5060,7 +5071,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            if (sh9_want && sg_ready) {
+            if (sh9_want && sg_ready && !fitq_layer) {
                 sh9_[grp] = {true, false, wsg->native_data, wsu->native_data, wsd->native_data};
                 sg_gated_[grp] = true;
             } else
@@ -5087,7 +5098,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-            if (sg_gated_[grp]) {
+            if (sg_gated_[grp] && !fitq_layer) {
                 const auto& layout = strata::kernels::cpu::expert_layout();
                 const auto* fmt = layout.native && (size_t) l < layout.fmt.size() ? &layout.fmt[(size_t) l] : nullptr;
                 const operations::MoEBlockDesc op{n, {(int) K, (int) N, (int) g.n_ff},
@@ -5103,6 +5114,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
 #endif
+            if (fitq_layer) {
+                if (!fitq_moe_->init_gated_shared(shared_ + tb * N, sg_gated_[grp] ? (sh_g_ + tb) : nullptr,
+                                                  bo_ + tb * N, static_cast<uint32_t>(n), static_cast<uint32_t>(N),
+                                                  sh_stream, err, false)) {
+                    return false;
+                }
+            }
             if (sh_fork) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
@@ -5126,7 +5144,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else if (!qdedup && !q8_ffn) {
                 quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             }
-        } else
+        } else if (!fitq_layer)
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
         stamp(l, 18, grp);
         return true;
@@ -5155,6 +5173,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         PdlScope pdl_layer(strata::core::layer_ar_pdl_for_layer(pdl_on, layer_ar_pdl_env_on_, pdl_supported(), G,
                                                                 layer_ar_, l));
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
+        if (fitq_moe_ != nullptr && fitq_moe_->has_layer((int) l)) {
+            // Shared expert + init_gated_shared already ran on sh_stream (and recorded ev_join_ when forked);
+            // wait ev_join_ right before down_proj writes into bo_ so gate_up + mid overlap with zero memset/combine overhead.
+            void* bo_ev = (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr)
+                              ? static_cast<void*>(ev_join_)
+                              : nullptr;
+            if (!fitq_moe_->forward_layer((int) l, mixed_ + tb * N, ids_ + tb * K, w_ + tb * K, bo_ + tb * N,
+                                          static_cast<uint32_t>(n), static_cast<uint32_t>(K), true, cs, err,
+                                          nullptr, nullptr, bo_ev)) {
+                return false;
+            }
+            goto post_fitq_combine_done;
+        }
+        {
         const uint32_t ring = layer_ar_active
             ? layer_ar_.ring_for(l, grp, G)
 #ifdef STRATA_WITH_LOOP
@@ -5538,6 +5570,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
+        }
+        post_fitq_combine_done: ;
 #ifdef STRATA_WITH_LOOP
         if (loop_on && loop_adapter().dual_coda)   // strata_dual_coda_loop_v1: mlp LoRA on the MoE's HC-mixed input, added to its output
             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,

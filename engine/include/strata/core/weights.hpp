@@ -33,7 +33,9 @@
 #include <string>
 #include <vector>
 
+namespace strata::artifact::fitq { class FitqArchive; }
 namespace strata::core {
+struct ModelGeometry;
 
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
@@ -143,6 +145,13 @@ public:
     /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.
     bool load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
               const std::set<std::string>* skip = nullptr);
+
+    // Load dense weights from an opt-in FITQ 2.0 archive (model-agnostic strata_fitq).
+    static bool fitq_pool_bytes(const strata::artifact::fitq::FitqArchive& archive, const ModelGeometry& g,
+                                uint64_t& out, std::string& err, int layer_lo = 0, int layer_hi = -1);
+    bool load_fitq(const strata::artifact::fitq::FitqArchive& archive, const ModelGeometry& g,
+                   void* arena_base, uint64_t arena_bytes, std::string& err,
+                   int layer_lo = 0, int layer_hi = -1);
 
     /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
     /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).

@@ -23,6 +23,7 @@
 #include "tundra/core/adapter_registry.hpp"
 #include "tundra/core/capabilities.hpp"
 #include "tundra/core/cli_parser.hpp"
+#include "strata/core/fitq_provider_policy.hpp"
 #include "tundra/core/execution_config.hpp"
 #include "tundra/core/model_adapter.hpp"
 
@@ -1025,6 +1026,95 @@ void test_router(const TempDir& tmp) {
     CHECK(twice.ok() && twice.capabilities.family_id == "alpha" && has_text(twice.warnings, "alpha, beta"));
 }
 
+void test_fitq_architecture_and_policy(const TempDir& tmp) {
+    // FITQ 2.0 checkpoint folder (fitq_manifest.json)
+    const fs::path v2_dir = tmp.path / "fitq_v2_model";
+    fs::create_directories(v2_dir);
+    {
+        std::ofstream f(v2_dir / "fitq_manifest.json", std::ios::binary);
+        f << "{\"format\":\"FITQ\",\"meta\":{\"model\":{\"model_type\":\"qwen4_moe\"},"
+             "\"snapshot\":\"2.0\"},\"tensors\":{},\"tile_order\":\"input_major\",\"version\":2}";
+    }
+    const auto a2 = read_fitq_architecture(v2_dir.string());
+    CHECK(a2.has_value() && *a2 == "qwen4_moe");
+
+    // Deprecated FITQ 1.0 binary container (.fitq) must be refused
+    const fs::path v1_file = tmp.path / "legacy_v1.fitq";
+    {
+        std::string hdr = "{\"format\":\"FITQ\",\"meta\":{\"model\":{\"model_type\":\"qwen4_moe\"},"
+                          "\"snapshot\":\"1.0.2\"},\"tensors\":{},\"version\":1}";
+        while ((16 + hdr.size()) % 64 != 0) hdr.push_back(' ');
+        std::ofstream f(v1_file, std::ios::binary);
+        f.write("FITQ", 4);
+        const uint32_t ver = 1;
+        const uint64_t hlen = hdr.size();
+        f.write(reinterpret_cast<const char*>(&ver), 4);
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    }
+    CHECK(!read_fitq_architecture(v1_file.string()).has_value());
+
+    // Route FITQ 2.0 through AdapterRegistry without affecting GGUF routing
+    AdapterRegistry registry;
+    registry.register_adapter(std::make_shared<FakeAdapter>(family_caps("qwen4"), "qwen4_moe"));
+
+    ExecutionConfig c2;
+    c2.model_path = v2_dir.string();
+    const SessionRoute r2 = route_session(c2, {}, registry);
+    CHECK(r2.ok() && r2.gguf_arch == "qwen4_moe" && r2.capabilities.family_id == "qwen4");
+
+    // Non-FITQ policy must be an exact no-op (no forced spec=2 or expert_cache changes)
+    {
+        strata::core::FitqCliState st;
+        st.spec = 0;
+        st.expert_cache = -1;
+        st.prefill_chunk = 0;
+        st.no_pool = false;
+        st.adapt_every = 8;
+        std::string err;
+        CHECK(strata::core::apply_fitq_cli_policy(st, err));
+        CHECK(st.spec == 0 && st.expert_cache == -1 && st.prefill_chunk == 0 && !st.no_pool && st.adapt_every == 8);
+    }
+
+    // Opt-in --fitq populates unset defaults and preserves explicit compatible flags
+    {
+        strata::core::FitqCliState st;
+        st.fitq_path = "/models/qwen4-fitq2";
+        st.spec_given = true;
+        st.spec = 6;
+        st.prefill_given = true;
+        st.prefill_chunk = 4096;
+        std::string err;
+        CHECK(strata::core::apply_fitq_cli_policy(st, err));
+        CHECK(st.spec == 6 && st.prefill_chunk == 4096 && st.expert_cache == 0 && st.no_pool);
+    }
+    {
+        strata::core::FitqCliState st;
+        st.fitq_path = "/models/qwen4-fitq2";
+        std::string err;
+        CHECK(strata::core::apply_fitq_cli_policy(st, err));
+        CHECK(st.spec == 2 && st.prefill_chunk == 2048 && st.expert_cache == 0 && st.no_pool);
+    }
+
+    // Opt-in --fitq refuses conflicting explicit user flags instead of silently overriding them
+    {
+        strata::core::FitqCliState st;
+        st.fitq_path = "/models/qwen4-fitq2";
+        st.expert_cache_given = true;
+        st.expert_cache = 64;
+        std::string err;
+        CHECK(!strata::core::apply_fitq_cli_policy(st, err) && err.find("--expert-cache") != std::string::npos);
+    }
+    {
+        strata::core::FitqCliState st;
+        st.fitq_path = "/models/qwen4-fitq2";
+        st.spec_given = true;
+        st.spec = 1;
+        std::string err;
+        CHECK(!strata::core::apply_fitq_cli_policy(st, err) && err.find("--spec") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1048,6 +1138,7 @@ int main() {
     test_static_registration();
     test_gguf_architecture(tmp);
     test_router(tmp);
+    test_fitq_architecture_and_policy(tmp);
     std::printf("core_cli_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

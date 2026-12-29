@@ -163,6 +163,9 @@
 #if defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
+#include "strata/artifact/fitq_reader.hpp"
+#include "strata/core/fitq_loader.hpp"
+#include "strata/core/fitq_provider_policy.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_direct_slot.hpp"
@@ -1144,6 +1147,10 @@ struct Options {
     /// combination recorded in bench/results/2026-09-23-attention-ple plus the native indexer, and never the
     /// <=256-token attention adapter. It becomes the default once P0 shows it is not slower.
     std::string native_preset;
+    std::string fitq;                  // opt-in --fitq PATH (FITQ 2.0 checkpoint directory or fitq_manifest.json)
+    bool expert_cache_given = false;
+    bool prefill_given = false;
+    bool spec_given = false;
     /// The token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py: BF16 as shipped)
     std::string embd_gguf;
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
@@ -1648,6 +1655,8 @@ void usage() {
                  "  --embd-gguf PATH     the token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py:\n"
                  "                       BF16 as the checkpoint ships it; mapped host memory, no VRAM)\n"
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
+                 "  --fitq PATH          opt-in: load a FITQ 2.0 checkpoint directory or fitq_manifest.json via strata_fitq\n"
+                 "                       (leaves GGUF / UD3.5 / --native / --pack paths unchanged when omitted)\n"
                  "  --expert-cache-cpu-order  experimental GPU expert reduction matching CPU order\n"
                  "  --max-new N          tokens to generate (default 16)\n"
                  "  --max-context N      KV/state capacity (default 4096)\n"
@@ -4678,6 +4687,7 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
+        else if (a == "--fitq") o.fitq = next("--fitq");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
             std::string e;
@@ -4818,6 +4828,7 @@ int main(int argc, char** argv) {
         if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
             o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
+            o.expert_cache_given = true;
         }
         else if (a == "--expert-cache-device1" || a == "--expert-cache-device2" || a == "--expert-cache-device3") {
             const size_t r = (size_t) (a.back() - '1');
@@ -4833,6 +4844,7 @@ int main(int argc, char** argv) {
             o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
         else if (a == "--prefill") {
             const std::string v = next("--prefill");
+            o.prefill_given = true;
             o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
             // #282: auto:N (N = 16384 or 32768) or STRATA_PREFILL_AUTO_MAX lets auto take chunks above 8192
             const char* env_max = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_AUTO_MAX");
@@ -4872,7 +4884,7 @@ int main(int argc, char** argv) {
         else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(next("--vram-segment-mib"));
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
-        else if (a == "--spec") o.spec = std::atoi(next("--spec"));
+        else if (a == "--spec") { o.spec = std::atoi(next("--spec")); o.spec_given = true; }
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
@@ -6492,6 +6504,42 @@ int main(int argc, char** argv) {
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
+    const bool fitq_mode = !o.fitq.empty();
+    if (fitq_mode) {
+        strata::core::FitqCliState fcs;
+        fcs.fitq_path = o.fitq;
+        fcs.spec_given = o.spec_given;
+        fcs.spec = o.spec;
+        fcs.expert_cache_given = o.expert_cache_given;
+        fcs.expert_cache = o.expert_cache;
+        fcs.prefill_given = o.prefill_given;
+        fcs.prefill_chunk = o.prefill_chunk;
+        fcs.no_pool = o.no_pool;
+        fcs.adapt_every = o.adapt_every;
+        fcs.adapt_every_given = o.adapt_every_given;
+        std::string ferr;
+        if (!strata::core::apply_fitq_cli_policy(fcs, ferr)) {
+            std::fprintf(stderr, "strata generate: %s\n", ferr.c_str());
+            return 2;
+        }
+        o.native_bf16 = fcs.native_bf16;
+        o.native_bf16_extra = fcs.native_bf16_extra;
+        o.native_moe_combine = fcs.native_moe_combine;
+        o.native_gdn = fcs.native_gdn;
+        o.native_router = fcs.native_router;
+        o.native_qsa = fcs.native_qsa;
+        o.native_qsa_indexer = fcs.native_qsa_indexer;
+        o.native_rope = fcs.native_rope;
+        o.native_ple_postops = fcs.native_ple_postops;
+        o.gr_native_mmvf = fcs.gr_native_mmvf;
+        o.stream_token = fcs.stream_token;
+        o.expert_cache = fcs.expert_cache;
+        o.no_pool = fcs.no_pool;
+        o.adapt_every = fcs.adapt_every;
+        o.adapt_every_given = fcs.adapt_every_given;
+        o.spec = fcs.spec;
+        o.prefill_chunk = fcs.prefill_chunk;
+    }
     if (!o.native_preset.empty()) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
@@ -6593,7 +6641,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
         return 2;
     }
-    if (!o.no_ple && o.ple_gguf.empty()) {
+    if (!o.no_ple && o.ple_gguf.empty() && !fitq_mode) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
     }
@@ -6789,7 +6837,7 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
-    {
+    if (!fitq_mode) {
         const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -7110,7 +7158,7 @@ int main(int argc, char** argv) {
         return !pcie_given && native_pack && !multi_gpu && o.batch <= 0 && e != nullptr && std::strcmp(e, "1") == 0;
     };
     // the canonical Q2_0 pack's CPU kernels are AVX-512 only; a native pack runs on AVX2 CPUs as well
-    if (!native_pack) {
+    if (!fitq_mode && !native_pack) {
         // #2347: an NVFP4 / i-quant / Unsloth pack IS a native pack and runs on an AVX2 CPU (its rows have AVX2
         // kernels).  This refusal is the canonical Q2_0 pack's, reached when the --pack folder has no
         // native_experts.txt - a hand-written config pointing --pack at the wrong folder reads as "this CPU is too
@@ -7303,8 +7351,34 @@ int main(int argc, char** argv) {
 #else
     constexpr bool metal_window_slim = false;
 #endif
+    strata::artifact::fitq::FitqArchive fitq_archive;
+    if (fitq_mode) {
+        const auto ft0 = std::chrono::steady_clock::now();
+        if (!fitq_archive.open(o.fitq, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: FITQ v%u opened %s (%zu tensors, a8_block=%zu, %.0f ms)\n",
+                     fitq_archive.version(), o.fitq.c_str(), fitq_archive.tensors().size(),
+                     fitq_archive.a8_block_size(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count());
+        if (!strata::core::fitq_read_ple_consts(fitq_archive, ple_consts_run, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+    }
     strata::core::NativeEmbed native_embed;
-    if (native_pack) {
+    if (fitq_mode) {
+        const auto embed_t0 = std::chrono::steady_clock::now();
+        if (!native_embed.load_fitq(fitq_archive, g.n_embd, g.n_vocab, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        strata::core::set_native_embed(&native_embed);
+        std::fprintf(stderr, "strata generate: FITQ token embedding loaded (%.0f MiB in mapped host memory, %.1f s)\n",
+                     static_cast<double>(native_embed.bytes()) / 1048576.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
+    } else if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
@@ -7571,7 +7645,24 @@ int main(int argc, char** argv) {
         load_t0 = t;
         return seconds;
     };
-    if (!metal_window_slim) {
+    if (fitq_mode) {
+        if (!strata::core::WeightTable::fitq_pool_bytes(fitq_archive, g, pool_bytes, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: FITQ dense weight arena cudaMalloc (%.1f MiB) failed: %s\n",
+                         static_cast<double>(pool_bytes) / 1048576.0, cudaGetErrorString(ce));
+            return 1;
+        }
+        load_t0 = std::chrono::steady_clock::now();
+        if (!wt.load_fitq(fitq_archive, g, arena, pool_bytes, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: FITQ dense weights loaded (%.1f MiB in %.1f s)\n",
+                     static_cast<double>(pool_bytes) / 1048576.0, load_s());
+    } else if (!metal_window_slim) {
         if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -8002,7 +8093,7 @@ int main(int argc, char** argv) {
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
-    if (!o.ple_gguf.empty()) {
+    if (!o.no_ple && (!o.ple_gguf.empty() || fitq_mode)) {
         strata::kernels::PleIoOptions pio;
         if (o.ple_io == "mmap" || o.ple_io == "ram")
             pio.mode = strata::kernels::PleIo::Mmap;
@@ -8036,7 +8127,19 @@ int main(int argc, char** argv) {
             pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
             if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.ple_gguf, err, pio)) {
+        if (fitq_mode && o.ple_gguf.empty()) {
+            std::vector<std::string> ple_shards;
+            if (!strata::core::fitq_find_ple_shards(fitq_archive, ple_shards)) {
+                std::fprintf(stderr, "strata generate: no PLE table tensors found in FITQ archive (pass --no-ple or --ple-gguf)\n");
+                return 1;
+            }
+            if (!ple_table.open_fitq(fitq_archive, ple_shards, err, pio)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "strata generate: FITQ PLE table opened (%zu shards, %llu rows, format=%s)\n",
+                         ple_shards.size(), static_cast<unsigned long long>(ple_table.rows()), ple_table.format());
+        } else if (!ple_table.open(o.ple_gguf, err, pio)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -8052,7 +8155,7 @@ int main(int argc, char** argv) {
         // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
         // died with error 1453 (ERROR_WORKING_SET_QUOTA).
         bool ple_auto_ram = false;
-        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
+        if (!fitq_mode && pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
             const strata::kernels::PleIoOptions direct_pio = pio;
             const char* auto_ram = ::strata::program::RuntimeConfig::value("STRATA_PLE_AUTO_RAM");
             bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
@@ -11321,7 +11424,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
             const char* why = o.mtp.empty() && !df2_solo ? "it needs --mtp (the fallback) and --spec 2 or more"
-                              : !native_pack ? "it needs a native pack"
+                              : !(native_pack || fitq_mode) ? "it needs a native pack"
                               : o.draft_auto && (!split_devs.empty() || o.batch > 0) ? "--draft auto (both drafters) is for one card and one request at a time; --draft dflash2 runs on a layer split"
                               : o.pipeline_windows > 0 ? "it does not run beside --pipeline-windows (the MTP's speculative next window has no DFlash2 counterpart); --pipeline-windows 0"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
@@ -11618,7 +11721,16 @@ int main(int argc, char** argv) {
     const int64_t n_vocab = wo->ne1;
 #endif
     strata::core::NativeHead native_head;
-    if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+    if (fitq_mode) {
+        const auto head_t0 = std::chrono::steady_clock::now();
+        if (!native_head.load_fitq(fitq_archive, g.n_embd, n_vocab, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: FITQ LM head loaded (Q8_0, %.1f MiB in %.1f s)\n",
+                     static_cast<double>(native_head.weight_bytes()) / 1048576.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
+    } else if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
@@ -11931,7 +12043,14 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    for (bool again = true; again;) {
+    strata::core::FitqMoeStore fitq_moe;
+    if (fitq_mode) {
+        if (!fitq_moe.load(fitq_archive, g, 0, static_cast<int>(g.n_layers), err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    for (bool again = !fitq_mode; again;) {
     again = false;
 #if defined(STRATA_HAVE_Q4S)
     if (strata::kernels::cpu::expert_layout().sk) {
@@ -14689,7 +14808,7 @@ int main(int argc, char** argv) {
 
     // ---- the graphs
     strata::core::SessionGraphs gr;
-    if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
+    if (!o.no_capture && !native_pack && !fitq_mode) {   // plan v0.3 P6: a native pack or FITQ runs verify windows only
         // a layer split's CUDA0 session owns only [0, split_at[0]), so its graphs cover that range; the
         // whole-model replay paths (`session_loop`, the plain generate loop) refuse rather than read another
         // stage's state - a split runs its layers on the stages' verifiers (serve) or prefill stage chain
@@ -15221,7 +15340,7 @@ int main(int argc, char** argv) {
                      (long long) resident);
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
-        (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
+        (hit_fn == nullptr || thits.on()) && !native_pack && !fitq_mode && !multi_gpu) {   // a split's token graph cannot span stages
         if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -17024,7 +17143,7 @@ int main(int argc, char** argv) {
     };
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
-            (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
+            (!fitq_mode && graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
@@ -17853,7 +17972,9 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
-            if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
+            if (fitq_mode) sp.set_fitq_moe(&fitq_moe);
+            if (!sp.init(wt, g, ss, prefill_src, fitq_mode ? nullptr : &xcache,
+                         host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths
@@ -18290,6 +18411,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                     ver_same.bind_providers(cuda_providers);
 #endif
+                    if (fitq_mode) ver_same.set_fitq_moe(&fitq_moe);
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
@@ -18393,6 +18515,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
             ver_b.bind_providers(cuda_providers);
 #endif
+            if (fitq_mode) ver_b.set_fitq_moe(&fitq_moe);
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -18435,6 +18558,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
 #endif
+        if (fitq_mode) ver.set_fitq_moe(&fitq_moe);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -22120,6 +22244,16 @@ int main(int argc, char** argv) {
         };
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
+            if (fitq_mode && fitq_archive.is_open()) {
+                if (!multi_gpu) {
+                    std::string derr;
+                    const uint64_t rbytes = static_cast<uint64_t>(std::max(o.vram_reserve_mib, 304)) << 20;
+                    if (!fitq_moe.load_dense_prefill(fitq_archive, g, wt, rbytes, derr, 0, static_cast<int>(g.n_layers))) {
+                        std::fprintf(stderr, "strata serve: FITQ dense prefill cache skipped: %s\n", derr.c_str());
+                    }
+                }
+                fitq_archive.close();
+            }
             // and a page-in while the verify graph spins on a host flag stalls the request for good
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
@@ -23017,7 +23151,7 @@ int main(int argc, char** argv) {
         // speed while avoiding extra verify rows, MoE expert fan-out, and per-slot D2H tap copies at high concurrency.
         int batch_df2_max_active = batch_df2
             ? strata::program::batch_groups::df2_max_active_slots(
-                  ::strata::program::RuntimeConfig::value("STRATA_DF2_MAX_ACTIVE_SLOTS"), ::strata::program::RuntimeConfig::value("STRATA_DF2_BATCH_AUTO"), native_pack)
+                  ::strata::program::RuntimeConfig::value("STRATA_DF2_MAX_ACTIVE_SLOTS"), ::strata::program::RuntimeConfig::value("STRATA_DF2_BATCH_AUTO"), native_pack || fitq_mode)
             : 0;
 #if defined(STRATA_HAVE_DFLASH2)
         if (batch_df2 && df2_lease_cap > 0) {
@@ -37815,11 +37949,23 @@ int main(int argc, char** argv) {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
+        if (fitq_mode) prefill.set_fitq_moe(&fitq_moe);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (fitq_mode && fitq_archive.is_open()) {
+            if (!multi_gpu) {
+                std::string derr;
+                const uint64_t base_res = static_cast<uint64_t>(std::max(o.vram_reserve_mib, 256));
+                const uint64_t post_mib = base_res + ((o.draft == "dflash2") ? 800ULL : 128ULL);
+                if (!fitq_moe.load_dense_prefill(fitq_archive, g, wt, post_mib << 20, derr, 0, static_cast<int>(g.n_layers))) {
+                    std::fprintf(stderr, "strata generate: FITQ dense prefill cache skipped: %s\n", derr.c_str());
+                }
+            }
+            fitq_archive.close();
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
         mem_mark("the prompt path's buffers");
@@ -37984,7 +38130,7 @@ int main(int argc, char** argv) {
     }
     for (int64_t pos = pos_start;; ++pos) {
         // plan v0.3 P6: a native pack's last prompt token is the first verify window (T = 1)
-        if (native_pack) { spec_pos = pos; break; }
+        if (native_pack || fitq_mode) { spec_pos = pos; break; }
         if (g_q4_add_cvec_loaded) {
             const bool is_pf = (pos < n_prompt);
             strata::kernels::cvec_set_uniform_scale(cli_cvec_gate.current_scale(is_pf), nullptr);
@@ -38249,7 +38395,7 @@ int main(int argc, char** argv) {
         // --spec-follow: the run ends with the continuation
         const int64_t max_new = follow.empty() ? o.max_new : std::min<int64_t>(o.max_new, (int64_t) follow.size());
         int64_t follow_differ = 0, follow_emitted = 0;
-        if (thits.d_res == nullptr) {
+        if (!fitq_mode && thits.d_res == nullptr) {
             std::fprintf(stderr, "strata generate: --spec needs the device residency table (--expert-profile, "
                                  "--expert-cache and the token graph)\n");
             return 2;
@@ -38273,6 +38419,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
 #endif
+        if (fitq_mode) ver.set_fitq_moe(&fitq_moe);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -38933,7 +39080,7 @@ int main(int argc, char** argv) {
         std::vector<int64_t> t_cycle_n((size_t) o.spec + 1, 0), t_cycle_seen((size_t) o.spec + 1, 0);
         // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
         // generated token and the MTP's first cell); otherwise the token loop already did that.
-        bool first_window = native_pack;
+        bool first_window = native_pack || fitq_mode;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
 #if defined(STRATA_HAVE_DFLASH2)
         const bool spec_uses_df2 = use_df2;
