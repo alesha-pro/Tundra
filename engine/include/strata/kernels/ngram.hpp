@@ -28,7 +28,10 @@
 #include <string>
 #include <vector>
 
-namespace strata { class GgufFile; }
+namespace strata {
+class GgufFile;
+namespace artifact::fitq { class FitqArchive; }
+}
 
 namespace strata::kernels {
 
@@ -236,6 +239,10 @@ public:
     /// plausible IQ4_NL, which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the
     /// project's validated reader) and checks that the tensor exactly fills the rest of the file.
     bool open(const std::string& gguf_path, std::string& err);
+    bool open_fitq(const strata::artifact::fitq::FitqArchive& archive,
+                   const std::vector<std::string>& tensor_names,
+                   std::string& err,
+                   const PleIoOptions& io = PleIoOptions{});
     void close();
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).

@@ -103,7 +103,7 @@ core::ModelCapabilities GlimmerAdapter::capabilities() const noexcept {
 }
 
 bool GlimmerAdapter::probe_gguf(std::string_view arch, std::string_view path) const {
-    if (!arch.empty()) return arch == "muse-glimmer" || arch == "glimmer";
+    if (!arch.empty()) return arch == "muse-glimmer" || arch == "muse_glimmer" || arch == "glimmer";
     const auto name = fs::path(path).filename().string();
     return name.starts_with("Muse-Glimmer-") || name.starts_with("muse-glimmer-") ||
            name.starts_with("glimmer-");

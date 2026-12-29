@@ -30,7 +30,7 @@ std::string lower(std::string_view s) {
 }
 
 bool supported(std::string_view arch) {
-    return arch == "qwen4exp" || arch == "qwen4_moe" || arch == "qwen4moe" ||
+    return arch == "qwen4exp" || arch == "qwen4_exp" || arch == "qwen4_moe" || arch == "qwen4moe" ||
            arch == "qwen4exp_q4_lite" || arch == "q4_lite" || arch == "flash_next";
 }
 

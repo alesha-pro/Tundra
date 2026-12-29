@@ -1025,6 +1025,51 @@ void test_router(const TempDir& tmp) {
     CHECK(twice.ok() && twice.capabilities.family_id == "alpha" && has_text(twice.warnings, "alpha, beta"));
 }
 
+void test_fitq_architecture(const TempDir& tmp) {
+    // FITQ 2.0 checkpoint folder (fitq_manifest.json)
+    const fs::path v2_dir = tmp.path / "fitq_v2_model";
+    fs::create_directories(v2_dir);
+    {
+        std::ofstream f(v2_dir / "fitq_manifest.json", std::ios::binary);
+        f << "{\"format\":\"FITQ\",\"meta\":{\"model\":{\"model_type\":\"muse_glimmer\"},"
+             "\"snapshot\":\"2.0\"},\"tensors\":{},\"tile_order\":\"input_major\",\"version\":2}";
+    }
+    const auto a2 = read_fitq_architecture(v2_dir.string());
+    CHECK(a2.has_value() && *a2 == "muse_glimmer");
+
+    // Deprecated FITQ 1.0 binary container (.fitq)
+    const fs::path v1_file = tmp.path / "legacy_v1.fitq";
+    {
+        std::string hdr = "{\"format\":\"FITQ\",\"meta\":{\"model\":{\"model_type\":\"qwen4_moe\"},"
+                          "\"snapshot\":\"1.0.2\"},\"tensors\":{},\"version\":1}";
+        while ((16 + hdr.size()) % 64 != 0) hdr.push_back(' ');
+        std::ofstream f(v1_file, std::ios::binary);
+        f.write("FITQ", 4);
+        const uint32_t ver = 1;
+        const uint64_t hlen = hdr.size();
+        f.write(reinterpret_cast<const char*>(&ver), 4);
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    }
+    const auto a1 = read_fitq_architecture(v1_file.string());
+    CHECK(a1.has_value() && *a1 == "qwen4_moe");
+
+    // Route both FITQ 2.0 and deprecated FITQ 1.0 through AdapterRegistry
+    AdapterRegistry registry;
+    registry.register_adapter(std::make_shared<FakeAdapter>(family_caps("glimmer"), "muse_glimmer"));
+    registry.register_adapter(std::make_shared<FakeAdapter>(family_caps("qwen4"), "qwen4_moe"));
+
+    ExecutionConfig c2;
+    c2.model_path = v2_dir.string();
+    const SessionRoute r2 = route_session(c2, {}, registry);
+    CHECK(r2.ok() && r2.gguf_arch == "muse_glimmer" && r2.capabilities.family_id == "glimmer");
+
+    ExecutionConfig c1;
+    c1.model_path = v1_file.string();
+    const SessionRoute r1 = route_session(c1, {}, registry);
+    CHECK(r1.ok() && r1.gguf_arch == "qwen4_moe" && r1.capabilities.family_id == "qwen4");
+}
+
 } // namespace
 
 int main() {
@@ -1048,6 +1093,7 @@ int main() {
     test_static_registration();
     test_gguf_architecture(tmp);
     test_router(tmp);
+    test_fitq_architecture(tmp);
     std::printf("core_cli_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

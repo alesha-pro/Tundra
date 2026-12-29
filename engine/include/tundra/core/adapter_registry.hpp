@@ -106,6 +106,10 @@ struct SessionRoute {
 // general.architecture of a GGUF file. Empty optional: not a GGUF file, or it names none.
 std::optional<std::string> read_gguf_architecture(std::string_view path);
 
+// meta.model.model_type of a FITQ 2.0 checkpoint directory/manifest or deprecated FITQ 1.0 .fitq file.
+// Empty optional: not a FITQ checkpoint, or it names no model_type.
+std::optional<std::string> read_fitq_architecture(std::string_view path);
+
 // Finds the adapter and settles the config. `family_hint` names the family when
 // the caller knows it (a per-family program); without it the registered adapters
 // are asked to recognise `requested.model_path`.

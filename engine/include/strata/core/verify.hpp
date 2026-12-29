@@ -93,6 +93,7 @@ struct AdaptGate {
     }
 };
 
+class FitqMoeStore;
 class NativeHead;
 class RemoteExpertOpt;
 
@@ -296,6 +297,7 @@ public:
     /// Is the zero-doorbell graph the one a batch window would run now (every expert of the stage in VRAM by the host
     /// table)?  Looks at the table, as each window does.  (STRATA_ADMIT_MERGE_FIRST's gate.)
     bool ar_live() { refresh_ar(); return ar_on(); }
+    void set_fitq_moe(const FitqMoeStore* m) { fitq_moe_ = m; }
     /// STRATA_SPLIT_OVERLAP=1 (opt-in; stages on DIFFERENT devices only): the hand-off carries a ready flag (one
     /// mapped word per hand-off buffer: host and device addresses).  The writing stage raises it from the GPU when
     /// its hand-off is out (handoff_publish); the reading stage's window graph waits on it (wait_flag_ge) - so the
@@ -867,7 +869,7 @@ private:
     /// was all-resident.  refresh_ar() looks at the host table before each window.
     bool ar_off_ = false;
     bool fl_ar_ = false;                  ///< the pipelined window in flight runs the zero-doorbell graph (fixed at pl_launch)
-    bool ar_on() const { return all_resident_ && !ar_off_; }
+    bool ar_on() const { return (all_resident_ || fitq_moe_ != nullptr) && !ar_off_; }
     void refresh_ar();
     bool layer_ar_env_on_ = false;        ///< STRATA_VERIFY_LAYER_AR=1 (opt-in, default off): per-layer zero-doorbell AR
     bool layer_ar_pdl_env_on_ = true;     ///< STRATA_VERIFY_LAYER_AR_PDL (default on when LAYER_AR=1; 0 ablates per-layer PDL)
@@ -1197,6 +1199,7 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // (T + 1) * NG_HIST * NG_HC_DIM: after each row, then before the window
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    const FitqMoeStore* fitq_moe_ = nullptr;
 };
 
 }  // namespace strata::core
