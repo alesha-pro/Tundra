@@ -37,6 +37,8 @@ ExecutionConfig prepare(const RuntimeContext& ctx, ModelCapabilities model) {
         throw std::invalid_argument("invalid CPU lane or draft budget");
     if (!c.router_plugin_spec.empty() || !c.looped_adapter_path.empty())
         throw std::invalid_argument("the target has a fixed native router and depth schedule");
+    if (!c.lora_adapters.empty())
+        throw std::invalid_argument("--lora is not supported on " + std::string(model.family_id));
 #ifdef TUNDRA_MODEL_PARALLEL
     {
         const parallel::Topology requested(c);

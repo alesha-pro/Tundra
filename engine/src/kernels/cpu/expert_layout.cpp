@@ -717,7 +717,16 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         }
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
-                  " B but its formats make " + std::to_string(f.bytes);
+                  " B but its formats make " + std::to_string(f.bytes) + " B for " + strata::core::kGeometryName;
+            // A Flash-Next table can reach the Qwen4 reader before the model header is checked.
+            // Diagnose the other shape, but never load it with this build's kernels.
+            if (l == 0 && gt == ut && std::strcmp(strata::core::kGeometryName, "q4_lite") == 0) {
+                constexpr strata::core::ModelGeometry flash{};
+                NativeFmt other;
+                std::string why;
+                if (native_fmt(f.gu_type, f.d_type, flash.n_embd, flash.n_ff, other, why) && other.bytes == blob)
+                    err += "; this size matches Flash-Next. For that model, use the flash_next build";
+            }
             return false;
         }
         if (ss >> go >> uo >> dox) {   // v2 lines: the GGUF offsets

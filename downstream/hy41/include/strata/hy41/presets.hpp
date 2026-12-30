@@ -83,7 +83,7 @@ inline Settings tp_defaults(int ranks, std::string_view model, bool vision) {
         if (value) out.emplace(r.name, value);
     }
     const bool xs = model.find("Maya-XS") != model.npos;
-    const bool small = model.find("Maya-S") != model.npos;
+    const bool gsq = model.find("GSQ-RCO") != model.npos;
     const bool q3 = model.find("Q3_K") != model.npos && model.find("Maya-") == model.npos;
     if (ranks == 2 && xs) {
         // The reduction order must not depend on the requested context.
@@ -98,6 +98,11 @@ inline Settings tp_defaults(int ranks, std::string_view model, bool vision) {
         out["STRATA_HY4_FLASH_PREFILL_SUPERCHUNK"] = "1024";
     }
     if (ranks == 2 && q3) out["STRATA_HY4_FLASH_EP_SLOTS"] = "56,112";
+    else if (ranks == 2 && gsq) {
+        if (model.find("Q2_K_XL") != model.npos) out["STRATA_HY4_FLASH_EP_SLOTS"] = "72,152";
+        else if (model.find("IQ2_S") != model.npos) out["STRATA_HY4_FLASH_EP_SLOTS"] = "96,204";
+        else if (model.find("IQ2_XXS") != model.npos) out["STRATA_HY4_FLASH_EP_SLOTS"] = "116,260";
+    }
     if (ranks == 4 && q3) {
         out["STRATA_HY4_FLASH_EP_SLOTS"] = vision ? "92,140,140,140" : "96,139,139,138";
         if (vision) {
@@ -108,7 +113,7 @@ inline Settings tp_defaults(int ranks, std::string_view model, bool vision) {
             out["STRATA_HY4_FLASH_PREFILL_CHUNK"] = "512";
         }
     }
-    if (ranks == 4 && !vision && (xs || small || q3)) {
+    if (ranks == 4 && !vision) {
         // All five proposal layers on rank zero; lazily fill verifier stripes.
         out["STRATA_HY41_HC_TRANSITION"] = "2";
         out["STRATA_HY4_FLASH_EP_DMA"] = "6";

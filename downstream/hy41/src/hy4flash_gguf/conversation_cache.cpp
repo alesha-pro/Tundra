@@ -135,7 +135,7 @@ struct ConversationCache::Pinned {
     struct Slot {
         std::vector<int32_t> ids;
         int first = 0;
-        uint64_t age = 0, hash = 0, rng = 0;
+        uint64_t age = 0, hash = 0, rng = 0, lora_digest = 0;
         bool rng_complete = false;
         Buffer image{nullptr, Free{false}};
         std::vector<Map> backing;
@@ -174,10 +174,13 @@ struct ConversationCache::Pinned {
     }
 
     // Filter obvious misses only. A hit always needs an exact ID comparison.
-    static uint64_t key(const std::vector<int32_t>& ids) {
+    static uint64_t key(const std::vector<int32_t>& ids, uint64_t lora_digest = 0) {
         uint64_t h = 14695981039346656037ULL;
         for (size_t i = 0; i < std::min<size_t>(64, ids.size()); ++i)
             h = (h ^ uint32_t(ids[i])) * 1099511628211ULL;
+        if (lora_digest != 0ULL) {
+            h = (h ^ lora_digest) * 1099511628211ULL;
+        }
         return h;
     }
 };
@@ -251,16 +254,23 @@ void ConversationCache::event(const char* name, int tokens) const {
 }
 
 void ConversationCache::clear() {
-    if (pinned_) for (auto& slot : pinned_->slots) slot.ids.clear();
+    if (pinned_) {
+        for (auto& slot : pinned_->slots) {
+            slot.ids.clear();
+            slot.lora_digest = 0;
+        }
+    }
     rng_valid_ = false;
     rng_complete_ = false;
     entries_.clear();
     first_reusable_ = 0;
+    live_lora_digest_ = 0;
     used_ = 0;
 }
 
 int ConversationCache::resume(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
                               const std::vector<int32_t>& prompt, bool keep_turn) {
+    const uint64_t active_lora_digest = s.fo ? s.fo->lora_digest : 0ULL;
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     const int tile = peer::canonical_prompt() ? prefill_chunk_max() : group;
     const int available = std::min(int(live.size()), s.cache->len);
@@ -275,7 +285,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         return aligned(shared);
     };
     const auto lookup = std::chrono::steady_clock::now();
-    const int common = shared_prefix(live, prompt, available);
+    const bool live_lora_match = !available || (live_lora_digest_ == active_lora_digest);
+    const int common = live_lora_match ? shared_prefix(live, prompt, available) : 0;
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
     // The verifier may have written rejected rows past the committed end.
     // Keep the high-water mark across aligned snapshots and repeated rewinds.
@@ -283,10 +294,11 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     if (!available) first_reusable_ = 0;
     else if (s.cache->swa_ring_cap)
         first_reusable_ = std::max(first_reusable_, written - s.cache->swa_ring_cap + s.cache->swa_window);
-    int best = compatible(std::min(common, last),available);
+    int best = live_lora_match ? compatible(std::min(common, last),available) : 0;
     if (best < first_reusable_) best = 0;
     auto resume_live = [&] {
         if (!best) first_reusable_ = 0;
+        live_lora_digest_ = active_lora_digest;
         // After a deep rewind the oldest recent slots can refer to later
         // absolute positions. The pinned backing still has the committed rows.
         if (best > 0 && best < s.cache->len && s.cache->dsa_recent_slots &&
@@ -300,11 +312,12 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     rng_valid_ = false;
     if (pinned_) {
         auto& pool = *pinned_;
-        const uint64_t hash = Pinned::key(prompt);
+        const uint64_t hash = Pinned::key(prompt, active_lora_digest);
         Pinned::Slot *donor = nullptr, *lru = nullptr;
         for (auto& slot : pool.slots) {
             if (!lru || slot.ids.empty() || (!lru->ids.empty() && slot.age < lru->age)) lru = &slot;
-            if (slot.ids.empty() || (best >= 64 && hash != slot.hash)) continue;
+            if (slot.ids.empty() || slot.lora_digest != active_lora_digest ||
+                (best >= 64 && hash != slot.hash)) continue;
             const int n = compatible(shared_prefix(slot.ids, prompt, last), int(slot.ids.size()));
             if (n > best && n >= slot.first) {
                 best = n;
@@ -407,7 +420,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         // A hybrid tail is reusable only through its last complete group.
         const int saved = peer::canonical_prompt() == 3 ? capture : (capture ? valid : 0);
         slot.ids.assign(live.begin(), live.begin() + saved);
-        slot.hash = Pinned::key(slot.ids);
+        slot.lora_digest = live_lora_digest_;
+        slot.hash = Pinned::key(slot.ids, slot.lora_digest);
         slot.first = first_reusable_;
         slot.age = ++pool.age;
         slot.rng = rng_;
@@ -418,6 +432,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         rng_complete_ = full_match;
         rng_valid_ = full_match;
         first_reusable_ = incoming_first;
+        live_lora_digest_ = active_lora_digest;
         set_position(kv, idx, best);
         const double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
@@ -437,6 +452,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (it->lora_digest != active_lora_digest) continue;
         const int n = compatible(shared_prefix(it->ids, prompt, last),int(it->ids.size()));
         if (n < it->first_reusable) continue;
         if (n > best) {
@@ -487,6 +503,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             Image image;
             image.bytes = need;
             image.first_reusable = first_reusable_;
+            image.lora_digest = live_lora_digest_;
             image.ids.assign(live.begin(), live.begin() + capture);
             image.rows.reset(new unsigned char[payload_bytes]);
             auto* dst = image.rows.get();
@@ -530,6 +547,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), best);
             s.mtp->forget_speculation();
         }
+        live_lora_digest_ = active_lora_digest;
         event("restored", best);
     }
     return best;

@@ -149,6 +149,17 @@ void contracts() {
     c.tp_degree = 3;
     invalid([&]{ glimmer.plan(ctx); });
     c = {};
+    c.lora_adapters = {{"glimmer.lora.gguf", 0.75f, true}};
+    check(glimmer.plan(ctx).config.lora_adapters.size() == 1, "Glimmer TP1 LoRA accepted");
+    invalid([&]{ nano.plan(ctx); });
+    c.tp_degree = 2;
+    invalid([&]{ glimmer.plan(ctx); });
+    c.lora_adapters = {{"glimmer.lora.gguf", 0.0f, true}};
+    check(glimmer.plan(ctx).ranks.size() == 2, "Glimmer TP2 zero-scale LoRA no-op accepted");
+    c.tp_degree = 1;
+    c.lora_adapters = {{"", 1.0f, false}};
+    invalid([&]{ glimmer.plan(ctx); });
+    c = {};
     c.drafter_path = "draft.gguf";
     check(glimmer.plan(ctx).config.specdec_kind == core::SpecDecKind::DFlash2, "DFlash auto");
     c.specdec_kind = core::SpecDecKind::Off;
@@ -252,8 +263,179 @@ void live(bool glimmer, const std::string& model, const std::string& companion, 
 }
 } // namespace
 
+#if defined(SM_GN_CORE) && defined(SM_GN_PLUGINS)
+#include "tundra/core/lora.hpp"
+#include <cstdlib>
+#include <filesystem>
+
+namespace {
+std::vector<std::string> g_captured_native_argv;
+
+void set_test_env(const char* key, const char* val) {
+#ifdef _WIN32
+    _putenv_s(key, val ? val : "");
+#else
+    if (val) setenv(key, val, 1);
+    else unsetenv(key);
+#endif
+}
+
+struct ScopedLoraEnv {
+    static constexpr const char* kKeys[] = {
+        "TUNDRA_LORA", "TUNDRA_LORA_SCALE_FLAG",
+        "STRATA_LORA", "STRATA_LORA_SCALE_FLAG",
+        "TUNDRA_TP",   "STRATA_TP"
+    };
+    void clear_all() {
+        for (const char* k : kKeys) set_test_env(k, nullptr);
+    }
+    ScopedLoraEnv() { clear_all(); }
+    ~ScopedLoraEnv() { clear_all(); }
+};
+} // namespace
+
+int tundra_native_main(int argc, char** argv) {
+    g_captured_native_argv.clear();
+    for (int i = 0; i < argc; ++i) g_captured_native_argv.emplace_back(argv[i]);
+    return 0;
+}
+
+#define SM_RUN_glimmer 1
+#define SM_RUN_SM86 1
+#define TUNDRA_NATIVE_ENTRY_MAIN glimmer_native_entry_test_main
+#include "native_entry.cpp"
+#undef TUNDRA_NATIVE_ENTRY_MAIN
+#undef SM_RUN_SM86
+#undef SM_RUN_glimmer
+
+namespace {
+std::vector<core::LoraArgSpec> parse_second_stage_loras(const std::vector<std::string>& av) {
+    std::vector<core::LoraArgSpec> out;
+    for (std::size_t i = 1; i < av.size(); ++i) {
+        if (av[i] == "--lora") {
+            check(i + 1 < av.size(), "second parser: --lora missing value");
+            core::LoraArgSpec sp;
+            std::string err;
+            check(core::parse_lora_arg(av[++i], sp, err), err.c_str());
+            out.push_back(std::move(sp));
+        }
+    }
+    if (out.empty()) {
+        const char* env_val = std::getenv("TUNDRA_LORA");
+        if (!env_val || !*env_val) env_val = std::getenv("STRATA_LORA");
+        if (env_val && *env_val) {
+            std::string err;
+            check(core::parse_lora_env_list(env_val, out, err), err.c_str());
+        }
+    }
+    return out;
+}
+
+int run_glimmer_entry(std::initializer_list<std::string> cli_words) {
+    std::vector<std::string> buf(cli_words);
+    std::vector<char*> ptrs;
+    ptrs.reserve(buf.size() + 1);
+    for (auto& s : buf) ptrs.push_back(s.data());
+    ptrs.push_back(nullptr);
+    g_captured_native_argv.clear();
+    return glimmer_native_entry_test_main(static_cast<int>(buf.size()), ptrs.data());
+}
+
+void test_native_entry_lora_bridge() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "tundra_glimmer_lora_entry_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string f1 = (dir / "g1.lora.gguf").string();
+    const std::string f2 = (dir / "g2.lora.gguf").string();
+    const std::string f3 = (dir / "g3.lora.gguf").string();
+    const std::string f4 = (dir / "g4.lora.gguf").string();
+    for (const auto& p : {f1, f2, f3, f4}) {
+        std::ofstream out(p, std::ios::binary);
+        out << "GGUF";
+    }
+
+    {
+        ScopedLoraEnv guard;
+        struct Case {
+            const char* lora_var;
+            const char* flag_var;
+            const char* flag_val;
+            const char* suffix;
+            float expected_scale;
+        };
+        const Case cases[] = {
+            {"TUNDRA_LORA", "TUNDRA_LORA_SCALE_FLAG", "0",   ":0",   0.0f},
+            {"TUNDRA_LORA", "TUNDRA_LORA_SCALE_FLAG", "0;1", ":0",   0.0f},
+            {"TUNDRA_LORA", "TUNDRA_LORA_SCALE_FLAG", "0",   ":0.5", 0.5f},
+            {"TUNDRA_LORA", "TUNDRA_LORA_SCALE_FLAG", "0;1", ":0.5", 0.5f},
+            {"TUNDRA_LORA", "TUNDRA_LORA_SCALE_FLAG", "0",   ":-1", -1.0f},
+            {"TUNDRA_LORA", "TUNDRA_LORA_SCALE_FLAG", "0;1", ":-1", -1.0f},
+            {"STRATA_LORA", "STRATA_LORA_SCALE_FLAG", "0",   ":0",   0.0f},
+            {"STRATA_LORA", "STRATA_LORA_SCALE_FLAG", "0;1", ":0",   0.0f},
+            {"STRATA_LORA", "STRATA_LORA_SCALE_FLAG", "0",   ":0.5", 0.5f},
+            {"STRATA_LORA", "STRATA_LORA_SCALE_FLAG", "0;1", ":-1", -1.0f},
+            {"TUNDRA_LORA", "STRATA_LORA_SCALE_FLAG", "0;1", ":0",   0.0f},
+        };
+        for (const auto& tc : cases) {
+            guard.clear_all();
+            const std::string spec_val = f1 + tc.suffix;
+            set_test_env(tc.lora_var, spec_val.c_str());
+            set_test_env(tc.flag_var, tc.flag_val);
+            check(run_glimmer_entry({"tundra-glimmer-sm86", "--no-draft"}) == 0, "glimmer entry rc");
+            const auto second = parse_second_stage_loras(g_captured_native_argv);
+            check(second.size() == 1 && second[0].path == f1 &&
+                      second[0].scale == tc.expected_scale && second[0].scale_explicit,
+                  "stale LORA_SCALE_FLAG altered second-parser scale");
+        }
+
+        // Multi-adapter stack with stale 0;1 mask preserves :0, :0.5, :-1 and implicit 1.0.
+        guard.clear_all();
+        const std::string stack = f1 + ":0;" + f2 + ":0.5;" + f3 + ":-1;" + f4 + ":1";
+        set_test_env("TUNDRA_LORA", stack.c_str());
+        set_test_env("TUNDRA_LORA_SCALE_FLAG", "0;1");
+        check(run_glimmer_entry({"tundra-glimmer-sm86", "--no-draft"}) == 0, "stack entry rc");
+        const auto st = parse_second_stage_loras(g_captured_native_argv);
+        check(st.size() == 4 &&
+                  st[0].scale == 0.0f && st[0].scale_explicit &&
+                  st[1].scale == 0.5f && st[1].scale_explicit &&
+                  st[2].scale == -1.0f && st[2].scale_explicit &&
+                  st[3].scale == 1.0f && st[3].scale_explicit,
+              "multi-adapter stack second-parser mismatch");
+
+        // Mask=0 on scale==1.0 still drops the redundant :1 suffix cleanly.
+        guard.clear_all();
+        const std::string unity = f1 + ":1";
+        set_test_env("TUNDRA_LORA", unity.c_str());
+        set_test_env("TUNDRA_LORA_SCALE_FLAG", "0");
+        check(run_glimmer_entry({"tundra-glimmer-sm86", "--no-draft"}) == 0, "unity entry rc");
+        const auto un = parse_second_stage_loras(g_captured_native_argv);
+        check(un.size() == 1 && un[0].path == f1 && un[0].scale == 1.0f && !un[0].scale_explicit,
+              "unity mask=0 should emit bare path");
+
+        // Explicit CLI --lora overrides TUNDRA_LORA/STRATA_LORA and stale LORA_SCALE_FLAG.
+        guard.clear_all();
+        const std::string env_active = f1 + ":0.5";
+        set_test_env("TUNDRA_LORA", env_active.c_str());
+        set_test_env("STRATA_LORA", env_active.c_str());
+        set_test_env("TUNDRA_LORA_SCALE_FLAG", "0;1");
+        check(run_glimmer_entry({"tundra-glimmer-sm86", "--no-draft", "--lora", f2 + ":0"}) == 0,
+              "CLI priority entry rc");
+        const auto cli_zero = parse_second_stage_loras(g_captured_native_argv);
+        check(cli_zero.size() == 1 && cli_zero[0].path == f2 &&
+                  cli_zero[0].scale == 0.0f && cli_zero[0].scale_explicit,
+              "CLI --lora :0 must override env and stale mask");
+    }
+    fs::remove_all(dir);
+}
+} // namespace
+#endif
+
 int main(int argc, char** argv) try {
     contracts();
+#if defined(SM_GN_CORE) && defined(SM_GN_PLUGINS)
+    test_native_entry_lora_bridge();
+#endif
     if (argc != 1) {
         const bool glimmer = std::string(argv[1]) == "glimmer";
         check((argc == 5 && (glimmer || std::string(argv[1]) == "nano")) || (argc == 7 && glimmer),

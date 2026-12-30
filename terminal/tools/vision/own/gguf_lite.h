@@ -45,6 +45,7 @@ public:
 
     // Reads the header and the tensor directory (never the tensor data).  False and `err` when the file is not a GGUF this reader handles.
     bool open(const std::string& path, std::string& err);
+    bool pin(std::string& err);
 
     const std::string& path() const { return path_; }
     uint64_t file_size() const { return file_size_; }
@@ -78,6 +79,7 @@ private:
     };
     bool read_at(uint64_t pos, void* dst, uint64_t n, std::string& err) const;
     std::string path_;
+    uint8_t* pinned_ = nullptr;
     uint64_t file_size_ = 0, data_start_ = 0;
     std::map<std::string, Value> kv_;
     std::vector<GgufTensorInfo> tensors_;

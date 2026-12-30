@@ -38,6 +38,10 @@ struct Options {
     int64_t max_context = 262144;
     cache::KvLayout kv;
     std::vector<int> gpus;            // empty: every visible GPU
+    int cards = 0;                    // first N visible GPUs, or validate --gpus
+    bool explicit_tp = false;
+    std::vector<int> layer_split;     // explicit layer counts, no tensor split
+    bool lazy_context = false;        // share unused compressed rows with hot experts
     std::string gpu_mode = "split";   // "split" (layer-split) or "peer" (GPU 0 dense/KV + GPU 1+ parallel expert tier)
     int64_t reserve_mib = 600;        // VRAM left free on each GPU
     bool vram_experts_auto = true;    // (Metal: no --vram-experts given: the share the anonymous-memory cap leaves - metal_expert_cap)

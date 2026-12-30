@@ -34,7 +34,7 @@ def read(path):
 
 def test_the_version_is_a_plain_release_number():
     assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", VERSION)
-    assert VERSION == "0.2.1"
+    assert VERSION == "0.2.2"
 
 
 def test_python_and_native_programs_carry_it():

@@ -5174,7 +5174,7 @@ class WebApp(unittest.TestCase):
         try:
             props = json.loads(self.get("/props")[2])
             self.assertEqual(props["model_path"], engine.model_path)
-            self.assertEqual(props["build_info"], f"{APP_NAME} 0.2.1")
+            self.assertEqual(props["build_info"], f"{APP_NAME} 0.2.2")
             self.assertEqual(props["engine_build"], "0.1.21")
             for busy in (True, False):
                 with self.svc.status_lock:

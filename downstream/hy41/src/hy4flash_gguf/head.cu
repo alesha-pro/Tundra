@@ -1,6 +1,9 @@
 // src/hy4flash_gguf/head.cu - the graph's two ends: the token embedding into the 4 streams, and the output head.
 //
 #include "strata/hy41/attention.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 #include "strata/hy41/head_screen.hpp"
 #include "strata/hy41/ihc.hpp"
 #include "strata/hy41/mat.hpp"
@@ -184,7 +187,8 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  int n_embd, int hc, int vocab, int n_tok, float rms_eps, float hc_eps, float* logits,
                  void* scratch, void* stream, MatCtx* mc, float* hidden_out, int logits_rows,
                  float* export_hidden, int export_rows, const own::HeadScreenIndex* screen, int screen_top_k,
-                 own::ShardedHead* tp_head, int tp_candidates, peer::Team* tp_team) {
+                 own::ShardedHead* tp_head, int tp_candidates, peer::Team* tp_team,
+                 const tundra::gpu_plugins::LoraBankGPU* lora) {
     if (x == nullptr || hc_fn == nullptr || hc_scale == nullptr || hc_base == nullptr ||
         output_norm == nullptr || output == nullptr || (logits == nullptr && logits_rows != 0) || scratch == nullptr ||
         stream == nullptr)
@@ -208,16 +212,31 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     const int eff_logits_rows = (logits_rows < 0) ? n_tok : logits_rows;
     if (eff_logits_rows > n_tok) throw std::invalid_argument("output_head: too many logit rows");
 
-    const bool fuse_head_norm_q8 = !teacher_fp32 && own::fused_glue_enabled() && eff_logits_rows == n_tok &&
-                                   eff_logits_rows > 0 && !tp::head_float_input(output_type) && (n_embd % 32) == 0;
+    bool has_hc_lora = false;
+    bool has_head_lora = false;
+    int hc_lora_target = -1;
+#ifdef TUNDRA_WITH_LORA
+    if (lora) {
+        has_hc_lora = lora->has(-1, tundra::core::LoraTarget::OutputHcFn);
+        has_head_lora = lora->has_head();
+        if (has_hc_lora) hc_lora_target = static_cast<int>(tundra::core::LoraTarget::OutputHcFn);
+    }
+#else
+    (void) lora;
+#endif
+
+    const bool fuse_head_norm_q8 = !has_hc_lora && !teacher_fp32 && own::fused_glue_enabled() &&
+                                   eff_logits_rows == n_tok && eff_logits_rows > 0 &&
+                                   !tp::head_float_input(output_type) && (n_embd % 32) == 0;
     if (fuse_head_norm_q8) {
         hc_pre_fused_norm_q8(x, hc_fn, hc_scale, hc_base, output_norm, n_embd, hc, n_tok, /*n_out=*/hc,
                              rms_eps, hc_eps, /*magnitude=*/0.f, hc_sc, mixes, pre, /*post=*/nullptr,
-                             reduced, q8, stream, mc, hc_fn_type, /*pre_staged=*/false);
+                             reduced, q8, stream, mc, hc_fn_type, /*pre_staged=*/false, lora, -1, hc_lora_target);
     } else {
         // The final residual reduction uses only the pre-mix coefficients.
         hc_pre(x, hc_fn, hc_scale, hc_base, n_embd, hc, n_tok, /*n_out=*/hc, rms_eps, hc_eps,
-               /*magnitude=*/0.f, hc_sc, mixes, pre, /*post=*/nullptr, reduced, stream, mc, hc_fn_type);
+               /*magnitude=*/0.f, hc_sc, mixes, pre, /*post=*/nullptr, reduced, stream, mc, hc_fn_type,
+               lora, -1, hc_lora_target);
         own::rms_norm_weighted_wide(reduced, output_norm, n_tok, n_embd, rms_eps, stream);
     }
     if (hidden_out)
@@ -233,8 +252,19 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     }
     if (eff_logits_rows == 0) return;
     reduced += (std::size_t) (n_tok - eff_logits_rows) * n_embd;
-    if (teacher_fp32)
-        return teacher_product(output_type, output, reduced, logits, n_embd, vocab, eff_logits_rows, 1, stream);
+    if (teacher_fp32) {
+        teacher_product(output_type, output, reduced, logits, n_embd, vocab, eff_logits_rows, 1, stream);
+#ifdef TUNDRA_WITH_LORA
+        if (has_head_lora) {
+            const cudaError_t le = lora->apply_f32(-1, tundra::core::LoraTarget::LmHead,
+                                                   reduced, n_embd, logits, vocab, eff_logits_rows,
+                                                   static_cast<cudaStream_t>(stream));
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("output_head lora: ") + cudaGetErrorString(le));
+        }
+#endif
+        return;
+    }
     if (!tp::head_float_input(output_type) && !fuse_head_norm_q8) own::quantize_act(reduced, q8, n_embd, eff_logits_rows, stream);
 
     // The peer projection writes disjoint vocabulary ranges into the full
@@ -246,7 +276,7 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
         tp_head->run(tp::head_float_input(output_type) ? reduced : q8, logits, eff_logits_rows, tp_candidates, stream);
         return;
     }
-    const bool screened = screen != nullptr && screen->mode != own::HeadScreenMode::Off &&
+    const bool screened = !has_head_lora && screen != nullptr && screen->mode != own::HeadScreenMode::Off &&
                           screen->weight_ptr == output && screen->weight_type == output_type &&
                           eff_logits_rows <= screen->max_tokens && screen_top_k >= 1 &&
                           own::head_screen_run(*screen, output_type == 30 ? reduced : nullptr,
@@ -262,6 +292,15 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
         else
             tp::head_product(output_type, output, tp::head_float_input(output_type) ? reduced : q8,
                              logits, n_embd, vocab, eff_logits_rows, stream);
+#ifdef TUNDRA_WITH_LORA
+        if (has_head_lora) {
+            const cudaError_t le = lora->apply_f32(-1, tundra::core::LoraTarget::LmHead,
+                                                   reduced, n_embd, logits, vocab, eff_logits_rows,
+                                                   static_cast<cudaStream_t>(stream));
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("output_head lora: ") + cudaGetErrorString(le));
+        }
+#endif
     }
 
     const auto e = cudaGetLastError();

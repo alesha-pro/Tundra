@@ -10,17 +10,21 @@ struct Tile { int slot, start, count; };
 __host__ __device__
 #endif
 constexpr int block_bytes(int t) {
-    // Storage per 256 elements. NVFP4 has four 64-element blocks.
+    // Storage per 256 elements. NVFP4 has four 64-element blocks, Q1_0 two 128-element blocks.
     switch (t) {
+        case 10: return 84;
         case 11: return 110;
         case 12: return 144;
         case 13: return 176;
         case 14: return 210;
         case 16: return 66;
+        case 17: return 74;
         case 18: return 98;
+        case 21: return 110;
         case 22: return 82;
         case 23: return 136;
         case 40: return 144;
+        case 41: return 36;
         default: return 0;
     }
 }

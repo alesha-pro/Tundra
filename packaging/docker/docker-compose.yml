@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT
+# Run Tundra with Docker Compose on a Linux PC with an NVIDIA card and the NVIDIA Container Toolkit.
+#
+#   docker compose build              # or: docker compose pull, once an image is published
+#   docker compose run --rm tundra-prepare
+#   docker compose up -d
+#
+# Put the weights in ./models/<name>/ first, the same layout as models/ in a release folder. The container runs as
+# user 10001, so give it the two folders once: sudo chown -R 10001:10001 models config
+# Pick another model with TUNDRA_PROFILE (glimmer, flash, inkling, nano...) and the Flash-Next build with
+# TUNDRA_GEOMETRY=flash_next.
+x-build: &build
+  context: .
+  args:
+    TUNDRA_VERSION: ${TUNDRA_VERSION:-0.2.2}
+    TUNDRA_GEOMETRY: ${TUNDRA_GEOMETRY:-q4_lite}
+
+services:
+  tundra:
+    image: ghcr.io/alesha-pro/tundra:${TUNDRA_VERSION:-0.2.2}
+    build: *build
+    command: ["serve", "--config", "/config/${TUNDRA_PROFILE:-qwen4}.json", "--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      # Only this PC can reach the server. Set an API key before you publish it on your network.
+      - "127.0.0.1:8080:8080"
+    # environment:
+    #   TUNDRA_API_KEY: change-me
+    volumes:
+      - ./models:/models
+      - ./config:/config
+      - tundra-cache:/cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  # Writes /config/<profile>.json from the weights in /models, then exits.
+  tundra-prepare:
+    image: ghcr.io/alesha-pro/tundra:${TUNDRA_VERSION:-0.2.2}
+    # The same build, so running this first builds the image instead of pulling one that is not published.
+    build: *build
+    profiles: ["prepare"]
+    entrypoint: ["python3", "/opt/tundra/configs/prepare.py"]
+    command: ["${TUNDRA_PROFILE:-qwen4}"]
+    volumes:
+      - ./models:/models
+      - ./config:/config
+      - tundra-cache:/cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  tundra-cache:

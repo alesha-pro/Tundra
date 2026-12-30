@@ -5,6 +5,8 @@
 // Reads only fitq_manifest.json (FITQ 2.0) to report format version and meta.model.model_type.
 #pragma once
 
+#include "strata/artifact/fitq_json_string.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -30,37 +32,7 @@ inline void skip_ws(std::string_view s, size_t& i) noexcept {
 }
 
 inline bool skip_string(std::string_view s, size_t& i, std::string* decoded = nullptr) {
-    if (i >= s.size() || s[i] != '"') return false;
-    ++i;
-    if (decoded) decoded->clear();
-    while (i < s.size()) {
-        const char c = s[i++];
-        if (c == '"') return true;
-        if (c == '\\') {
-            if (i >= s.size()) return false;
-            const char e = s[i++];
-            if (decoded) {
-                switch (e) {
-                    case '"': decoded->push_back('"'); break;
-                    case '\\': decoded->push_back('\\'); break;
-                    case '/': decoded->push_back('/'); break;
-                    case 'b': decoded->push_back('\b'); break;
-                    case 'f': decoded->push_back('\f'); break;
-                    case 'n': decoded->push_back('\n'); break;
-                    case 'r': decoded->push_back('\r'); break;
-                    case 't': decoded->push_back('\t'); break;
-                    default: decoded->push_back(e); break;
-                }
-            }
-            if (e == 'u') {
-                if (i + 4 > s.size()) return false;
-                i += 4;
-            }
-        } else if (decoded) {
-            decoded->push_back(c);
-        }
-    }
-    return false;
+    return strata::artifact::fitq::decode_json_string(s, i, decoded);
 }
 
 inline bool skip_value(std::string_view s, size_t& i, int depth = 0) {

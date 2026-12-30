@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "qwen4_adapter.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "tundra/core/adapter_registry.hpp"
 #include "tundra/core/additive_cvec.hpp"
 #ifdef TUNDRA_QWEN4_REGISTRY
-#include "tundra/core/adapter_registry.hpp"
 TUNDRA_REGISTER_ADAPTER(qwen4, tundra::adapters::Qwen4Adapter)
 TUNDRA_ADAPTER_ANCHOR(qwen4)
 #endif
@@ -198,6 +198,9 @@ Qwen4Plan qwen4_plan(const core::ExecutionConfig& input) {
             v.layer_begin >= p.shards.front().layers || v.layer_end >= p.shards.front().layers ||
             (v.layer_end != -1 && v.layer_end < v.layer_begin))
             throw std::invalid_argument("invalid Qwen4 control vector");
+    for (const auto& l : c.lora_adapters)
+        if (l.path.empty() || !std::isfinite(l.scale))
+            throw std::invalid_argument("invalid Qwen4 LoRA adapter");
     return p;
 }
 
@@ -301,7 +304,238 @@ std::vector<std::string> qwen4_native_args(const Qwen4Plan& p, std::vector<std::
         if (c.cvec_deadline_explicit || c.cvec_deadline != 0)
             put("--cvec-deadline", std::to_string(c.cvec_deadline));
     }
+    for (const auto& l : c.lora_adapters) {
+        a.emplace_back("--lora");
+        if (l.scale_explicit || l.scale != 1.0f) {
+            std::ostringstream sc;
+            sc.imbue(std::locale::classic());
+            sc << l.path << ':' << std::setprecision(9) << l.scale;
+            a.push_back(sc.str());
+        } else {
+            a.push_back(l.path);
+        }
+    }
     return a;
+}
+
+bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
+                                const core::EnvLookup& env,
+                                std::vector<std::string>& out_args,
+                                std::vector<std::string>& errors) {
+    out_args.clear();
+    errors.clear();
+
+    std::vector<std::string> words;
+    std::vector<std::string> lora_tokens;
+    bool after_double_dash = false;
+    for (std::size_t i = 0; i < raw_args.size(); ++i) {
+        const std::string_view word = raw_args[i];
+        if (after_double_dash) {
+            words.emplace_back(word);
+            continue;
+        }
+        if (word == "--") {
+            after_double_dash = true;
+            words.emplace_back(word);
+            continue;
+        }
+        if (word == "--lora") {
+            lora_tokens.emplace_back(word);
+            if (i + 1 < raw_args.size() && raw_args[i + 1].substr(0, 2) != "--") {
+                lora_tokens.emplace_back(raw_args[++i]);
+            }
+            continue;
+        }
+        if (word.starts_with("--lora=")) {
+            lora_tokens.emplace_back(word);
+            continue;
+        }
+        const auto eq = word.find('=');
+        const auto key = word.substr(0, eq);
+        if (eq != word.npos && (key == "--native" || key == "--pack" || key == "--max-context" ||
+                                key == "--context" || key == "--draft-model" || key == "--expert-profile" ||
+                                key == "--kv" || key == "--kv-type")) {
+            words.emplace_back(key);
+            words.emplace_back(word.substr(eq + 1));
+        } else {
+            words.emplace_back(word);
+        }
+    }
+
+    const core::EnvLookup lora_only_env = [&](std::string_view name) -> std::optional<std::string> {
+        if (!env) return std::nullopt;
+        if (name == "TUNDRA_LORA" || name == "STRATA_LORA") return env(name);
+        return std::nullopt;
+    };
+    const core::EnvLookup non_lora_env = [&](std::string_view name) -> std::optional<std::string> {
+        if (!env) return std::nullopt;
+        if (name == "TUNDRA_LORA" || name == "STRATA_LORA") return std::nullopt;
+        return env(name);
+    };
+
+    std::vector<std::string_view> lora_views(lora_tokens.begin(), lora_tokens.end());
+    auto lora_parsed = core::parse_cli(lora_views, lora_only_env);
+    if (!lora_parsed.ok()) {
+        errors = std::move(lora_parsed.errors);
+        return false;
+    }
+    const auto& loras = lora_parsed.config.lora_adapters;
+
+    auto value = [&](std::string_view key) -> std::string_view {
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            if (words[i] == "--") break;
+            if (words[i] == key) return (i + 1 < words.size()) ? std::string_view(words[i + 1]) : std::string_view{};
+        }
+        return {};
+    };
+    auto has = [&](std::string_view key) {
+        for (const auto& w : words) {
+            if (w == "--") break;
+            if (std::string_view(w).substr(0, w.find('=')) == key) return true;
+        }
+        return false;
+    };
+    auto requested = [&](std::string_view flag, const char* suffix) {
+        if (has(flag)) return true;
+        if (non_lora_env) {
+            for (const char* prefix : {"TUNDRA_", "STRATA_"}) {
+                if (auto v = non_lora_env(std::string(prefix) + suffix); v && !v->empty()) {
+                    const auto first = v->find_first_not_of(" \t\r\n");
+                    if (first != std::string::npos) return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    const auto is_hy41_arch = [](std::string_view a) noexcept {
+        return a == "hy_v4_flash" || a == "hy41" || a == "hy_v4_1_flash" ||
+               a == "hy4flash" || a == "hy4-flash";
+    };
+    const auto model = value("--native"), pack = value("--pack"), draft = value("--draft-model");
+    if (!loras.empty()) {
+        if (has("--hy41-direct")) {
+            if (!pack.empty()) {
+                errors.emplace_back("--lora: Hy4.1 legacy --pack mode does not support --lora; use direct GGUF");
+                return false;
+            }
+            if (!model.empty()) {
+                auto arch = core::read_gguf_architecture(model);
+                if (!arch || arch->empty() || !is_hy41_arch(*arch)) {
+                    errors.emplace_back("--lora: --hy41-direct requires a Hy4.1-Flash GGUF model, got '" +
+                                        (arch && !arch->empty() ? *arch : std::string("<unknown>")) + "'");
+                    return false;
+                }
+            }
+        } else if (!model.empty()) {
+            auto arch = core::read_gguf_architecture(model);
+            if (arch && is_hy41_arch(*arch)) {
+                if (!pack.empty()) {
+                    errors.emplace_back("--lora: Hy4.1 legacy --pack mode does not support --lora; use direct GGUF");
+                    return false;
+                }
+            } else if (!arch || arch->empty() || !Qwen4Adapter{}.probe_gguf(*arch, model)) {
+                errors.emplace_back("--lora: unsupported model architecture '" +
+                                    (arch && !arch->empty() ? *arch : std::string("<unknown>")) +
+                                    "' (supported GGUF families: Qwen4, Flash-Next, Muse-Glimmer, Hy4.1-Flash direct)");
+                return false;
+            }
+        } else if (!pack.empty() && !Qwen4Adapter{}.probe_gguf("", pack)) {
+            errors.emplace_back("--lora: unsupported model pack (supported GGUF families: Qwen4, Flash-Next, Muse-Glimmer, Hy4.1-Flash direct)");
+            return false;
+        }
+    }
+
+    auto append_loras = [&](std::vector<std::string>& dst) {
+        for (const auto& l : loras) {
+            dst.emplace_back("--lora");
+            if (l.scale_explicit || l.scale != 1.0f) {
+                std::ostringstream sc;
+                sc.imbue(std::locale::classic());
+                sc << l.path << ':' << std::setprecision(9) << l.scale;
+                dst.push_back(sc.str());
+            } else {
+                dst.push_back(l.path);
+            }
+        }
+    };
+
+    if ((model.empty() && pack.empty()) || has("--hy41-direct")) {
+        out_args = std::move(words);
+        append_loras(out_args);
+        return true;
+    }
+
+    const bool spec = requested("--specdec", "SPECDEC");
+    const bool offload = requested("--offload", "OFFLOAD");
+    const bool modular = spec || offload || requested("--parallel", "PARALLEL") ||
+        requested("--tp", "TP") || requested("--ep", "EP") || requested("--cvec", "CVEC") ||
+        requested("--expert-predictor", "EXPERT_PREDICTOR") || requested("--router-plugin", "ROUTER_PLUGIN") ||
+        requested("--looped-adapter", "LOOPED_ADAPTER") || requested("--no-vision", "DISABLE") ||
+        has("--no-tools") || has("--no-thinking") || has("--no-prompt-cache") ||
+        has("--cvec-scale") || has("--cvec-layers") || has("--cvec-start") ||
+        has("--cvec-gate") || has("--cvec-deadline") || has("--context") ||
+        (!has("--max-context") && requested("--max-context", "MAX_CONTEXT"));
+    if (!modular && (!has("--serve") || has("--draft") || has("--mtp") || has("--spec"))) {
+        out_args = std::move(words);
+        append_loras(out_args);
+        return true;
+    }
+
+    try {
+        if (!model.empty()) {
+            auto arch = core::read_gguf_architecture(model);
+            if (arch && !Qwen4Adapter{}.probe_gguf(*arch, model)) {
+                out_args = std::move(words);
+                append_loras(out_args);
+                return true;
+            }
+        }
+        std::vector<std::string_view> views(words.begin(), words.end());
+        auto parsed = core::parse_cli(views, non_lora_env);
+        if (!parsed.ok()) {
+            errors = std::move(parsed.errors);
+            return false;
+        }
+        auto& c = parsed.config;
+        c.model_path = model.empty() ? pack : model;
+        if (!draft.empty()) c.drafter_path = draft;
+        if (c.tp_degree > 1 || c.ep_degree > 1)
+            throw std::invalid_argument("only --tp 1 and --ep 1 are supported by the native runner");
+        if (!c.expert_predictor_path.empty() || !c.router_plugin_spec.empty())
+            throw std::invalid_argument("--expert-predictor and --router-plugin need an in-process modular host");
+        auto& a = parsed.passthrough;
+        std::replace(a.begin(), a.end(), std::string("--context"), std::string("--max-context"));
+        auto drop = [&](std::string_view key) {
+            for (auto it = a.begin(); it != a.end();)
+                if (*it == key) it = a.erase(it, it + (std::min)(std::ptrdiff_t{2}, a.end() - it));
+                else ++it;
+        };
+        if (offload) {
+            drop("--ple-io");
+            std::erase(a, "--mmap-experts");
+        }
+        if (spec && c.specdec_kind != core::SpecDecKind::Auto) {
+            drop("--draft");
+            if (c.specdec_kind != core::SpecDecKind::MTP) drop("--mtp");
+            if (c.specdec_kind != core::SpecDecKind::DFlash2) {
+                drop("--draft-model");
+                drop("--draft-tap");
+                c.drafter_path.clear();
+            }
+            if (c.specdec_kind == core::SpecDecKind::Off) {
+                drop("--lookup-max-t");
+                drop("--suffix-draft");
+            }
+        }
+        auto plan = qwen4_plan(c);
+        out_args = qwen4_native_args(plan, std::move(a));
+        append_loras(out_args);
+        return true;
+    } catch (const std::exception& error) {
+        errors.emplace_back(error.what());
+        return false;
+    }
 }
 
 } // namespace tundra::adapters

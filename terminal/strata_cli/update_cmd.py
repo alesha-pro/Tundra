@@ -61,7 +61,7 @@ def _common(p: argparse.ArgumentParser) -> None:
 
 
 def add_parsers(sp, components_sp) -> list:
-    update = sp.add_parser("update", help="download and install the engine for this PC (and Control) from the signed feed; switches only after a test start")
+    update = sp.add_parser("update", help="update this folder to the newest release (--check, --nightly, --rollback); with --feed, from a signed engine feed")
     _common(update)
     update.add_argument("--check", action="store_true", help="only read the feed and say what would change")
     update.add_argument("--app", action="store_true", help="also download and verify the desktop app's installer")

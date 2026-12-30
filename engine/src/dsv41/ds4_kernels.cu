@@ -1020,7 +1020,7 @@ __global__ void __launch_bounds__(kThreads) unpack_sel_kernel(const uint8_t* __r
 }
 
 template <int G>
-__global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const float* __restrict__ q,
+__global__ void DS4_ACCUM_BOUNDS(kThreads, G == 1) sparse_attn_packed_kernel(const float* __restrict__ q,
                                                                       const uint16_t* __restrict__ win,
                                                                       const uint8_t* __restrict__ ckv,
                                                                       const int* __restrict__ sel, int sel_stride,

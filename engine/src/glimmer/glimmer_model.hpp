@@ -149,6 +149,7 @@ struct GlimmerLoadOptions {
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
     bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
+    bool force_split_kv = false;    // keep Q8_0 K and V split when per-projection LoRA is active
 };
 
 struct CudaError : std::runtime_error {
@@ -374,7 +375,8 @@ public:
     // Stack Q8_0 K and V rows into a single contiguous GPU allocation with non-owning offset views.
     void load_kv_stacked_or_split(const GgufReader& gm, const std::string& k_name, const std::string& v_name,
                                   int dev, int expected_in, int expected_out,
-                                  GpuMatrix& out_wk, GpuMatrix& out_wv, GpuMatrix& out_wkv) {
+                                  GpuMatrix& out_wk, GpuMatrix& out_wv, GpuMatrix& out_wkv,
+                                  bool force_split = false) {
         size_t k_shard = 0, v_shard = 0;
         const GgufTensorInfo* k_ti = gm.find_tensor(k_name, &k_shard);
         const GgufTensorInfo* v_ti = gm.find_tensor(v_name, &v_shard);
@@ -392,7 +394,7 @@ public:
             throw std::runtime_error("Unexpected shape for " + k_name + " / " + v_name);
         }
 
-        if (k_ti->qtype == 8 && v_ti->qtype == 8 && k_in == v_in) {
+        if (!force_split && k_ti->qtype == 8 && v_ti->qtype == 8 && k_in == v_in) {
             const size_t k_bytes = static_cast<size_t>(tensor_payload_bytes(k_ti->qtype, k_ti->dims));
             const size_t v_bytes = static_cast<size_t>(tensor_payload_bytes(v_ti->qtype, v_ti->dims));
             std::vector<uint8_t> stacked(k_bytes + v_bytes);
@@ -800,7 +802,8 @@ public:
             lw.wq             = load_mat(gm, p + "attn_q.weight", dev, cfg.n_embd, q_dim, true, max_pack_elems,
                                          opts.pack_q4k_sm70, opts.tiles70_sm70);
             load_kv_stacked_or_split(gm, p + "attn_k.weight", p + "attn_v.weight",
-                                     dev, cfg.n_embd, kv_dim, lw.wk, lw.wv, lw.wkv);
+                                     dev, cfg.n_embd, kv_dim, lw.wk, lw.wv, lw.wkv,
+                                     opts.force_split_kv);
             lw.wgate          = load_mat(gm, p + "attn_gate.weight", dev, cfg.n_embd, q_dim, true, max_pack_elems,
                                          opts.pack_q4k_sm70, opts.tiles70_sm70);
             lw.wo             = load_mat(gm, p + "attn_output.weight", dev, q_dim, cfg.n_embd, true, max_pack_elems,

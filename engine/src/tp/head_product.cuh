@@ -25,18 +25,26 @@ __global__ void product(const char* weights, const char* x, float* out, int widt
         const int i = lane % 8;
         for (int sb = 0; sb < width/256; ++sb) {
             const auto* p = reinterpret_cast<const uint8_t*>(w[0]) + sb * low::bytes(T);
-            const float d = rows::h2f(low::d<T>(p)) * low::unit<T>();
+            const float d = T == 41 ? 0.f : rows::h2f(low::d<T>(p)) * low::unit<T>();
+            const float dmin = T == 10 ? rows::h2f(low::u16(p + 82)) : 0.f;
 #pragma unroll
             for (int g = lane/8; g < 8; g += 4) {
                 const int b = 8*sb + g;
                 const int q = int(low::word<T>(p, g, i));
+                const float dg = T == 41 ? rows::h2f(low::q1_d(p, g)) : d;
 #pragma unroll
                 for (int j = 0; j < NC; ++j) if (j < n) {
                     const auto* a = x + j * pitch;
                     const auto* scales = reinterpret_cast<const float*>(a + width);
-                    const int dot = rows::dp4a_s8(q, rows::ld_i32(a + 32*b + 4*i), 0);
+                    const int h = rows::ld_i32(a + 32*b + 4*i);
+                    const int dot = rows::dp4a_s8(q, h, 0);
                     const int scaled = dot * low::scale<T>(p, g, i/4);
-                    acc[0][j] = __fmaf_rn(float(scaled), __fmul_rn(d, scales[b]), acc[0][j]);
+                    acc[0][j] = __fmaf_rn(float(scaled), __fmul_rn(dg, scales[b]), acc[0][j]);
+                    if constexpr (T == 10) {
+                        const int qsum = rows::dp4a_s8(0x01010101, h, 0);
+                        acc[0][j] = __fmaf_rn(float(-qsum * low::q2_min(p, g, i/4)),
+                                              __fmul_rn(dmin, scales[b]), acc[0][j]);
+                    }
                     if constexpr (T == 13) if (!i) {
                         const float bias = -rows::h2f(low::u16(p+2)) * low::q5_min(p,g);
                         acc[0][j] = __fmaf_rn(bias, scales[width/32+b], acc[0][j]);
@@ -118,10 +126,10 @@ using Product = void (*)(const void*, const void*, float*, int, int, int, cudaSt
 Product lookup(int type) {
 #define STRATA_HEAD(T) case T: return project_head<T>
     switch (type) {
-        STRATA_HEAD(1); STRATA_HEAD(8); STRATA_HEAD(11); STRATA_HEAD(12);
+        STRATA_HEAD(1); STRATA_HEAD(8); STRATA_HEAD(10); STRATA_HEAD(11); STRATA_HEAD(12);
         STRATA_HEAD(13); STRATA_HEAD(14); STRATA_HEAD(16); STRATA_HEAD(17);
         STRATA_HEAD(18); STRATA_HEAD(21); STRATA_HEAD(22); STRATA_HEAD(23);
-        STRATA_HEAD(30);
+        STRATA_HEAD(30); STRATA_HEAD(41);
         default: return nullptr;
     }
 #undef STRATA_HEAD

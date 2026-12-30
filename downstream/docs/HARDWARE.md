@@ -2,7 +2,7 @@
 
 [Overview](../../README.md) · [Building](BUILDING.md) · [Benchmarks](BENCHMARKS.md)
 
-The Tundra v0.2.1 Linux package targets `sm_86`. A100 uses `sm_80` and needs a
+The Tundra v0.2.2 Linux package targets `sm_86`. A100 uses `sm_80` and needs a
 source build. A compatible CUDA target means the code can be built for
 the card. The measured speeds here cover one RTX 3090.
 

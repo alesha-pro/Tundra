@@ -1,0 +1,1933 @@
+{
+ "schema": 1,
+ "checked": "2026-12-30",
+ "about": [
+  "The models, weights and setups the Tundra wizard can recommend.",
+  "Every speed here is copied from docs/models/*.md or downstream/docs/BENCHMARKS.md and names where it stands.",
+  "A setup with no measurement has an empty measured list. The wizard then says: estimated / not measured.",
+  "download_gb and weights_gb are the file sizes Hugging Face listed on the checked date, in GB (1000^3).",
+  "RAM and extra disk figures without measured_gib are estimates and are shown as such."
+ ],
+ "sources": {
+  "ista": {
+   "rank": 0,
+   "label": "ISTA-DASLab GSQ-RCO"
+  },
+  "unsloth": {
+   "rank": 1,
+   "label": "Unsloth Dynamic"
+  },
+  "gyro": {
+   "rank": 2,
+   "label": "Gyro",
+   "note": "configs/prepare.py has no profile for Gyro packs yet, so none is offered."
+  },
+  "other": {
+   "rank": 3,
+   "label": "Tundra's own pack"
+  }
+ },
+ "families": [
+  {
+   "id": "qwen4",
+   "name": "Qwen4-35B-A3B",
+   "card": "docs/models/qwen4-35b-a3b.md",
+   "flags_family": "qwen4",
+   "prepare_ok": true,
+   "summary": "A 35B model with vision, tools and thinking. The all-rounder, and the fastest for code on one card.",
+   "batching": {
+    "state": "unmeasured",
+    "serve": [
+     "--parallel",
+     "2"
+    ],
+    "text": "The engine keeps two to eight chats on one card. Each chat costs VRAM. Multi-chat speeds on RTX 30 cards are not published yet."
+   },
+   "options": [
+    {
+     "id": "qwen4-gsq-iq3xxs",
+     "label": "GSQ-RCO IQ3_XXS with the DFlash-2 drafter",
+     "source": "ista",
+     "quant": "IQ3_XXS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 15.54,
+     "context": 262144,
+     "kv": "q8",
+     "drafter": "DFlash-2",
+     "vision": "mmproj file, image reader on the CPU",
+     "offload": "none, every expert is on the card",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF",
+       "local_dir": "models/qwen4",
+       "include": [
+        "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+        "mmproj-F16.gguf",
+        "dflash2-q4_0-sel4.pack",
+        "expert-profile-40x256.bin"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-F16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "qwen4",
+      "args": []
+     },
+     "profile": "qwen4.json",
+     "serve": [],
+     "ram": {
+      "fixed_gb": 12.4,
+      "text": "The 11.5 GB n-gram table and the image reader stay in system RAM."
+     },
+     "disk": {
+      "setup_extra_gb": 31,
+      "text": "Setup also writes a trunk file and a pack next to the download."
+     },
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/qwen4-35b-a3b.md#verified-performance",
+       "text": "3,098 tok/s prefill on a 2,048-token prompt. 239.7 tok/s for prose and 358.8 tok/s for code (36 tokens in, 256 out). Medians of four runs at 300 W.",
+       "general": 239.7,
+       "code": 358.8
+      },
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/qwen4-35b-a3b.md#verified-performance",
+       "text": "184.9 tok/s after a filled 200,000-token prompt (greedy, 256 output tokens, Tundra v0.2.0).",
+       "long": 184.9,
+       "filled": 200000
+      }
+     ],
+     "notes": [
+      "Peak VRAM was not recorded for these runs."
+     ],
+     "download_gb": 28.2
+    },
+    {
+     "id": "qwen4-ud-iq2xs",
+     "label": "Unsloth Dynamic UD-IQ2_XS with Unsloth's DFlash-2 drafter",
+     "source": "unsloth",
+     "quant": "UD-IQ2_XS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 11846,
+     "weights_gb": 13.0,
+     "context": 262144,
+     "kv": "q8",
+     "drafter": "DFlash-2",
+     "vision": "mmproj file, image reader on the CPU",
+     "offload": "weights that do not fit the card stay in system RAM",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+       "local_dir": "models/ud",
+       "include": [
+        "UD-IQ2_XS/*.gguf",
+        "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+        "mmproj-BF16.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-BF16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "ud",
+      "args": []
+     },
+     "profile": "ud.json",
+     "serve": [],
+     "ram": {
+      "fixed_gb": 12.4,
+      "offload_gb": 13.0,
+      "text": "The 10.7 GiB second weight file, part of the chat memory and the image reader stay in system RAM."
+     },
+     "disk": {
+      "setup_extra_gb": 26,
+      "text": "Setup also writes a trunk file and a pack next to the download."
+     },
+     "measured": [
+      {
+       "class": "12g-budget",
+       "cards": 1,
+       "where": "docs/models/qwen4-35b-a3b.md#verified-performance",
+       "text": "5,092 tok/s prefill and 164.8 tok/s decode on a 248,000-token prompt, 5,812 and 162.4 on 131,072 tokens. Peak VRAM 11,846 MiB. One run, 128 output tokens, drafter from the .pack file.",
+       "general": 164.8,
+       "code": 164.8,
+       "long": 164.8,
+       "filled": 248000
+      },
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/qwen4-35b-a3b.md#verified-performance",
+       "text": "189.9 tok/s after a 248,000-token prompt with the image reader on the GPU. Peak VRAM 21,917 MiB. Median of two sampled runs, temperature 1.0.",
+       "general": 189.9,
+       "code": 189.9,
+       "long": 189.9,
+       "filled": 248000
+      }
+     ],
+     "notes": [
+      "The model card's 12 GB download has no image file. The wizard adds mmproj-BF16.gguf so the model can read images.",
+      "The 12 GiB runs did not record whether the image reader was loaded."
+     ],
+     "peak_mib": 11846,
+     "download_gb": 25.7
+    },
+    {
+     "id": "qwen4-ud-iq2xs-small",
+     "label": "Unsloth Dynamic UD-IQ2_XS with a 32K window, for cards under 12 GB",
+     "source": "unsloth",
+     "quant": "UD-IQ2_XS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 7600,
+     "max_vram_mib": 11845,
+     "experimental": true,
+     "weights_gb": 13.0,
+     "context": 32768,
+     "kv": "q8",
+     "drafter": "DFlash-2",
+     "vision": "mmproj file, image reader on the CPU",
+     "offload": "weights that do not fit the card stay in system RAM",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+       "local_dir": "models/ud",
+       "include": [
+        "UD-IQ2_XS/*.gguf",
+        "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+        "mmproj-BF16.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-BF16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "ud",
+      "args": []
+     },
+     "profile": "ud.json",
+     "serve": [
+      "--max-context",
+      "32768"
+     ],
+     "ram": {
+      "fixed_gb": 12.4,
+      "offload_gb": 13.0,
+      "text": "Most of the weights and the image reader stay in system RAM."
+     },
+     "disk": {
+      "setup_extra_gb": 26,
+      "text": "Setup also writes a trunk file and a pack next to the download."
+     },
+     "measured": [],
+     "reference": "The smallest measured budget is 12 GiB: 164.8 tok/s on an RTX 3090 held to 12,288 MiB.",
+     "notes": [
+      "Nothing was measured below a 12 GiB budget. It may be slow, or it may not fit. Please tell us how it goes."
+     ],
+     "download_gb": 25.7
+    }
+   ]
+  },
+  {
+   "id": "glimmer",
+   "name": "Muse-Glimmer-1.5-30B",
+   "card": "docs/models/muse-glimmer-1.5-30b.md",
+   "flags_family": "glimmer",
+   "summary": "Meta's dense 30B model. Very fast drafting on Linux, and a 256K window inside a 12 GiB budget.",
+   "batching": {
+    "state": "single",
+    "text": "The fast Linux runner serves one chat at a time. More requests wait in the queue."
+   },
+   "os_notes": {
+    "Windows": "The Windows ZIP has the standard Glimmer runner only. The speeds below are from the fast Linux runner."
+   },
+   "options": [
+    {
+     "id": "glimmer-iq3xxs",
+     "label": "GSQ-RCO IQ3_XXS with the DFlash-2 drafter and tree drafting",
+     "source": "ista",
+     "quant": "IQ3_XXS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 12.63,
+     "context": 262144,
+     "kv": "auto (q8 in the 256K run)",
+     "drafter": "DFlash-2 (PASTree-16 on Linux)",
+     "vision": "mmproj file, image reader on the GPU or the CPU by free memory",
+     "offload": "none, a dense model",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+       "local_dir": "models/glimmer",
+       "include": [
+        "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+        "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+        "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+        "packed-int4/*.json",
+        "packed-int4/chat_template.jinja",
+        "packed-int4/model-00004-of-00004.safetensors"
+       ]
+      }
+     ],
+     "vision_files": [
+      "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"
+     ],
+     "pre": {
+      "Linux": [
+       "python -m pip install tokenizers torch torchvision safetensors pillow"
+      ]
+     },
+     "setup": {
+      "tool": "prepare",
+      "name": "glimmer",
+      "args": []
+     },
+     "profile": "glimmer.json",
+     "serve": [],
+     "ram": {
+      "fixed_gb": 6.0,
+      "text": "The token table and the Python image tools stay in system RAM."
+     },
+     "disk": {},
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/muse-glimmer-1.5-30b.md#verified-performance",
+       "text": "On short prompts with tree drafting: 132.7 tok/s for code at temperature 0, 111.2 at temperature 1.0, 136.2 for chat. 300 W, 256 output tokens.",
+       "general": 136.2,
+       "code": 132.7
+      },
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/muse-glimmer-1.5-30b.md#verified-performance",
+       "text": "On one unusually predictable code prompt (2,183 tokens in, 128 out): 1,726 tok/s prefill and 420.9 tok/s decode at 300 W."
+      },
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/muse-glimmer-1.5-30b.md#verified-performance",
+       "text": "After a filled 256,000-token prompt: 1,398 tok/s prefill and 66.5 tok/s decode. Peak VRAM 14,172 MiB.",
+       "long": 66.5,
+       "filled": 256000
+      }
+     ],
+     "notes": [],
+     "peak_mib": 14172,
+     "download_gb": 18.0
+    },
+    {
+     "id": "glimmer-iq3xxs-12g",
+     "label": "GSQ-RCO IQ3_XXS without the drafter, 4-bit KV, for 12 GB cards",
+     "source": "ista",
+     "quant": "IQ3_XXS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 11672,
+     "weights_gb": 12.63,
+     "context": 262144,
+     "kv": "q4",
+     "drafter": "off",
+     "vision": "mmproj file, image reader on the GPU or the CPU by free memory",
+     "offload": "none, a dense model",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+       "local_dir": "models/glimmer",
+       "include": [
+        "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+        "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+        "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+        "packed-int4/*.json",
+        "packed-int4/chat_template.jinja",
+        "packed-int4/model-00004-of-00004.safetensors"
+       ]
+      }
+     ],
+     "vision_files": [
+      "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"
+     ],
+     "pre": {
+      "Linux": [
+       "python -m pip install tokenizers torch torchvision safetensors pillow"
+      ]
+     },
+     "setup": {
+      "tool": "prepare",
+      "name": "glimmer",
+      "args": []
+     },
+     "profile": "glimmer.json",
+     "serve": [
+      "--specdec",
+      "off",
+      "--kv-type",
+      "q4",
+      "--ubatch",
+      "128"
+     ],
+     "ram": {
+      "fixed_gb": 6.0,
+      "text": "The token table and the Python image tools stay in system RAM."
+     },
+     "disk": {},
+     "measured": [
+      {
+       "class": "12g-budget",
+       "cards": 1,
+       "where": "docs/models/muse-glimmer-1.5-30b.md#verified-performance",
+       "text": "61.7 tok/s on a 512-token prompt, 56.9 after 131,072 tokens and 52.3 after 250,000 tokens. Prefill 1,662 to 1,195 tok/s. Peak VRAM 11,672 MiB.",
+       "general": 61.7,
+       "code": 61.7,
+       "long": 52.3,
+       "filled": 250000
+      }
+     ],
+     "notes": [
+      "Target and drafter together need about 12,350 MiB, so the drafter is left out on a 12 GB card."
+     ],
+     "peak_mib": 11672,
+     "download_gb": 18.0
+    }
+   ]
+  },
+  {
+   "id": "flash",
+   "name": "Qwen3.8-Flash-Next",
+   "card": "docs/models/qwen3.8-flash-next.md",
+   "flags_family": "qwen4",
+   "summary": "A larger Qwen with its own build. One card works, two cards are the sweet spot.",
+   "batching": {
+    "state": "unmeasured",
+    "serve": [
+     "--parallel",
+     "2"
+    ],
+    "text": "The same engine and slots as Qwen4. Multi-chat speeds on RTX 30 cards are not published yet."
+   },
+   "requires": {
+    "Linux": "Use the Linux flash_next archive in its own folder. The standard archive cannot run this model.",
+    "Windows": "There is no Windows flash_next package. Build it from source first (downstream/docs/BUILDING.md)."
+   },
+   "blocked_os": [
+    "Windows"
+   ],
+   "options": [
+    {
+     "id": "flash-gsq-iq3s",
+     "label": "GSQ-RCO IQ3_S",
+     "source": "ista",
+     "quant": "IQ3_S",
+     "cards": [
+      1,
+      2,
+      3,
+      4
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 54.82,
+     "context": 262144,
+     "kv": "q8",
+     "drafter": "off",
+     "vision": "mmproj file, image reader on the CPU",
+     "offload": "experts that do not fit the cards wait in system RAM",
+     "parallel": "layer split",
+     "layer_split": true,
+     "download": [
+      {
+       "repo": "alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF",
+       "local_dir": "models/flash",
+       "include": [
+        "IQ3_S/*.gguf",
+        "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "flash",
+      "args": []
+     },
+     "profile": "flash.json",
+     "serve": [],
+     "ram": {
+      "fixed_gb": 2.0,
+      "offload_gb": 54.82,
+      "text": "Experts that do not fit the cards wait in system RAM."
+     },
+     "disk": {
+      "fast": "nvme",
+      "setup_extra_gb": 55,
+      "text": "The engine reads the second weight file straight from the drive, so put it on fast storage. Setup also writes a pack next to the download."
+     },
+     "measured": [],
+     "reference": "Measured with other weights (Unsloth UD-IQ4_XS and a DFlash-2 drafter, 16K prompts): 97.7 tok/s prose and 122.3 code on one RTX 3090, 125.8 and 158.8 on two, 127.8 and 164.8 on three, 127.7 and 165.2 on four. This profile starts without a drafter, so expect lower decode speed.",
+     "notes": [
+      "The Unsloth UD-IQ4_XS pack from the measured runs comes as four files. configs/prepare.py reads two-file packs, so it is not offered here."
+     ],
+     "download_gb": 84.5
+    },
+    {
+     "id": "flash-coder-iq1m",
+     "label": "Pruned Coder, GSQ-RCO IQ1_M",
+     "source": "ista",
+     "quant": "IQ1_M",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 29.61,
+     "context": 262144,
+     "kv": "q8",
+     "drafter": "off",
+     "vision": "mmproj file, image reader on the CPU",
+     "offload": "experts that do not fit the card wait in system RAM",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Coder-Strata-GGUF",
+       "local_dir": "models/coder",
+       "include": [
+        "IQ1_M/*.gguf",
+        "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "coder",
+      "args": []
+     },
+     "profile": "coder.json",
+     "serve": [],
+     "ram": {
+      "fixed_gb": 2.0,
+      "offload_gb": 29.61,
+      "text": "Experts that do not fit the card wait in system RAM."
+     },
+     "disk": {
+      "fast": "nvme",
+      "setup_extra_gb": 30,
+      "text": "The engine reads the second weight file straight from the drive, so put it on fast storage. Setup also writes a pack next to the download."
+     },
+     "measured": [],
+     "reference": "No speed is published for the pruned Coder.",
+     "notes": [],
+     "download_gb": 59.3
+    }
+   ]
+  },
+  {
+   "id": "hy41",
+   "name": "Hy4.1-Flash",
+   "card": "docs/models/hy4.1-flash.md",
+   "flags_family": "hy41",
+   "summary": "Tencent's big Flash model. It fits a 12 GiB budget and scales across two or four cards.",
+   "batching": {
+    "state": "single",
+    "text": "Hy4.1-Flash serves one chat at a time. More requests wait in the queue."
+   },
+   "options": [
+    {
+     "id": "hy41-gsq-iq2xxs-12g",
+     "label": "GSQ-RCO IQ2_XXS inside a 12 GiB budget, 32K window",
+     "source": "ista",
+     "quant": "IQ2_XXS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 12234,
+     "weights_gb": 44.41,
+     "context": 32768,
+     "kv": "q8",
+     "drafter": "DFly2.1",
+     "vision": "mmproj file, image reader on the CPU",
+     "offload": "Engram table read from the drive (nvme mode)",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+       "local_dir": "models/hy41-gsq-rco",
+       "files": [
+        "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf",
+        "Hy4.1-flash-Engram-BF16.gguf",
+        "dfly-Hy4.1-flash-Q8_0.gguf",
+        "mmproj-Hy4.1-flash-Q8_0.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Hy4.1-flash-Q8_0.gguf"
+     ],
+     "setup": {
+      "tool": "launch",
+      "cards": 1,
+      "args": [
+       "--weights",
+       "models/hy41-gsq-rco",
+       "--model",
+       "IQ2_XXS",
+       "--expert-vram",
+       "2.0",
+       "--context",
+       "32768",
+       "--vision-mode",
+       "cpu"
+      ]
+     },
+     "profile": "hy41-12g.json",
+     "serve": [],
+     "ram": {
+      "offload_gb": 44.41,
+      "vram_for_weights_gib": 2.0,
+      "text": "Experts beyond the 2 GiB kept on the card are read from system RAM. Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {
+      "fast": "ssd",
+      "text": "The Engram table is read from the drive while the model writes. Keep the folder on an SSD or NVMe drive."
+     },
+     "measured": [
+      {
+       "class": "12g-budget",
+       "cards": 1,
+       "where": "docs/models/hy4.1-flash.md#verified-performance",
+       "text": "498 tok/s prefill on 14,400 tokens. Code at 19.0 tok/s (temperature 0) and 15.0 (temperature 0.9). Peak process memory 12,234 MiB. GSQ-RCO IQ2_XXS, BF16 Engram on a SATA SSD with a warm file cache, Q8_0 DFly2.1, 8-bit KV, 300 W per card, Linux. Code is the first 128 tokens after a 129-token request.",
+       "general": 15.0,
+       "code": 19.0
+      }
+     ],
+     "notes": [
+      "With so little headroom, close other GPU programs first."
+     ],
+     "peak_mib": 12234,
+     "download_gb": 172.8
+    },
+    {
+     "id": "hy41-gsq-iq2xxs-24g",
+     "label": "GSQ-RCO IQ2_XXS on one 24 GB card, 64K window",
+     "source": "ista",
+     "quant": "IQ2_XXS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 44.41,
+     "context": 65536,
+     "kv": "q8",
+     "drafter": "DFly2.1",
+     "vision": "mmproj file, image reader on the GPU",
+     "offload": "Engram table read from the drive (nvme mode)",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+       "local_dir": "models/hy41-gsq-rco",
+       "files": [
+        "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf",
+        "Hy4.1-flash-Engram-BF16.gguf",
+        "dfly-Hy4.1-flash-Q8_0.gguf",
+        "mmproj-Hy4.1-flash-Q8_0.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Hy4.1-flash-Q8_0.gguf"
+     ],
+     "setup": {
+      "tool": "launch",
+      "cards": 1,
+      "args": [
+       "--weights",
+       "models/hy41-gsq-rco",
+       "--model",
+       "IQ2_XXS",
+       "--expert-vram",
+       "12.5",
+       "--context",
+       "65536",
+       "--vision-mode",
+       "gpu"
+      ]
+     },
+     "profile": "hy41-24g.json",
+     "serve": [],
+     "ram": {
+      "offload_gb": 44.41,
+      "vram_for_weights_gib": 12.5,
+      "text": "Experts beyond the 12.5 GiB kept on the card are read from system RAM. Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {
+      "fast": "ssd",
+      "text": "The Engram table is read from the drive while the model writes. Keep the folder on an SSD or NVMe drive."
+     },
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/hy4.1-flash.md#verified-performance",
+       "text": "864 tok/s prefill on 32,768 tokens. Code at 18.2 tok/s (temperature 0) and 16.6 (temperature 0.9). GSQ-RCO IQ2_XXS, BF16 Engram on a SATA SSD with a warm file cache, Q8_0 DFly2.1, 8-bit KV, 300 W per card, Linux. Code is the first 128 tokens after a 129-token request.",
+       "general": 16.6,
+       "code": 18.2
+      }
+     ],
+     "notes": [],
+     "download_gb": 172.8
+    },
+    {
+     "id": "hy41-gsq-iq2xxs-2x",
+     "label": "GSQ-RCO IQ2_XXS on two cards, tensor parallel",
+     "source": "ista",
+     "quant": "IQ2_XXS",
+     "cards": [
+      2
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 44.41,
+     "context": 65536,
+     "kv": "q8",
+     "drafter": "DFly2.1",
+     "vision": "mmproj file, image reader on the GPU",
+     "offload": "Engram table read from the drive (nvme mode)",
+     "parallel": "tp",
+     "download": [
+      {
+       "repo": "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+       "local_dir": "models/hy41-gsq-rco",
+       "files": [
+        "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf",
+        "Hy4.1-flash-Engram-BF16.gguf",
+        "dfly-Hy4.1-flash-Q8_0.gguf",
+        "mmproj-Hy4.1-flash-Q8_0.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Hy4.1-flash-Q8_0.gguf"
+     ],
+     "setup": {
+      "tool": "launch",
+      "cards": 2,
+      "args": [
+       "--weights",
+       "models/hy41-gsq-rco",
+       "--model",
+       "IQ2_XXS",
+       "--context",
+       "65536",
+       "--vision-mode",
+       "gpu"
+      ]
+     },
+     "profile": "hy41-2x.json",
+     "serve": [
+      "--tp",
+      "2"
+     ],
+     "ram": {
+      "offload_gb": 44.41,
+      "text": "Experts that do not fit the two cards are read from system RAM. Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {
+      "fast": "ssd",
+      "text": "The Engram table is read from the drive while the model writes. Keep the folder on an SSD or NVMe drive."
+     },
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 2,
+       "where": "docs/models/hy4.1-flash.md#verified-performance",
+       "text": "883 tok/s prefill on 32,768 tokens. Code at 40.3 tok/s (temperature 0) and 38.9 (temperature 0.9). GSQ-RCO IQ2_XXS, BF16 Engram on a SATA SSD with a warm file cache, Q8_0 DFly2.1, 8-bit KV, 300 W per card, Linux. Code is the first 128 tokens after a 129-token request.",
+       "general": 38.9,
+       "code": 40.3
+      }
+     ],
+     "notes": [
+      "In our benchmark the Maya XS 8GB pack was the fastest on two cards for short code, at 132.6 tok/s. It has no quick start in the docs yet."
+     ],
+     "download_gb": 172.8
+    },
+    {
+     "id": "hy41-gsq-iq2xxs-2x-ep",
+     "label": "GSQ-RCO IQ2_XXS on two cards, expert parallel",
+     "source": "ista",
+     "quant": "IQ2_XXS",
+     "cards": [
+      2
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 44.41,
+     "context": 65536,
+     "kv": "q8",
+     "drafter": "DFly2.1",
+     "vision": "mmproj file, image reader on the GPU",
+     "offload": "Engram table read from the drive (nvme mode)",
+     "parallel": "ep",
+     "download": [
+      {
+       "repo": "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+       "local_dir": "models/hy41-gsq-rco",
+       "files": [
+        "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf",
+        "Hy4.1-flash-Engram-BF16.gguf",
+        "dfly-Hy4.1-flash-Q8_0.gguf",
+        "mmproj-Hy4.1-flash-Q8_0.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Hy4.1-flash-Q8_0.gguf"
+     ],
+     "setup": {
+      "tool": "launch",
+      "cards": 2,
+      "args": [
+       "--weights",
+       "models/hy41-gsq-rco",
+       "--model",
+       "IQ2_XXS",
+       "--context",
+       "65536",
+       "--vision-mode",
+       "gpu"
+      ]
+     },
+     "profile": "hy41-2x.json",
+     "serve": [
+      "--ep",
+      "2"
+     ],
+     "ram": {
+      "offload_gb": 44.41,
+      "text": "Experts that do not fit the two cards are read from system RAM. Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {
+      "fast": "ssd",
+      "text": "The Engram table is read from the drive while the model writes. Keep the folder on an SSD or NVMe drive."
+     },
+     "measured": [],
+     "notes": [
+      "Expert parallel on two cards has no published run. It is offered for cards that cannot use tensor parallel."
+     ],
+     "reference": "Not measured on two cards with expert parallel. On four cards expert parallel reached 107.5 tok/s for code, and two cards with tensor parallel reached 40.3 tok/s.",
+     "download_gb": 172.8
+    },
+    {
+     "id": "hy41-gsq-iq2xxs-4x-tp",
+     "label": "GSQ-RCO IQ2_XXS on four cards, tensor parallel",
+     "source": "ista",
+     "quant": "IQ2_XXS",
+     "cards": [
+      4
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 44.41,
+     "context": 131072,
+     "kv": "q8",
+     "drafter": "DFly2.1",
+     "vision": "mmproj file, image reader on the GPU",
+     "offload": "Engram table read from the drive (nvme mode)",
+     "parallel": "tp",
+     "download": [
+      {
+       "repo": "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+       "local_dir": "models/hy41-gsq-rco",
+       "files": [
+        "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf",
+        "Hy4.1-flash-Engram-BF16.gguf",
+        "dfly-Hy4.1-flash-Q8_0.gguf",
+        "mmproj-Hy4.1-flash-Q8_0.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Hy4.1-flash-Q8_0.gguf"
+     ],
+     "setup": {
+      "tool": "launch",
+      "cards": 4,
+      "args": [
+       "--weights",
+       "models/hy41-gsq-rco",
+       "--model",
+       "IQ2_XXS",
+       "--context",
+       "131072",
+       "--vision-mode",
+       "gpu"
+      ]
+     },
+     "profile": "hy41-4x.json",
+     "serve": [
+      "--tp",
+      "4"
+     ],
+     "ram": {
+      "offload_gb": 0,
+      "text": "All routed experts sit in VRAM. Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {
+      "fast": "ssd",
+      "text": "The Engram table is read from the drive while the model writes. Keep the folder on an SSD or NVMe drive."
+     },
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 4,
+       "where": "docs/models/hy4.1-flash.md#verified-performance",
+       "text": "1,325 tok/s prefill on 32,768 tokens. Code at 140.4 tok/s (temperature 0) and 121.5 (temperature 0.9). With the Engram table in RAM: 1,578 prefill, 141.3 and 122.0. The measured window was 65,536 tokens. GSQ-RCO IQ2_XXS, BF16 Engram on a SATA SSD with a warm file cache, Q8_0 DFly2.1, 8-bit KV, 300 W per card, Linux. Code is the first 128 tokens after a 129-token request.",
+       "general": 121.5,
+       "code": 140.4
+      }
+     ],
+     "notes": [],
+     "download_gb": 172.8
+    },
+    {
+     "id": "hy41-gsq-iq2xxs-4x-ep",
+     "label": "GSQ-RCO IQ2_XXS on four cards, expert parallel",
+     "source": "ista",
+     "quant": "IQ2_XXS",
+     "cards": [
+      4
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 44.41,
+     "context": 131072,
+     "kv": "q8",
+     "drafter": "DFly2.1",
+     "vision": "mmproj file, image reader on the GPU",
+     "offload": "Engram table read from the drive (nvme mode)",
+     "parallel": "ep",
+     "download": [
+      {
+       "repo": "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
+       "local_dir": "models/hy41-gsq-rco",
+       "files": [
+        "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf",
+        "Hy4.1-flash-Engram-BF16.gguf",
+        "dfly-Hy4.1-flash-Q8_0.gguf",
+        "mmproj-Hy4.1-flash-Q8_0.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Hy4.1-flash-Q8_0.gguf"
+     ],
+     "setup": {
+      "tool": "launch",
+      "cards": 4,
+      "args": [
+       "--weights",
+       "models/hy41-gsq-rco",
+       "--model",
+       "IQ2_XXS",
+       "--context",
+       "131072",
+       "--vision-mode",
+       "gpu"
+      ]
+     },
+     "profile": "hy41-4x.json",
+     "serve": [
+      "--ep",
+      "4"
+     ],
+     "ram": {
+      "offload_gb": 0,
+      "text": "All routed experts sit in VRAM. Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {
+      "fast": "ssd",
+      "text": "The Engram table is read from the drive while the model writes. Keep the folder on an SSD or NVMe drive."
+     },
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 4,
+       "where": "docs/models/hy4.1-flash.md#verified-performance",
+       "text": "1,136 tok/s prefill on 32,768 tokens. Code at 107.5 tok/s (temperature 0) and 75.3 (temperature 0.9). The measured window was 65,536 tokens. GSQ-RCO IQ2_XXS, BF16 Engram on a SATA SSD with a warm file cache, Q8_0 DFly2.1, 8-bit KV, 300 W per card, Linux. Code is the first 128 tokens after a 129-token request.",
+       "general": 75.3,
+       "code": 107.5
+      }
+     ],
+     "notes": [],
+     "download_gb": 172.8
+    },
+    {
+     "id": "hy41-maya-s-1x",
+     "label": "Maya-S on one 24 GB card, 256K window",
+     "source": "other",
+     "quant": "Maya-S (IQ2_S)",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 52.97,
+     "context": 262144,
+     "kv": "q8",
+     "drafter": "DFly2.1",
+     "vision": "mmproj file, image reader placed by free memory",
+     "offload": "Engram table read from the drive (nvme mode)",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Hy4.1-Flash-Uncensored",
+       "local_dir": "models/hy41",
+       "include": [
+        "Maya-S/*",
+        "Engram/*",
+        "Hy4.1-flash-DFly2.1-Q8_0.gguf",
+        "mmproj-Hy4.1-flash-bf16.gguf",
+        "tokenizer/*"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Hy4.1-flash-bf16.gguf"
+     ],
+     "setup": {
+      "tool": "launch",
+      "cards": 1,
+      "args": [
+       "--weights",
+       "models/hy41",
+       "--context",
+       "262144"
+      ]
+     },
+     "profile": "hy41.json",
+     "serve": [],
+     "ram": {
+      "offload_gb": 52.97,
+      "vram_for_weights_gib": 12.5,
+      "text": "Experts beyond the 12.5 GiB kept on the card are read from system RAM. Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {
+      "fast": "ssd",
+      "text": "The Engram table is read from the drive while the model writes. Keep the folder on an SSD or NVMe drive."
+     },
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/hy4.1-flash.md#verified-performance",
+       "text": "29.6 tok/s. A filled 256,000-token prompt with a 4-bit KV cache on Tundra v0.2.0, 128 output tokens. Add --kv-type q4 to match it.",
+       "general": 29.6,
+       "code": 29.6,
+       "long": 29.6,
+       "filled": 256000
+      }
+     ],
+     "notes": [],
+     "download_gb": 119.5
+    },
+    {
+     "id": "hy41-maya-s-2x",
+     "label": "Maya-S on two cards, tensor parallel, 256K window",
+     "source": "other",
+     "quant": "Maya-S (IQ2_S)",
+     "cards": [
+      2
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 52.97,
+     "context": 262144,
+     "kv": "q8",
+     "drafter": "DFly2.1",
+     "vision": "mmproj file, image reader placed by free memory",
+     "offload": "Engram table read from the drive (nvme mode)",
+     "parallel": "tp",
+     "download": [
+      {
+       "repo": "alesha-pro/Hy4.1-Flash-Uncensored",
+       "local_dir": "models/hy41",
+       "include": [
+        "Maya-S/*",
+        "Engram/*",
+        "Hy4.1-flash-DFly2.1-Q8_0.gguf",
+        "mmproj-Hy4.1-flash-bf16.gguf",
+        "tokenizer/*"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Hy4.1-flash-bf16.gguf"
+     ],
+     "setup": {
+      "tool": "launch",
+      "cards": 2,
+      "args": [
+       "--weights",
+       "models/hy41",
+       "--context",
+       "262144"
+      ]
+     },
+     "profile": "hy41.json",
+     "serve": [
+      "--tp",
+      "2"
+     ],
+     "ram": {
+      "offload_gb": 52.97,
+      "text": "Experts that do not fit the two cards are read from system RAM. Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {
+      "fast": "ssd",
+      "text": "The Engram table is read from the drive while the model writes. Keep the folder on an SSD or NVMe drive."
+     },
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 2,
+       "where": "docs/models/hy4.1-flash.md#verified-performance",
+       "text": "48.8 tok/s. A filled 256,000-token prompt with a 4-bit KV cache on Tundra v0.2.0, 128 output tokens. Add --kv-type q4 to match it.",
+       "general": 48.8,
+       "code": 48.8,
+       "long": 48.8,
+       "filled": 256000
+      }
+     ],
+     "notes": [],
+     "download_gb": 119.5
+    },
+    {
+     "id": "hy41-maya-s-4x",
+     "label": "Maya-S on four cards, tensor parallel, 256K window",
+     "source": "other",
+     "quant": "Maya-S (IQ2_S)",
+     "cards": [
+      4
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 52.97,
+     "context": 262144,
+     "kv": "q8",
+     "drafter": "DFly2.1",
+     "vision": "mmproj file, image reader placed by free memory",
+     "offload": "Engram table read from the drive (nvme mode)",
+     "parallel": "tp",
+     "download": [
+      {
+       "repo": "alesha-pro/Hy4.1-Flash-Uncensored",
+       "local_dir": "models/hy41",
+       "include": [
+        "Maya-S/*",
+        "Engram/*",
+        "Hy4.1-flash-DFly2.1-Q8_0.gguf",
+        "mmproj-Hy4.1-flash-bf16.gguf",
+        "tokenizer/*"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Hy4.1-flash-bf16.gguf"
+     ],
+     "setup": {
+      "tool": "launch",
+      "cards": 4,
+      "args": [
+       "--weights",
+       "models/hy41",
+       "--context",
+       "262144"
+      ]
+     },
+     "profile": "hy41.json",
+     "serve": [
+      "--tp",
+      "4"
+     ],
+     "ram": {
+      "offload_gb": 0,
+      "text": "All routed experts sit in VRAM. Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {
+      "fast": "ssd",
+      "text": "The Engram table is read from the drive while the model writes. Keep the folder on an SSD or NVMe drive."
+     },
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 4,
+       "where": "downstream/docs/BENCHMARKS.md#hy41-flash",
+       "text": "2,151 tok/s prefill on 32K tokens, 188.4 tok/s for short code and 147.0 tok/s decode at 256K. Build e0a4b2e64, 300 W per card, DFly2.1, Engram on NVMe.",
+       "general": 188.4,
+       "code": 188.4,
+       "long": 147.0,
+       "filled": 256000
+      },
+      {
+       "class": "24g",
+       "cards": 4,
+       "where": "docs/models/hy4.1-flash.md#verified-performance",
+       "text": "55.8 tok/s. A filled 256,000-token prompt with a 4-bit KV cache on Tundra v0.2.0, 128 output tokens. Add --kv-type q4 to match it.",
+       "long": 55.8,
+       "filled": 256000
+      }
+     ],
+     "notes": [],
+     "download_gb": 119.5
+    }
+   ]
+  },
+  {
+   "id": "inkling",
+   "name": "Inkling-2-Mini",
+   "card": "docs/models/inkling-2-mini.md",
+   "flags_family": "inkling",
+   "summary": "A small mixture-of-experts model that fits one card whole, and the one with checked multi-chat serving.",
+   "batching": {
+    "state": "verified",
+    "serve": [
+     "--parallel",
+     "2"
+    ],
+    "text": "Two chats at once were checked on an RTX 3090. The DSpark drafter works in the first chat only. VRAM per chat and multi-chat speeds are not measured."
+   },
+   "options": [
+    {
+     "id": "inkling-iq3xxs",
+     "label": "GSQ-RCO IQ3_XXS with the DSpark drafter",
+     "source": "ista",
+     "quant": "IQ3_XXS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 10.61,
+     "context": 262144,
+     "kv": "auto",
+     "drafter": "DSpark",
+     "vision": "mmproj file",
+     "offload": "none on a 24 GB card",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+       "local_dir": "models/inkling",
+       "include": [
+        "Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
+        "mmproj-Inkling-2-Mini-BF16.gguf",
+        "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "tokenizer/*"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Inkling-2-Mini-BF16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "inkling",
+      "args": []
+     },
+     "profile": "inkling.json",
+     "serve": [],
+     "ram": {
+      "fixed_gb": 2.0,
+      "text": ""
+     },
+     "disk": {},
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "downstream/docs/BENCHMARKS.md#inkling-2-mini",
+       "text": "151.4 tok/s for a report and 155.6 tok/s for Python on short prompts (about 50 tokens in, 160 out).",
+       "general": 151.4,
+       "code": 155.6
+      },
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/inkling-2-mini.md#verified-performance",
+       "text": "Without the drafter: 78.1 tok/s after 65,000 tokens and 38.7 after 256,000 (8-bit float KV), or 43.8 after 256,000 with --kv-type q4. Series peak 16,418 MiB, or 14,320 MiB with q4.",
+       "long": 43.8,
+       "filled": 256000
+      }
+     ],
+     "notes": [
+      "From about 65,000 tokens of history plain decoding is faster. Add --specdec off for very long chats."
+     ],
+     "peak_mib": 16418,
+     "download_gb": 11.7
+    },
+    {
+     "id": "inkling-iq2s",
+     "label": "GSQ-RCO IQ2_S with the DSpark drafter, speed first",
+     "source": "ista",
+     "quant": "IQ2_S",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 8.98,
+     "context": 262144,
+     "kv": "auto (fp8 in the measured runs)",
+     "drafter": "DSpark",
+     "vision": "mmproj file",
+     "offload": "none, every expert is on the card",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+       "local_dir": "models/inkling",
+       "include": [
+        "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+        "mmproj-Inkling-2-Mini-BF16.gguf",
+        "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "tokenizer/*"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Inkling-2-Mini-BF16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "inkling",
+      "args": []
+     },
+     "profile": "inkling.json",
+     "serve": [],
+     "ram": {
+      "fixed_gb": 2.0,
+      "text": ""
+     },
+     "disk": {},
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "downstream/docs/BENCHMARKS.md#inkling-2-mini",
+       "text": "2,075 tok/s prefill and 136.3 tok/s decode for a report, 2,028 and 151.9 for Python (about 970 tokens in, 256 out, Tundra v0.1.0, 8,192-token window, 300 W). On short prompts 157.9 and 165.2 tok/s.",
+       "general": 157.9,
+       "code": 165.2
+      }
+     ],
+     "notes": [
+      "The download command follows the IQ3_XXS quick start with the IQ2_S file name."
+     ],
+     "download_gb": 10.0
+    },
+    {
+     "id": "inkling-iq3xxs-12g",
+     "label": "GSQ-RCO IQ3_XXS without the drafter, 4-bit KV, for 12 to 16 GB cards",
+     "source": "ista",
+     "quant": "IQ3_XXS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 12288,
+     "weights_gb": 10.61,
+     "context": 262144,
+     "kv": "q4",
+     "drafter": "off",
+     "vision": "mmproj file",
+     "offload": "past about 72K tokens part of the chat memory moves to system RAM",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+       "local_dir": "models/inkling",
+       "include": [
+        "Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
+        "mmproj-Inkling-2-Mini-BF16.gguf",
+        "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "tokenizer/*"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Inkling-2-Mini-BF16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "inkling",
+      "args": []
+     },
+     "profile": "inkling.json",
+     "serve": [
+      "--specdec",
+      "off",
+      "--kv-type",
+      "q4"
+     ],
+     "ram": {
+      "fixed_gb": 4.0,
+      "text": ""
+     },
+     "disk": {},
+     "measured": [
+      {
+       "class": "12g-budget",
+       "cards": 1,
+       "where": "docs/models/inkling-2-mini.md#verified-performance",
+       "text": "93.8 tok/s with 40,960 tokens of history, 81.4 with 72,000 and 13.3 with 131,072. Greedy output on Tundra v0.2.0.",
+       "general": 93.8,
+       "code": 93.8,
+       "long": 81.4,
+       "filled": 72000
+      }
+     ],
+     "notes": [
+      "Keep history under about 72K tokens for full speed."
+     ],
+     "peak_mib": 12288,
+     "download_gb": 11.7
+    },
+    {
+     "id": "inkling-iq2s-small",
+     "label": "GSQ-RCO IQ2_S without the drafter, 32K window, for cards under 12 GB",
+     "source": "ista",
+     "quant": "IQ2_S",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 7600,
+     "max_vram_mib": 12287,
+     "experimental": true,
+     "weights_gb": 8.98,
+     "context": 32768,
+     "kv": "q4",
+     "drafter": "off",
+     "vision": "mmproj file",
+     "offload": "experts that do not fit the card stay in system RAM",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+       "local_dir": "models/inkling",
+       "include": [
+        "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+        "mmproj-Inkling-2-Mini-BF16.gguf",
+        "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "tokenizer/*"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-Inkling-2-Mini-BF16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "inkling",
+      "args": []
+     },
+     "profile": "inkling.json",
+     "serve": [
+      "--specdec",
+      "off",
+      "--kv-type",
+      "q4",
+      "--max-context",
+      "32768"
+     ],
+     "ram": {
+      "fixed_gb": 4.0,
+      "offload_gb": 8.98,
+      "text": "Experts that do not fit the card stay in system RAM."
+     },
+     "disk": {},
+     "measured": [],
+     "reference": "The smallest measured budget is 12 GiB: 93.8 tok/s with IQ3_XXS on an RTX 3090 held to 12,288 MiB.",
+     "notes": [
+      "Nothing was measured below a 12 GiB budget. It may be slow, or it may not fit. Please tell us how it goes."
+     ],
+     "download_gb": 10.0
+    }
+   ]
+  },
+  {
+   "id": "nano",
+   "name": "Mistral-5-Nano",
+   "card": "docs/models/mistral-5-nano-95b.md",
+   "flags_family": "nano",
+   "summary": "A 95B mixture-of-experts model on a single 24 GB card, with the image encoder and the drafter inside the weights.",
+   "batching": {
+    "state": "single",
+    "text": "Nano serves one chat at a time. More requests wait in the queue."
+   },
+   "options": [
+    {
+     "id": "nano-mxfp4-1x",
+     "label": "MXFP4 on one 24 GB card, 256K window",
+     "source": "other",
+     "quant": "MXFP4",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "archs": [
+      "sm_86"
+     ],
+     "weights_gb": 63.29,
+     "context": 262144,
+     "kv": "q4",
+     "drafter": "MTP",
+     "vision": "Pixtral encoder inside the weights",
+     "offload": "experts that do not fit the card stay in system RAM",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata",
+       "local_dir": "models/nano",
+       "include": [
+        "consolidated*",
+        "params.json",
+        "tekken.json"
+       ]
+      }
+     ],
+     "vision_files": [
+      "consolidated*"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "nano",
+      "args": []
+     },
+     "profile": "nano.json",
+     "serve": [
+      "--kv-type",
+      "q4"
+     ],
+     "ram": {
+      "measured_gib": 28,
+      "text": "Plan for about 28 GiB of free system RAM next to the card. The measured run kept 27.89 GiB of experts in RAM."
+     },
+     "disk": {},
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 1,
+       "where": "docs/models/mistral-5-nano-95b.md#verified-performance",
+       "text": "223.7 tok/s prefill and 50.2 tok/s decode on a 2,048-token prompt with the 262,144-token window open and a 4-bit KV cache. Peak VRAM about 23,700 MiB. Tundra v0.2.0.",
+       "general": 50.2,
+       "code": 50.2
+      }
+     ],
+     "notes": [
+      "On one card the CPU matters. The same request fell to 12.4 tok/s while a heavy build ran on the same computer.",
+      "The longest timed prompt is 32,768 tokens. A filled 256K chat is not measured yet."
+     ],
+     "peak_mib": 23700,
+     "download_gb": 63.3
+    },
+    {
+     "id": "nano-mxfp4-2x",
+     "label": "MXFP4 on two cards, 256K window",
+     "source": "other",
+     "quant": "MXFP4",
+     "cards": [
+      2
+     ],
+     "min_vram_mib": 24000,
+     "archs": [
+      "sm_86"
+     ],
+     "weights_gb": 63.29,
+     "context": 262144,
+     "kv": "q4",
+     "drafter": "MTP",
+     "vision": "Pixtral encoder inside the weights",
+     "offload": "experts that do not fit the cards stay in system RAM",
+     "parallel": "layer split",
+     "download": [
+      {
+       "repo": "alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata",
+       "local_dir": "models/nano",
+       "include": [
+        "consolidated*",
+        "params.json",
+        "tekken.json"
+       ]
+      }
+     ],
+     "vision_files": [
+      "consolidated*"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "nano",
+      "args": []
+     },
+     "profile": "nano.json",
+     "profile_edits": {
+      "args_append": [
+       "--gpus",
+       "2"
+      ]
+     },
+     "serve": [
+      "--kv-type",
+      "q4"
+     ],
+     "ram": {
+      "fixed_gb": 4.0,
+      "offload_gb": 63.29,
+      "text": "Experts that do not fit the two cards stay in system RAM."
+     },
+     "disk": {},
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 2,
+       "where": "docs/models/mistral-5-nano-95b.md#verified-performance",
+       "text": "108.0 tok/s decode on a 2,048-token prompt with the 262,144-token window open and a 4-bit KV cache. With a 65,536-token window and an 8,192-token prompt: 1,064 tok/s prefill and 122.6 tok/s decode.",
+       "general": 108.0,
+       "code": 108.0
+      }
+     ],
+     "notes": [],
+     "download_gb": 63.3
+    },
+    {
+     "id": "nano-mxfp4-4x-tp",
+     "label": "MXFP4 on four cards, tensor parallel",
+     "source": "other",
+     "quant": "MXFP4",
+     "cards": [
+      4
+     ],
+     "min_vram_mib": 24000,
+     "archs": [
+      "sm_86"
+     ],
+     "os": [
+      "Linux"
+     ],
+     "weights_gb": 63.29,
+     "context": 262144,
+     "kv": "auto",
+     "drafter": "MTP",
+     "vision": "Pixtral encoder inside the weights",
+     "offload": "none, the four cards hold the whole model",
+     "parallel": "tp",
+     "download": [
+      {
+       "repo": "alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata",
+       "local_dir": "models/nano",
+       "include": [
+        "consolidated*",
+        "params.json",
+        "tekken.json"
+       ]
+      }
+     ],
+     "vision_files": [
+      "consolidated*"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "nano",
+      "args": []
+     },
+     "profile": "nano.json",
+     "profile_edits": {
+      "args_set": {
+       "--placement": "tp4"
+      }
+     },
+     "serve": [],
+     "ram": {
+      "fixed_gb": 8.0,
+      "text": "Not measured. Our test computer had 512 GiB of RAM."
+     },
+     "disk": {},
+     "measured": [
+      {
+       "class": "24g",
+       "cards": 4,
+       "where": "docs/models/mistral-5-nano-95b.md#verified-performance",
+       "text": "With the 262,144-token window: 198.6 tok/s decode on an 8,192-token prompt and 154.2 on 32,768 tokens. With a 65,536-token window: 4,641 tok/s prefill and 222.2 tok/s decode. Tundra v0.2.0, Linux.",
+       "general": 198.6,
+       "code": 198.6
+      }
+     ],
+     "notes": [
+      "Tensor-parallel mode needs the original Nano weights and four cards that hold the whole model. It was measured on Linux only."
+     ],
+     "download_gb": 63.3
+    },
+    {
+     "id": "nano-gguf-ud-q4kxl",
+     "label": "Unsloth UD-Q4_K_XL GGUF with external MTP and Vision",
+     "source": "unsloth",
+     "quant": "UD-Q4_K_XL",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 53.38,
+     "context": 262144,
+     "kv": "q8",
+     "drafter": "MTP",
+     "vision": "mmproj file",
+     "offload": "experts that do not fit the card stay in system RAM",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "local_dir": "models/nano-gguf",
+       "include": [
+        "UD-Q4_K_XL/*.gguf",
+        "mmproj-BF16.gguf",
+        "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+       ]
+      },
+      {
+       "repo": "alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata",
+       "local_dir": "models/nano-gguf",
+       "files": [
+        "tekken.json"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-BF16.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "nano-gguf",
+      "args": []
+     },
+     "profile": "nano-gguf.json",
+     "serve": [],
+     "ram": {
+      "fixed_gb": 4.0,
+      "offload_gb": 53.38,
+      "text": "Experts that do not fit the card stay in system RAM."
+     },
+     "disk": {},
+     "measured": [],
+     "reference": "No speed is published for the GGUF weights. The MXFP4 weights reached 50.2 tok/s on one RTX 3090.",
+     "notes": [
+      "This runner has no steering."
+     ],
+     "download_gb": 60.3
+    }
+   ]
+  },
+  {
+   "id": "dsv41",
+   "name": "DeepSeek-V4.1-Flash",
+   "card": "docs/models/deepseek-v4.1-flash.md",
+   "flags_family": "dsv41",
+   "summary": "DeepSeek's large Flash model with experts streamed from a fast SSD. The newest model, not measured on this release yet.",
+   "batching": {
+    "state": "unmeasured",
+    "serve": [
+     "--parallel",
+     "2"
+    ],
+    "text": "The engine can hold up to eight chats. This was never run on RTX 30 cards, so treat it as experimental."
+   },
+   "options": [
+    {
+     "id": "dsv41-gsq-iq2xxs-1x",
+     "label": "GSQ-RCO IQ2_XXS on one 24 GB card, experts streamed from NVMe",
+     "source": "ista",
+     "quant": "IQ2_XXS",
+     "cards": [
+      1
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 138.8,
+     "context": 262144,
+     "kv": "profile default",
+     "drafter": "none in this download",
+     "vision": "mmproj file",
+     "offload": "experts beyond VRAM are read from NVMe",
+     "parallel": "one card",
+     "download": [
+      {
+       "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+       "local_dir": "models/dsv41",
+       "include": [
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf",
+        "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "dsv41",
+      "args": []
+     },
+     "profile": "dsv41.json",
+     "serve": [
+      "--offload",
+      "nvme"
+     ],
+     "ram": {
+      "fixed_gb": 16.0,
+      "text": ""
+     },
+     "disk": {
+      "fast": "nvme",
+      "text": "Put the weights and the Engram table on a fast NVMe drive. Experts that do not fit the card are read from it while the model writes."
+     },
+     "measured": [],
+     "reference": "Not measured on this release. An older build with revision 1017 weights reached 2,642 tok/s prefill and 57.2 tok/s decode on four RTX 3090 cards with a layer split.",
+     "notes": [
+      "Minimum VRAM is not measured. The model card names 24 GB cards."
+     ],
+     "download_gb": 249.9
+    },
+    {
+     "id": "dsv41-gsq-iq2xxs-2x",
+     "label": "GSQ-RCO IQ2_XXS on two cards, tensor parallel, experts streamed from NVMe",
+     "source": "ista",
+     "quant": "IQ2_XXS",
+     "cards": [
+      2
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 138.8,
+     "context": 262144,
+     "kv": "profile default",
+     "drafter": "none in this download",
+     "vision": "mmproj file",
+     "offload": "experts beyond VRAM are read from NVMe",
+     "parallel": "tp",
+     "download": [
+      {
+       "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+       "local_dir": "models/dsv41",
+       "include": [
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf",
+        "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "dsv41",
+      "args": []
+     },
+     "profile": "dsv41.json",
+     "serve": [
+      "--offload",
+      "nvme",
+      "--tp",
+      "2"
+     ],
+     "ram": {
+      "fixed_gb": 16.0,
+      "text": ""
+     },
+     "disk": {
+      "fast": "nvme",
+      "text": "Put the weights and the Engram table on a fast NVMe drive. Experts that do not fit the card are read from it while the model writes."
+     },
+     "measured": [],
+     "reference": "Not measured on this release. An older build with revision 1017 weights reached 2,642 tok/s prefill and 57.2 tok/s decode on four RTX 3090 cards with a layer split.",
+     "notes": [
+      "Minimum VRAM is not measured. The model card names 24 GB cards."
+     ],
+     "download_gb": 249.9
+    },
+    {
+     "id": "dsv41-gsq-iq2xxs-4x",
+     "label": "GSQ-RCO IQ2_XXS on four cards, tensor parallel, experts streamed from NVMe",
+     "source": "ista",
+     "quant": "IQ2_XXS",
+     "cards": [
+      4
+     ],
+     "min_vram_mib": 24000,
+     "weights_gb": 138.8,
+     "context": 262144,
+     "kv": "profile default",
+     "drafter": "none in this download",
+     "vision": "mmproj file",
+     "offload": "experts beyond VRAM are read from NVMe",
+     "parallel": "tp",
+     "download": [
+      {
+       "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+       "local_dir": "models/dsv41",
+       "include": [
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf",
+        "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+       ]
+      }
+     ],
+     "vision_files": [
+      "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+     ],
+     "setup": {
+      "tool": "prepare",
+      "name": "dsv41",
+      "args": []
+     },
+     "profile": "dsv41.json",
+     "serve": [
+      "--offload",
+      "nvme",
+      "--tp",
+      "4"
+     ],
+     "ram": {
+      "fixed_gb": 16.0,
+      "text": ""
+     },
+     "disk": {
+      "fast": "nvme",
+      "text": "Put the weights and the Engram table on a fast NVMe drive. Experts that do not fit the card are read from it while the model writes."
+     },
+     "measured": [],
+     "reference": "Not measured on this release. An older build with revision 1017 weights reached 2,642 tok/s prefill and 57.2 tok/s decode on four RTX 3090 cards with a layer split.",
+     "notes": [
+      "Minimum VRAM is not measured. The model card names 24 GB cards."
+     ],
+     "download_gb": 249.9
+    }
+   ]
+  }
+ ]
+}

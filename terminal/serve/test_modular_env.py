@@ -235,6 +235,55 @@ class OtherFamilies(unittest.TestCase):
             errors = refused(QWEN4, *words)
             self.assertTrue(errors and "Qwen4 does not take it" in errors[0], (words, errors))
         self.assertEqual(refused(QWEN4, "--parallel", "tp", "--tp", "1"), [])            # one rank is one GPU
+        # Qwen4 runtime GGUF LoRA adapters (single, stacked, zero-scale, explicit 1.0, and replacement).
+        lora_cfg = {**QWEN4, "args": [*QWEN4["args"], "--lora", "/old/prev.lora.gguf"]}
+        lora_out = modular_env.apply(lora_cfg, asked("--lora", "a.lora.gguf", "--lora", "b.lora.gguf:0.5",
+                                                     "--lora", "c.lora.gguf:0", "--lora", "d.lora.gguf:1.0"))["args"]
+        self.assertNotIn("/old/prev.lora.gguf", lora_out)
+        lora_tail = lora_out[lora_out.index("--lora"):]
+        self.assertEqual(lora_tail, ["--lora", at("a.lora.gguf"), "--lora", f"{at('b.lora.gguf')}:0.5",
+                                     "--lora", f"{at('c.lora.gguf')}:0.0", "--lora", f"{at('d.lora.gguf')}:1.0"])
+        for unsupported, label in ((NANO, "Nano"), (INKLING, "Inkling"), (DSV41, "DeepSeek V4.1")):
+            errs = refused(unsupported, "--lora", "fix.lora.gguf")
+            self.assertTrue(errs and f"--lora: {label} does not take it" in errs[0], (label, errs))
+
+    def test_lora_on_hy41_and_glimmer(self):
+        # HY41 fixture defaults to --tp 4: active LoRA is refused on multi-GPU TP/EP, while :0 no-op is allowed.
+        tp_err = refused(HY41, "--lora", "fix.lora.gguf")
+        self.assertTrue(tp_err and "multi-GPU" in tp_err[0], tp_err)
+        zero_tp4 = modular_env.apply(HY41, asked("--lora", "fix.lora.gguf:0"))["args"]
+        self.assertEqual(pair(zero_tp4, "--lora"), ["--lora", f"{at('fix.lora.gguf')}:0.0"])
+
+        # Single-GPU Hy4.1 forwards stacked --lora flags and replaces stale profile --lora entries.
+        hy_prev = {**HY41, "args": [*HY41["args"], "--lora", "/old/prev.lora.gguf"]}
+        hy_out = modular_env.apply(hy_prev, asked("--tp", "1", "--lora", "a.lora.gguf", "--lora", "b.lora.gguf:0.5"))["args"]
+        self.assertNotIn("/old/prev.lora.gguf", hy_out)
+        self.assertEqual(pair(hy_out, "--tp"), ["--tp", "1"])
+        self.assertEqual(hy_out[hy_out.index("--lora"):],
+                         ["--lora", at("a.lora.gguf"), "--lora", f"{at('b.lora.gguf')}:0.5"])
+
+        # Legacy --pack Hy4 profile refuses active --lora.
+        hy_pack = {"exe": "/opt/tundra/tundra-hy4", "arch": "hy4-flash",
+                   "args": ["--native", "/m/hy41.gguf", "--pack", "/m/pack"]}
+        pack_err = refused(hy_pack, "--lora", "fix.lora.gguf")
+        self.assertTrue(pack_err and "direct GGUF" in pack_err[0], pack_err)
+
+        # Glimmer portable (--model) and SM86 (--model-dir) forward stacked --lora and refuse --gpus > 1 with active --lora.
+        for g_cfg in (GLIMMER,
+                      {"exe": "/opt/tundra/tundra-glimmer-sm86", "arch": muse_kind.ARCH,
+                       "args": ["--model-dir", "/m", "--gguf", "glimmer.gguf", "--lora", "/old/g.lora.gguf"]}):
+            g_out = modular_env.apply(g_cfg, asked("--lora", "a.lora.gguf", "--lora", "b.lora.gguf:0.25",
+                                                   "--lora", "c.lora.gguf:0"))["args"]
+            self.assertNotIn("/old/g.lora.gguf", g_out)
+            self.assertEqual(g_out[g_out.index("--lora"):],
+                             ["--lora", at("a.lora.gguf"), "--lora", f"{at('b.lora.gguf')}:0.25",
+                              "--lora", f"{at('c.lora.gguf')}:0.0"])
+        g_tp2 = {"exe": "/opt/tundra/tundra-glimmer-sm86", "arch": muse_kind.ARCH,
+                 "args": ["--model-dir", "/m", "--gpus", "2"]}
+        g_err = refused(g_tp2, "--lora", "fix.lora.gguf")
+        self.assertTrue(g_err and "multi-GPU" in g_err[0], g_err)
+        g_zero = modular_env.apply(g_tp2, asked("--lora", "fix.lora.gguf:0"))["args"]
+        self.assertEqual(pair(g_zero, "--lora"), ["--lora", f"{at('fix.lora.gguf')}:0.0"])
 
     def test_glimmer_is_dense(self):
         for words in (("--offload", "ram"), ("--offload", "nvme"), ("--expert-predictor", "net.gguf"), ("--tp", "2"), ("--cvec", "a.gguf"),
@@ -605,11 +654,16 @@ class Server(unittest.TestCase):
             self.assertEqual(other, {"model": "m", "messages": req["messages"], "thinking": {"type": "disabled"}})
 
     def test_main_stops_with_exit_code_2(self):
-        from serve import server
+        from serve import server, test_q36_config
         with tempfile.TemporaryDirectory() as folder:
+            lora_file = Path(folder) / "fix.lora.gguf"
+            lora_file.write_bytes(b"GGUF")
             path = Path(folder) / "qwen4.json"
-            path.write_text(json.dumps({"exe": str(Path(folder) / "tundra"), "args": ["--native", str(Path(folder) / "q.gguf"), "--serve"],
+            path.write_text(json.dumps({"exe": str(Path(folder) / "tundra"), "arch": "qwen4exp_q4_lite",
+                                        "args": ["--native", str(Path(folder) / "q.gguf"), "--serve"],
                                         "cwd": folder, "model_name": "qwen4"}), encoding="utf-8")
+            q36_path = Path(folder) / "q36.json"
+            q36_path.write_text(json.dumps(test_q36_config.cfg()), encoding="utf-8")
             for env, part in (({"TUNDRA_TP": "2"}, "--tp 2: Qwen4 does not take it"),
                               ({"STRATA_EXPERT_PREDICTOR": "/n/net.gguf"}, "--expert-predictor: Qwen4 does not take it"),
                               ({"TUNDRA_OFFLOAD": "disk"}, "TUNDRA_OFFLOAD: vram, ram or nvme is expected")):
@@ -619,6 +673,29 @@ class Server(unittest.TestCase):
                         server.main(["--engine", "strata", "--config", str(path), "--port", "0"])
                 self.assertEqual(caught.exception.code, 2, env)
                 self.assertIn(part, err.getvalue(), env)
+
+            # P1-B: Qwen3.6 (arch qwen35moe) must stop with exit code 2 before starting any worker on --lora or TUNDRA_LORA.
+            self.assertTrue(refused(test_q36_config.cfg(), "--lora", str(lora_file)))
+            self.assertTrue(refused({"exe": "tundra", "args": ["--native", "/m/unknown.gguf"]}, "--lora", str(lora_file)))
+            self.assertTrue(refused({"exe": "tundra", "arch": "", "args": ["--pack", "/m/pack", "--native", "/m/q.gguf"]},
+                                    "--lora", str(lora_file)))
+            for argv_extra, env in ((["--lora", str(lora_file)], {}),
+                                    ([], {"TUNDRA_LORA": str(lora_file)}),
+                                    ([], {"STRATA_LORA": str(lora_file)})):
+                err = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as caught:
+                        server.main(["--engine", "strata", "--config", str(q36_path), "--port", "0", *argv_extra])
+                self.assertEqual(caught.exception.code, 2, (argv_extra, env))
+                self.assertIn("--lora", err.getvalue())
+
+            # P1-B: server.py without modular_flags must ap.error (exit code 2) on --lora instead of ignoring it.
+            err = io.StringIO()
+            with mock.patch("serve.modular_env.flags", return_value=None), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    server.main(["--engine", "strata", "--config", str(path), "--port", "0", "--lora", str(lora_file)])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("--lora is not supported in this server build", err.getvalue())
 
     def test_sampling_keys_forwards_cvec_overrides_for_all_four_families(self):
         from serve import server

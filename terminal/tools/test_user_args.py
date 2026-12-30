@@ -51,6 +51,10 @@ class Rule(unittest.TestCase):
         self.assertEqual(user_args.capture({"args": written, "args_written": written, "user_args": ["--spec", "2"]}), ["--spec", "2"])   # user_args stands
         # no copy of what was written: only user_args is known
         self.assertEqual(user_args.capture({"args": CVEC, "user_args": ["--a", "1"]}), ["--a", "1"])
+        # repeatable --lora adapters survive capture and dropped_by_setup as a kept flag group
+        loras = ["--lora", "/w/a.lora.gguf", "--lora", "/w/b.lora.gguf:0.5"]
+        self.assertEqual(user_args.capture({"args": written + loras, "args_written": written}), loras)
+        self.assertEqual(user_args.dropped_by_setup(written + loras, written, {"--lora"}), loras)
 
 
 class SetupRerun(unittest.TestCase):

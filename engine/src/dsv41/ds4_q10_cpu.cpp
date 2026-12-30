@@ -1,5 +1,8 @@
 // Strata cleanroom Q1_0 (GGUF type 41) CPU kernels: portable scalar implementation + runtime CPUID dispatch.
 #include "ds4_q10_cpu.hpp"
+#include "ds4_lane.hpp"
+#include "strata/quant/isa.hpp"
+#include <cstdio>
 
 #include <cmath>
 #include <cstdlib>
@@ -94,6 +97,7 @@ inline uint32_t rd_u32(const uint8_t* p) noexcept {
 struct CpuCaps {
     bool avx2 = false;
     bool avx512 = false;
+    bool zen = false;
 };
 
 CpuCaps probe_cpu_caps() noexcept {
@@ -132,6 +136,10 @@ CpuCaps probe_cpu_caps() noexcept {
     const bool avx512bw = ((r[1] >> 30) & 1u) != 0;
     const bool avx512vl = ((r[1] >> 31) & 1u) != 0;
     c.avx512 = c.avx2 && ((xcr0 & 0xE6ull) == 0xE6ull) && avx512f && avx512dq && avx512bw && avx512vl;
+    if (c.avx512 && r[0] >= 1 && (r[2] & (1u << 11)) && (r[2] & (1u << 1))) {
+        cpuid(7, 1);
+        c.zen = (r[0] & (1u << 5)) != 0; // BF16, after VNNI + VBMI
+    }
 #endif
     return c;
 }
@@ -142,6 +150,33 @@ const CpuCaps& cpu_caps() noexcept {
 }
 
 }  // namespace
+
+Lane cpu_lane() noexcept {
+    static const Lane chosen = [] {
+        const auto& c = cpu_caps();
+        const auto& q = quant::caps(); // respect the process-wide ISA ceiling
+        const char* env = std::getenv("TUNDRA_DSV4_CPU_ISA");
+        const std::string_view req = env && *env ? env : "auto";
+        const Lane lane = select_lane(req, c.avx2 && q.avx2, c.avx512 && q.avx512, c.zen);
+        constexpr const char* names[] = {"base", "avx2", "skx", "avx512"};
+        if (req != "auto" && req != names[int(lane)] && !(req == "avx512bw" && lane == Lane::skx))
+            std::fprintf(stderr, "ds4: unavailable or unknown CPU ISA %s; using %s\n", env, names[int(lane)]);
+        return lane;
+    }();
+    return chosen;
+}
+
+IqDot* iq_lane_dot() noexcept {
+#if DS4_LANES
+    switch (cpu_lane()) {
+        case Lane::avx512: return iq_dot_avx512;
+        case Lane::skx: return iq_dot_skx;
+        case Lane::avx2: return iq_dot_avx2;
+        case Lane::base: break;
+    }
+#endif
+    return nullptr;
+}
 
 bool q10_cpu_tier_ok(Q10CpuTier tier) noexcept {
     switch (tier) {
@@ -163,6 +198,11 @@ const char* q10_cpu_tier_name(Q10CpuTier tier) noexcept {
 
 Q10CpuTier q10_cpu_tier() noexcept {
     static const Q10CpuTier chosen = []() {
+        if (std::getenv("TUNDRA_DSV4_CPU_ISA")) {
+            const auto lane = cpu_lane();
+            return lane == Lane::base ? Q10CpuTier::Scalar :
+                   lane == Lane::avx2 ? Q10CpuTier::Avx2 : Q10CpuTier::Avx512;
+        }
         if (const char* env = std::getenv("DS4_Q10_TIER")) {
             if (std::strcmp(env, "scalar") == 0) return Q10CpuTier::Scalar;
             if (std::strcmp(env, "avx2") == 0 && q10_cpu_tier_ok(Q10CpuTier::Avx2)) return Q10CpuTier::Avx2;

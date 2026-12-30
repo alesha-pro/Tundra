@@ -2740,9 +2740,9 @@ public:
                     else if (g && pull_gate)
                         check(cudaMemcpyAsync(r.q,x.hidden,own::act_size(3072,m),cudaMemcpyDefault,s),
                               "TP receive Q8 gate");
-                    own::mmvq(o.gate_type,gate_weight,g ? r.q : x.hidden,gate,3072,width,m,s);
+                    mat_decode(o.gate_type,gate_weight,g ? r.q : x.hidden,gate,3072,width,m,s);
                     own::sigmoid_gate_quantize_act(y,gate,r.q,width,m,s);
-                    own::mmvq(o.down_type,o.down,r.q,r.parts,width,3072,m,s);
+                    mat_decode(o.down_type,o.down,r.q,r.parts,width,3072,m,s);
                 }
                 if (striped_out) {
                     if (striped_dma>=5)

@@ -29,10 +29,11 @@ enum class ModuleKind : std::uint8_t {
     LoopedAdapter = 4,    // --looped-adapter
     SpecDrafter = 5,      // external speculative drafter
     Router = 6,           // --router-plugin with trained weights
+    LoraAdapter = 7,      // --lora
 };
 
 // "expert_predictor", "control_vector", "looped_adapter", "spec_drafter",
-// "router", "base_model", "unknown".
+// "router", "lora_adapter", "base_model", "unknown".
 [[nodiscard]] const char* module_kind_name(ModuleKind kind) noexcept;
 [[nodiscard]] ModuleKind module_kind_from_string(std::string_view text) noexcept;
 
@@ -137,6 +138,10 @@ struct ModuleManifest {
     std::int64_t drafter_max_nodes = -1;
     std::int64_t drafter_max_depth = -1;
 
+    // GGUF LoRA adapter (`general.type == "adapter"`, `adapter.type == "lora"`).
+    double lora_alpha = -1.0;        // adapter.lora.alpha
+    std::int32_t lora_max_rank = 0;
+
     std::vector<ManifestValue> values;
     std::vector<ManifestTensor> tensors;
 
@@ -184,6 +189,7 @@ struct ModelGeometry {
     int expert_count = 0;       // 0 for a dense model
     int expert_used_count = 0;  // experts routed per token
     int vocab_size = 0;         // 0 when unknown
+    int expert_ff = 0;          // expert_feed_forward_length, 0 when unknown
     [[nodiscard]] bool is_moe() const noexcept { return expert_count > 0; }
 };
 

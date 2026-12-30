@@ -1,4 +1,7 @@
 #include "strata/core/native_head.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "tundra/comm/projection.hpp"
+#endif
 #include "strata/core/p2p_safe.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/env_flag.hpp"
@@ -10,6 +13,9 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/platform/memory.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -47,6 +53,10 @@ NativeHead::~NativeHead() {
 
 #ifdef STRATA_RTX30_CUDA
 bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
+    if (distributed()) return false;
+#ifdef TUNDRA_WITH_LORA
+    if (tundra::gpu_plugins::global_lora_bank().has_head()) return false;
+#endif
     if (bitplane_ != nullptr) return true;
     if (host_ != nullptr || weights_ == nullptr) return false;
     if (!(type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14)) return false;
@@ -73,6 +83,8 @@ bool NativeHead::ensure_bitplane(uint64_t min_free_bytes) const {
 
 #endif  // STRATA_RTX30_CUDA
 void NativeHead::unload() {
+    tp_.reset();
+    dense_ = nullptr;
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; ++bitplane_gen_; }
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
@@ -126,7 +138,7 @@ void NativeHead::unload() {
 }
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
-                      int peer_device) {
+                      int peer_device, bool mixed_pair) {
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
@@ -158,10 +170,35 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         int dev0 = -1;
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = std::getenv("STRATA_HEAD_HOST") != nullptr;
+        if (mixed_pair) {
+#ifdef STRATA_RTX30_CUDA
+            if (ask_host || peer_device >= 0 || strata::kernels::native_q6_k_packed_enabled() ||
+                strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))
+                throw std::invalid_argument("mixed replica pair needs a native, unpacked GPU output head");
+#ifdef TUNDRA_WITH_LORA
+            if (tundra::gpu_plugins::global_lora_bank().has_head())
+                throw std::invalid_argument("mixed replica pair cannot split an output LoRA");
+#endif
+            auto tp = std::make_shared<tundra::comm::Projection>();
+            tp->init(n_in, n_out, tensor->type, bytes / n_out, strata::kernels::kVerifyMaxT,
+                     gguf.tensor_data(*tensor), true);
+            tp_ = std::move(tp);
+#else
+            throw std::invalid_argument("mixed replica pair requires the Ampere CUDA runner");
+#endif
+        }
 #if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
         const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
         const char* np = std::getenv("STRATA_PEER_NO_P2P");
-        if (sp != nullptr && std::atoi(sp) != 0 && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+#ifdef TUNDRA_WITH_LORA
+        const bool lora_head_active = tundra::gpu_plugins::global_lora_bank().has_head();
+        if (lora_head_active && sp != nullptr && std::atoi(sp) != 0) {
+            std::fprintf(stderr, "strata native head: disabling STRATA_PEER_HEAD_SPLIT because output.weight LoRA is active\n");
+        }
+#else
+        constexpr bool lora_head_active = false;
+#endif
+        if (!lora_head_active && sp != nullptr && std::atoi(sp) != 0 && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
             !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60"))) &&
             n_out >= 2 && !(np != nullptr && std::atoi(np) != 0)) {
             int p01 = 0, p10 = 0;
@@ -294,6 +331,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
             strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
         if (host_ == nullptr && (type_ == 8 || type_ == 12 || type_ == 13 || type_ == 14) &&
+#ifdef TUNDRA_WITH_LORA
+            !tundra::gpu_plugins::global_lora_bank().has_head() &&
+#endif
             strata::kernels::vhead_bitplane_enabled() &&
             !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::kqp_amd_active())) {
 #ifdef STRATA_RTX30_CUDA
@@ -353,12 +393,25 @@ bool NativeHead::to_host(std::string& err) {
     return true;
 }
 
+void NativeHead::project(const void* x, float* y, int count, void* stream) const {
+#ifdef STRATA_RTX30_CUDA
+    tp_->run(weights_, x, y, count, static_cast<cudaStream_t>(stream));
+#else
+    throw std::logic_error("distributed projection requires CUDA");
+#endif
+}
+
 bool NativeHead::run(const float* mixed, float* logits, void* stream, std::string& err) const {
     if (!loaded() || !mixed || !logits || !stream) {
         err = "native head requires loaded weights, device buffers and an explicit stream";
         return false;
     }
     try {
+        if (distributed()) {
+            strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
+            project(scratch_, logits, 1, stream);
+            return true;
+        }
         if (is_split()) {
             auto cs0 = static_cast<cudaStream_t>(stream);
             auto ps = static_cast<cudaStream_t>(peer_stream_);
@@ -378,6 +431,13 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
             }
             strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, split_rows0_, 1, cs0);
             ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "native head wait ev_done");
+#ifdef TUNDRA_WITH_LORA
+            if (tundra::gpu_plugins::global_lora_bank().has_head()) {
+                ck_cuda(tundra::gpu_plugins::global_lora_bank().apply_f32(
+                            -1, tundra::core::LoraTarget::LmHead, mixed, n_in_, logits, n_out_, 1, cs0),
+                        "native head lora");
+            }
+#endif
             return true;
         }
         if (type_ == 13) {
@@ -386,6 +446,14 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
             strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out_, 1, stream);
         }
+#ifdef TUNDRA_WITH_LORA
+        if (tundra::gpu_plugins::global_lora_bank().has_head()) {
+            ck_cuda(tundra::gpu_plugins::global_lora_bank().apply_f32(
+                        -1, tundra::core::LoraTarget::LmHead, mixed, n_in_, logits, n_out_, 1,
+                        static_cast<cudaStream_t>(stream)),
+                    "native head lora");
+        }
+#endif
     } catch (const std::exception& error) {
         err = std::string("native head launch: ") + error.what();
         return false;

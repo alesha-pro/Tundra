@@ -21,6 +21,8 @@ source archives, binary packages and containers. Paths start at the repository r
 | SYCL dpct | Apache-2.0 WITH LLVM-exception | engine/sycl/include/dpct/LICENSE.TXT |
 | Basalt design credits | MIT | engine/src/nemochonk/NOTICE.md |
 | DFlash 2 code | MIT | notices/DFLASH2-TJM8874-MIT.txt |
+| QEngine methods and ported code | MIT | notices/QENGINE-BPX03-MIT.txt, Krzysztof Jagus |
+| ODS setup design | Apache-2.0 | notices/ODS-OSMANTIC-APACHE-2.0.txt, Osmantic |
 | Experimental speed projection | Qwen Community License 1.0 | terminal/data/experimental-speed-projection/README.md (origin and terms) |
 | Tuned weights | Apache-2.0 | terminal/data/dflash2-tuned/LICENSE and terminal/data/dflash2-tuned/NOTICE.md |
 | Inkling and Qwen assets | Apache-2.0 | notices/INKLING-2-MINI-DFLASH2-APACHE-2.0.txt and notices/QWEN4-35B-A3B-APACHE-2.0.txt |

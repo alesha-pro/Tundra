@@ -63,7 +63,7 @@ How to read it:
 | Flag | What it does |
 | --- | --- |
 | `--offload nvme` or `ram` | Where the experts beyond VRAM live |
-| `--tp 2` or `--tp 4` | Tensor parallelism across two or four cards |
+| `--tp 2` or `--tp 4` | Use more cards. When expert blocks do not divide evenly, the runner can split by layer instead |
 | `--kv-type FORMAT` | How the chat memory is stored: `fp16`, `bf16`, `fp8`, `q8` or `q4` |
 | `--max-context N` | Smaller window, less memory |
 | `--specdec dspark`, `dfly` or `off` | Pick a drafter when you have its file. The README download has none |
@@ -71,6 +71,16 @@ How to read it:
 | `python configs/prepare.py dsv41 --kv-type q4` | Write the KV format into the profile |
 
 This model does not take control vectors: the program rejects `--cvec`.
+
+### Experimental native options
+
+These are options for `tundra-dsv41` itself, not the server wrapper. Full runs with the 1214 weights are still unmeasured.
+
+- `--cards 3 --tp 3` uses three visible cards. For IQ2_XXS, three cards share the expert work and two handle attention. Use `--gpus 2,0,1` to set their order.
+- `--layer-split 10,10,10,10` assigns ten of the 40 main layers to each card. Use one positive count per card. Leave out `--tp` or set it to 1.
+- `--lazy-context` lets hot experts use the unused ends of the compressed chat buffers. The runner gives that space to a growing chat, then reloads experts when the chat resets. This shares an allocation, not a promise that a larger window will fit. Use one chat, split mode and direct GGUF weights.
+- `--dspark path/to/dspark-xs2.json` reads a DSpark-3 index and its matching `.bin`. IQ2_XXS and IQ3_XXS expert blocks stay compressed.
+- `TUNDRA_DSV4_CPU_ISA=auto` selects a CPU path. Use `avx2`, `avx512` or `skx` to request one. The AVX-512BW path for older servers is opt-in. Unsupported requests fall back to a safe path.
 
 ## Capabilities
 

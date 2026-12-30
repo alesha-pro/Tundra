@@ -2,6 +2,9 @@
 // Gated MLA for hy4-flash.
 #include "profile.hpp"
 #include "strata/hy41/attention.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 #include "strata/hy41/kv_cache.hpp"
 #include "strata/hy41/window.hpp"
 #include "strata/hy41/smart_cache.hpp"
@@ -389,7 +392,8 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
                  int q_lora, int kv_lora, int qk_head, int n_rot, int n_head, int n_tok,
                  const int32_t* positions, float rms_eps, float rope_base, void* scratch, MlaProjected& out,
                  const MatIn& cur_in,
-                 void* stream, ImageRope image, KvCache* cache, int layer, const int32_t* append_at, void* absorb_q8) {
+                 void* stream, ImageRope image, KvCache* cache, int layer, const int32_t* append_at, void* absorb_q8,
+                 const tundra::gpu_plugins::LoraBankGPU* lora) {
     if (cur == nullptr || wq_a == nullptr || (!out.peer_query && !wq_b) || wkv_a_mqa == nullptr || q_a_norm == nullptr ||
         kv_a_norm == nullptr || positions == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("mla_project: a stream and non-null buffers");
@@ -418,10 +422,20 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     MatIn cur_im = cur_in;
     if (cur_im.q8 == nullptr)
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteQA);
+    bool has_qa = false, has_qb = false, has_kva = false;
+#ifdef TUNDRA_WITH_LORA
+    if (lora && layer >= 0) {
+        has_qa  = lora->has(layer, tundra::core::LoraTarget::AttnQA);
+        has_qb  = lora->has(layer, tundra::core::LoraTarget::AttnQB);
+        has_kva = lora->has(layer, tundra::core::LoraTarget::AttnKvAMqa);
+    }
+#else
+    (void) lora;
+#endif
     const int kv_width = kv_lora + n_rot;
     const bool compact = compact_projections(n_tok) && !cur_in.packed_draft;
     bool joined = false;
-    if (compact && cur_in.q8 && wq_a_type == wkv_a_mqa_type) {
+    if (compact && !(has_qa || has_kva) && cur_in.q8 && wq_a_type == wkv_a_mqa_type) {
         joined = concat_decode(wq_a_type, wq_a, q_lora, out.q_resid, wkv_a_mqa, kv_width,
                                kv_pe, cur_im, n_embd, n_tok, stream);
         if (!joined && n_tok > gemm_t() && q_lora + kv_width <= qk_head * n_head &&
@@ -433,6 +447,15 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
         }
     }
     if (!joined) mat_apply(cur_im, wq_a_type, wq_a, out.q_resid, n_embd, q_lora, n_tok, stream, kSiteQA);
+#ifdef TUNDRA_WITH_LORA
+    if (has_qa) {
+        const cudaError_t le = lora->apply_f32(layer, tundra::core::LoraTarget::AttnQA,
+                                               cur, n_embd, out.q_resid, q_lora, n_tok,
+                                               static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("mla_project attn_q_a lora: ") + cudaGetErrorString(le));
+    }
+#endif
     // Apply weighted RMS normalization in place (or fused with Q8_1 quantisation under opt-in glue).
     if (own::fused_glue_enabled() && (q_lora % 32) == 0) {
         own::rms_norm_quantize_act(out.q_resid, q_a_norm, out.q_resid, q8, n_tok, q_lora, rms_eps, stream);
@@ -449,8 +472,18 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     out.peer_query_f16 = out.peer_query ? qr.f16 : nullptr;
     if (!out.peer_query && !wq_b)
         throw std::runtime_error("TP query image did not fit the projection workspace");
-    if (!out.peer_query)
+    if (!out.peer_query) {
         mat_apply(qr, wq_b_type, wq_b, out.q, q_lora, qk_head * n_head, n_tok, stream, kSiteQB);
+#ifdef TUNDRA_WITH_LORA
+        if (has_qb) {
+            const cudaError_t le = lora->apply_f32(layer, tundra::core::LoraTarget::AttnQB,
+                                                   out.q_resid, q_lora, out.q, qk_head * n_head, n_tok,
+                                                   static_cast<cudaStream_t>(stream));
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("mla_project attn_q_b lora: ") + cudaGetErrorString(le));
+        }
+#endif
+    }
 
     // The rope half is channels [qk_head - n_rot, qk_head) of each head. Gathered contiguous first, which is
     // the shape the reference's roped view comes out as.
@@ -467,6 +500,15 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     if (cur_in.q8 == nullptr)
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteKVA);
     if (!joined) mat_apply(cur_im, wkv_a_mqa_type, wkv_a_mqa, kv_pe, n_embd, kv_width, n_tok, stream, kSiteKVA);
+#ifdef TUNDRA_WITH_LORA
+    if (has_kva) {
+        const cudaError_t le = lora->apply_f32(layer, tundra::core::LoraTarget::AttnKvAMqa,
+                                               cur, n_embd, kv_pe, kv_width, n_tok,
+                                               static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("mla_project attn_kv_a_mqa lora: ") + cudaGetErrorString(le));
+    }
+#endif
     if (out.appended) {
         append_latent(*cache, layer, kv_pe, kv_a_norm, positions, append_at, n_tok, rms_eps, rope_base, stream,
                       n_head, out.q, out.q_pe, out.nope_q8 ? absorb_q8 : nullptr);
@@ -513,6 +555,126 @@ bool verify_heads_multi() {
     static const bool on=[] {const char* v=std::getenv("STRATA_HY4_FLASH_VERIFY_HEADS_MULTI");return !v||std::atoi(v)!=0;}();
     return on;
 }
+bool head_proj_supported(int type) {
+    return own::mmvq_grouped_supported(type, 1) || type == 30;
+}
+
+inline bool bf16_aligned16(const void* p) {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0;
+}
+
+template <int NC, bool VEC, bool XV>
+__global__ __launch_bounds__(128) void bf16_gemv_heads_k(
+        const float* x, const void* w, std::size_t w_head_bytes, float* y,
+        long long n_in, long long n_out, long long x_head_stride, long long y_head_stride) {
+    const int lane = threadIdx.x & 31;
+    const long long row = (long long) blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const int h = (int) blockIdx.y;
+    const unsigned short* wr = reinterpret_cast<const unsigned short*>(
+        static_cast<const char*>(w) + (std::size_t) h * w_head_bytes) + row * n_in;
+    const float* xh = x + (long long) h * x_head_stride;
+    float* yh = y + (long long) h * y_head_stride;
+    float acc[NC];
+#pragma unroll
+    for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
+    for (long long c = lane; c * 8 < n_in; c += 32) {
+        if (VEC) {
+            const uint4 wt = __ldg(reinterpret_cast<const uint4*>(wr) + c);
+            const float w0 = __uint_as_float((wt.x & 0xffffu) << 16);
+            const float w1 = __uint_as_float(wt.x & 0xffff0000u);
+            const float w2 = __uint_as_float((wt.y & 0xffffu) << 16);
+            const float w3 = __uint_as_float(wt.y & 0xffff0000u);
+            const float w4 = __uint_as_float((wt.z & 0xffffu) << 16);
+            const float w5 = __uint_as_float(wt.z & 0xffff0000u);
+            const float w6 = __uint_as_float((wt.w & 0xffffu) << 16);
+            const float w7 = __uint_as_float(wt.w & 0xffff0000u);
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                const float* xp = xh + (long long) j * n_in + c * 8;
+                if (XV) {
+                    const float4 a = __ldg(reinterpret_cast<const float4*>(xp));
+                    acc[j] = __fmaf_rn(a.x, w0, acc[j]);
+                    acc[j] = __fmaf_rn(a.y, w1, acc[j]);
+                    acc[j] = __fmaf_rn(a.z, w2, acc[j]);
+                    acc[j] = __fmaf_rn(a.w, w3, acc[j]);
+                    const float4 b = __ldg(reinterpret_cast<const float4*>(xp) + 1);
+                    acc[j] = __fmaf_rn(b.x, w4, acc[j]);
+                    acc[j] = __fmaf_rn(b.y, w5, acc[j]);
+                    acc[j] = __fmaf_rn(b.z, w6, acc[j]);
+                    acc[j] = __fmaf_rn(b.w, w7, acc[j]);
+                } else {
+                    acc[j] = __fmaf_rn(__ldg(xp + 0), w0, acc[j]);
+                    acc[j] = __fmaf_rn(__ldg(xp + 1), w1, acc[j]);
+                    acc[j] = __fmaf_rn(__ldg(xp + 2), w2, acc[j]);
+                    acc[j] = __fmaf_rn(__ldg(xp + 3), w3, acc[j]);
+                    acc[j] = __fmaf_rn(__ldg(xp + 4), w4, acc[j]);
+                    acc[j] = __fmaf_rn(__ldg(xp + 5), w5, acc[j]);
+                    acc[j] = __fmaf_rn(__ldg(xp + 6), w6, acc[j]);
+                    acc[j] = __fmaf_rn(__ldg(xp + 7), w7, acc[j]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const long long idx = c * 8 + t;
+                if (idx < n_in) {
+                    const float wf = __uint_as_float(((unsigned) __ldg(wr + idx)) << 16);
+#pragma unroll
+                    for (int j = 0; j < NC; ++j)
+                        acc[j] = __fmaf_rn(__ldg(xh + (long long) j * n_in + idx), wf, acc[j]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        float v = acc[j];
+        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
+        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
+        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+        if (lane == 0) yh[(long long) j * n_out + row] = v;
+    }
+}
+
+template <int NC>
+void bf16_gemv_heads_launch(const float* x, const void* w, std::size_t w_head_bytes, float* y,
+                            long long n_in, long long n_out, int n_head,
+                            long long x_head_stride, long long y_head_stride, cudaStream_t s) {
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_head);
+    if (n_in % 8 == 0 && bf16_aligned16(w) && (w_head_bytes & 15u) == 0) {
+        if (bf16_aligned16(x))
+            bf16_gemv_heads_k<NC, true, true><<<grid, 128, 0, s>>>(
+                x, w, w_head_bytes, y, n_in, n_out, x_head_stride, y_head_stride);
+        else
+            bf16_gemv_heads_k<NC, true, false><<<grid, 128, 0, s>>>(
+                x, w, w_head_bytes, y, n_in, n_out, x_head_stride, y_head_stride);
+    } else {
+        bf16_gemv_heads_k<NC, false, false><<<grid, 128, 0, s>>>(
+            x, w, w_head_bytes, y, n_in, n_out, x_head_stride, y_head_stride);
+    }
+}
+
+void bf16_gemv_heads(const float* x, const void* w, std::size_t w_head_bytes, float* y,
+                     int n_in, int n_out, int n_head, int n_tok, void* stream) {
+    if (n_tok >= 32 && w_head_bytes == std::size_t(n_in) * n_out * 2 &&
+        own::bf16_prompt(x, w, y, n_in, n_out, n_head, n_tok, stream)) return;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const long long x_hs = (long long) n_tok * n_in;
+    const long long y_hs = (long long) n_tok * n_out;
+    for (int c0 = 0; c0 < n_tok;) {
+        const int left = n_tok - c0;
+        const float* xc = x + (long long) c0 * n_in;
+        float* yc = y + (long long) c0 * n_out;
+        if (left >= 8) { bf16_gemv_heads_launch<8>(xc, w, w_head_bytes, yc, n_in, n_out, n_head, x_hs, y_hs, s); c0 += 8; }
+        else if (left >= 4) { bf16_gemv_heads_launch<4>(xc, w, w_head_bytes, yc, n_in, n_out, n_head, x_hs, y_hs, s); c0 += 4; }
+        else if (left >= 2) { bf16_gemv_heads_launch<2>(xc, w, w_head_bytes, yc, n_in, n_out, n_head, x_hs, y_hs, s); c0 += 2; }
+        else { bf16_gemv_heads_launch<1>(xc, w, w_head_bytes, yc, n_in, n_out, n_head, x_hs, y_hs, s); c0 += 1; }
+    }
+}
+
 // Group queries that share a projection matrix while retaining their individual masks.
 void per_query_heads_product(int type, const void* w, std::size_t head_stride, const void* q8,
                               std::size_t q8_col, float* out, int n_in, int n_out, int n_head,
@@ -585,7 +747,7 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
                                            n_head, n_tok, static_cast<cudaStream_t>(stream))) return;
         defer_q8 = !per_query && flash86::defer_matvec_q8(n_tok);
 #endif
-        if (!defer_q8) quantize_cols(gathered, work_q8, nope, n_head * n_tok, stream);
+        if (!defer_q8 && wk_b_type != 30) quantize_cols(gathered, work_q8, nope, n_head * n_tok, stream);
     }
 
     const std::size_t head_stride = wk_b_type == 30 ? (std::size_t) nope * kv_lora * 2 :
@@ -595,10 +757,13 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     // are contiguous, so a supported multi-column product reuses that head's
     // weights while preserving the [kv_lora, n_tok, n_head] output layout.
     if (per_query != nullptr) {
-        if (per_query->head_of == nullptr || !own::mmvq_grouped_supported(wk_b_type, 1))
+        if (per_query->head_of == nullptr || !head_proj_supported(wk_b_type))
             throw std::invalid_argument("mla_absorb: per-query mode needs head_of and a grouped wk_b type");
-        per_query_heads_product(wk_b_type, wk_b, head_stride, q8, q8_col, out, nope, kv_lora,
-                                 n_head, n_tok, per_query->head_of, stream);
+        if (wk_b_type == 30)
+            bf16_gemv_heads(gathered, wk_b, head_stride, out, nope, kv_lora, n_head, n_tok, stream);
+        else
+            per_query_heads_product(wk_b_type, wk_b, head_stride, q8, q8_col, out, nope, kv_lora,
+                                     n_head, n_tok, per_query->head_of, stream);
         const auto e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("mla_absorb: ") + cudaGetErrorString(e));
         return;
@@ -609,7 +774,7 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
         !staged && gq != 0 && gq <= grouped_mmq_scratch_bytes(12, nope, n_head, n_tok) &&
         grouped_product_mmq(wk_b, wk_b_type, head_stride, gathered, nope, kv_lora, n_head, n_tok, out, gsc,
                             gq, stream);
-    if (defer_q8 && !grouped_batched) quantize_cols(gathered, work_q8, nope, n_head * n_tok, stream);
+    if (defer_q8 && !grouped_batched && wk_b_type != 30) quantize_cols(gathered, work_q8, nope, n_head * n_tok, stream);
     if (n_tok > 8) {
         static int said = 0;
         if (said++ == 0)
@@ -624,10 +789,7 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
         verify_heads_product(wk_b_type,wk_b,head_stride,q8,q8_col,out,nope,kv_lora,n_head,n_tok,ids,
                              stream,"k_b");
     } else if (wk_b_type == 30) {
-        for (int h = 0; h < n_head; ++h)
-            own::bf16_gemv_cols(gathered + (std::size_t) h * nope * n_tok,
-                reinterpret_cast<const uint16_t*>(static_cast<const char*>(wk_b) + h * head_stride),
-                out + (std::size_t) h * kv_lora * n_tok, nope, kv_lora, n_tok, stream);
+        bf16_gemv_heads(gathered, wk_b, head_stride, out, nope, kv_lora, n_head, n_tok, stream);
     } else if (own::mmvq_grouped_supported(wk_b_type, n_tok)) {
         own::mmvq_grouped(wk_b_type, wk_b, head_stride, q8, n_tok * q8_col, out, nope, kv_lora,
                                      n_head, stream);
@@ -1575,8 +1737,8 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
 
 bool mla_per_query_supported(int kv_lora, int n_rot, int n_head, bool kv_fp16, int wk_b_type, int wv_b_type) {
     return attn_fused_on() && mla_mma_usable(kv_lora, n_rot, n_head, kv_fp16) &&
-           own::mmvq_grouped_supported(wk_b_type, 1) &&
-           own::mmvq_grouped_supported(wv_b_type, 1);
+           head_proj_supported(wk_b_type) &&
+           head_proj_supported(wv_b_type);
 }
 
 namespace {
@@ -1613,11 +1775,16 @@ void mla_project_values(const float* rows, float* workspace, const void* wv_b, i
     launch_pdl(gather_heads_k, grid_for((long long) kv_lora * columns), kBlock, 0,
                s, rows, workspace, kv_lora, 0, kv_lora, n_head, n_tok);
     float* heads = static_cast<float*>(scratch);
-    void* q8 = heads + size_t(v_head) * columns;
-    quantize_cols(workspace, q8, kv_lora, columns, stream);
-    per_query_heads_product(wv_b_type, wv_b, own::mmvq_weight_bytes(wv_b_type, kv_lora, v_head),
-                            q8, own::act_size(kv_lora, 1), heads, kv_lora, v_head, n_head, n_tok,
-                            head_of, stream);
+    if (wv_b_type == 30) {
+        bf16_gemv_heads(workspace, wv_b, (std::size_t) kv_lora * v_head * 2, heads, kv_lora, v_head,
+                        n_head, n_tok, stream);
+    } else {
+        void* q8 = heads + size_t(v_head) * columns;
+        quantize_cols(workspace, q8, kv_lora, columns, stream);
+        per_query_heads_product(wv_b_type, wv_b, own::mmvq_weight_bytes(wv_b_type, kv_lora, v_head),
+                                q8, own::act_size(kv_lora, 1), heads, kv_lora, v_head, n_head, n_tok,
+                                head_of, stream);
+    }
     launch_pdl(scatter_heads_k, grid_for((long long) v_head * columns), kBlock, 0,
                s, heads, out, v_head, n_head, n_tok);
 }
@@ -1666,7 +1833,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Per-query: every query takes the chunk count and the precision of a ONE-token call, which is what
     // makes each of them that call's answer. Only the tensor-core kernel has the per-query form.
     if (pq != nullptr && (!mma || pq->n_kv == nullptr || pq->head_of == nullptr ||
-                          !own::mmvq_grouped_supported(wv_b_type, 1)))
+                          !head_proj_supported(wv_b_type)))
         throw std::invalid_argument("mla_attention: the per-query mode needs the tensor-core kernel, both "
                                     "device arrays and a grouped wv_b type (mla_per_query_supported)");
     if (pq && pq->tree_mask && !mma) throw std::invalid_argument("tree attention requires tensor cores");
@@ -1923,7 +2090,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     }
     defer_q8 = !teacher_fp32 && !pq && flash86::defer_matvec_q8(n_tok);
 #endif
-    if (!defer_q8) quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
+    if (!defer_q8 && wv_b_type != 30) quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
     const std::size_t head_stride = wv_b_type == 30 ? (std::size_t) kv_lora * v_head * 2 :
         own::mmvq_weight_bytes(wv_b_type, kv_lora, v_head);
     const std::size_t q8_col = own::act_size(kv_lora, 1);
@@ -1933,7 +2100,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         !teacher_fp32 && pq == nullptr && vq != 0 && vq <= grouped_mmq_scratch_bytes(12, kv_lora, n_head, n_tok) &&
         grouped_product_mmq(wv_b, wv_b_type, head_stride, latent, kv_lora, v_head, n_head, n_tok, head_out,
                             vsc, vq, stream);
-    if (defer_q8 && !wv_batched) quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
+    if (defer_q8 && !wv_batched && wv_b_type != 30) quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
     if (n_tok > 8) {
         static int said = 0;
         if (said++ == 0)
@@ -1946,17 +2113,17 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     } else if (wv_batched) {
         // nothing more
     } else if (pq != nullptr) {
-        per_query_heads_product(wv_b_type, wv_b, head_stride, q8, q8_col, head_out, kv_lora, v_head,
-                                 n_head, n_tok, pq->head_of, stream);
+        if (wv_b_type == 30)
+            bf16_gemv_heads(latent, wv_b, head_stride, head_out, kv_lora, v_head, n_head, n_tok, stream);
+        else
+            per_query_heads_product(wv_b_type, wv_b, head_stride, q8, q8_col, head_out, kv_lora, v_head,
+                                     n_head, n_tok, pq->head_of, stream);
     } else if (verify_heads(wv_b_type,n_tok)) {
         auto* ids=static_cast<int32_t*>(vsc);
         verify_heads_product(wv_b_type,wv_b,head_stride,q8,q8_col,head_out,kv_lora,v_head,n_head,n_tok,ids,
                              stream,"v_b");
     } else if (wv_b_type == 30) {
-        for (int h = 0; h < n_head; ++h)
-            own::bf16_gemv_cols(latent + (std::size_t) h * kv_lora * n_tok,
-                reinterpret_cast<const uint16_t*>(static_cast<const char*>(wv_b) + h * head_stride),
-                head_out + (std::size_t) h * v_head * n_tok, kv_lora, v_head, n_tok, stream);
+        bf16_gemv_heads(latent, wv_b, head_stride, head_out, kv_lora, v_head, n_head, n_tok, stream);
     } else if (own::mmvq_grouped_supported(wv_b_type, n_tok)) {
         own::mmvq_grouped(wv_b_type, wv_b, head_stride, q8, n_tok * q8_col, head_out, kv_lora,
                                      v_head, n_head, stream);
@@ -2044,7 +2211,8 @@ void mla_gate(const void* w_gate, int w_gate_type, const MatIn& cur_in, int n_em
 void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gate_type, const void* wo,
                 int wo_type, const float* post_norm, int n_embd, int attn_width, int n_tok, float rms_eps,
                 float* out, void* scratch, void* stream, const MatIn& cur_in, void* gate_join,
-                peer::Team* team, int block, bool defer_output_norm) {
+                peer::Team* team, int block, bool defer_output_norm,
+                const tundra::gpu_plugins::LoraBankGPU* lora) {
     if (attn_kqv == nullptr || cur == nullptr || w_gate == nullptr || wo == nullptr || post_norm == nullptr ||
         out == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("mla_output: a stream and non-null buffers");
@@ -2055,6 +2223,16 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
     float* gate = reinterpret_cast<float*>(p);
     p += ((std::size_t) attn_width * n_tok * sizeof(float) + 15) & ~(std::size_t) 15;
     void* q8 = static_cast<void*>(p);
+
+    bool has_gate_lora = false, has_wo_lora = false;
+#ifdef TUNDRA_WITH_LORA
+    if (lora && block >= 0) {
+        has_gate_lora = lora->has(block, tundra::core::LoraTarget::AttnGate);
+        has_wo_lora   = lora->has(block, tundra::core::LoraTarget::AttnOutput);
+    }
+#else
+    (void) lora;
+#endif
 
     // The gate is scored from the block's normed hidden, not from the attention output - the same hidden
     // mla_project read, so the same Q8 when the caller supplies one. With a fork the caller launched
@@ -2068,8 +2246,17 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
             cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteAttnGate);
         mat_apply(cur_im, w_gate_type, w_gate, gate, n_embd, attn_width, n_tok, stream, kSiteAttnGate);
     }
+#ifdef TUNDRA_WITH_LORA
+    if (has_gate_lora) {
+        const cudaError_t le = lora->apply_f32(block, tundra::core::LoraTarget::AttnGate,
+                                               cur, n_embd, gate, attn_width, n_tok,
+                                               static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("mla_output attn_gate lora: ") + cudaGetErrorString(le));
+    }
+#endif
     MatIn kqv;
-    if (own::fused_glue_enabled() && cur_in.mc == nullptr && (attn_width % 32) == 0) {
+    if (!has_wo_lora && own::fused_glue_enabled() && cur_in.mc == nullptr && (attn_width % 32) == 0) {
         own::sigmoid_gate_quantize_act(attn_kqv, gate, q8, attn_width, n_tok, stream);
         kqv = mat_staged(nullptr, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
     } else {
@@ -2085,6 +2272,15 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
             team->project(block, false, wo_type, wo, kqv.q8, out, attn_width, n_embd, n_tok, stream));
     if (!projected)
         mat_apply(kqv, wo_type, wo, out, attn_width, n_embd, n_tok, stream, kSiteWO);
+#ifdef TUNDRA_WITH_LORA
+    if (has_wo_lora) {
+        const cudaError_t le = lora->apply_f32(block, tundra::core::LoraTarget::AttnOutput,
+                                               attn_kqv, attn_width, out, n_embd, n_tok,
+                                               static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("mla_output attn_output lora: ") + cudaGetErrorString(le));
+    }
+#endif
     if (!defer_output_norm) own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
 
     const auto e = cudaGetLastError();
@@ -2126,7 +2322,8 @@ bool f32_matvec_dequant(const void* w, int type, const float* x, float* y, int n
 
 void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* w_up, int w_up_type,
                const void* w_down, int w_down_type, const float* post_norm, int n_embd, int n_ff, int n_tok,
-               float rms_eps, float* out, void* scratch, void* stream, const MatIn& x_in) {
+               float rms_eps, float* out, void* scratch, void* stream, const MatIn& x_in,
+               const tundra::gpu_plugins::LoraBankGPU* lora, int block) {
     if (x == nullptr || w_gate == nullptr || w_up == nullptr || w_down == nullptr || post_norm == nullptr ||
         out == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("dense_ffn: a stream and non-null buffers");
@@ -2139,6 +2336,17 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
     float* up = reinterpret_cast<float*>(p);
     p += ff_bytes;
     void* q8 = static_cast<void*>(p);
+
+    bool has_gate_lora = false, has_up_lora = false, has_down_lora = false;
+#ifdef TUNDRA_WITH_LORA
+    if (lora && block >= 0) {
+        has_gate_lora = lora->has(block, tundra::core::LoraTarget::FfnGate);
+        has_up_lora   = lora->has(block, tundra::core::LoraTarget::FfnUp);
+        has_down_lora = lora->has(block, tundra::core::LoraTarget::FfnDown);
+    }
+#else
+    (void) lora; (void) block;
+#endif
 
     bool f32 = f32_dense_enabled();
     if (f32) {
@@ -2161,6 +2369,22 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
             mat_apply(xi, w_up_type, w_up, up, n_embd, n_ff, n_tok, stream, kSiteFFNGU);
         }
     }
+#ifdef TUNDRA_WITH_LORA
+    if (has_gate_lora) {
+        const cudaError_t le = lora->apply_f32(block, tundra::core::LoraTarget::FfnGate,
+                                               x, n_embd, gate, n_ff, n_tok,
+                                               static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("dense_ffn ffn_gate lora: ") + cudaGetErrorString(le));
+    }
+    if (has_up_lora) {
+        const cudaError_t le = lora->apply_f32(block, tundra::core::LoraTarget::FfnUp,
+                                               x, n_embd, up, n_ff, n_tok,
+                                               static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("dense_ffn ffn_up lora: ") + cudaGetErrorString(le));
+    }
+#endif
     // Fuse SwiGLU and Q8_1 quantization for the down projection.
     if (f32) {
         launch_pdl(swiglu_plain_k, grid_for((long long) n_ff * n_tok), kBlock, 0,
@@ -2169,8 +2393,8 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
             own::quantize_act(gate, q8, n_ff, n_tok, stream);
             mat_apply(mat_staged(x_in.mc,gate,q8,n_ff,n_tok,stream),w_down_type,w_down,out,n_ff,n_embd,n_tok,stream,kSiteFFNDown);
         }
-    } else if (teacher_fp32 || mat_gemm_path(x_in.mc, n_tok, kSiteFFNDown)) {
-        // GEMM consumes FP32 SwiGLU output. The fused quantizer supplies only Q8_1.
+    } else if (has_down_lora || teacher_fp32 || mat_gemm_path(x_in.mc, n_tok, kSiteFFNDown)) {
+        // GEMM and FfnDown LoRA consume FP32 SwiGLU output. The fused quantizer supplies only Q8_1.
         launch_pdl(swiglu_plain_k, grid_for((long long) n_ff * n_tok), kBlock, 0,
                    static_cast<cudaStream_t>(stream), gate, up, (long long) n_ff * n_tok);
         const MatIn h = mat_stage(x_in.mc, gate, q8, n_ff, n_tok, stream, kSiteFFNDown);
@@ -2179,6 +2403,15 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         own::swiglu_quantize_act(gate, up, q8, n_ff, n_tok, stream);
         mat_apply(mat_staged(x_in.mc,gate,q8,n_ff,n_tok,stream),w_down_type,w_down,out,n_ff,n_embd,n_tok,stream,kSiteFFNDown);
     }
+#ifdef TUNDRA_WITH_LORA
+    if (has_down_lora) {
+        const cudaError_t le = lora->apply_f32(block, tundra::core::LoraTarget::FfnDown,
+                                               gate, n_ff, out, n_embd, n_tok,
+                                               static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("dense_ffn ffn_down lora: ") + cudaGetErrorString(le));
+    }
+#endif
     own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
 
     const auto e = cudaGetLastError();
@@ -2784,8 +3017,8 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
 #endif
         b += work;
     }
-    // Append window scratch only when this execution path is enabled.
-    if (!collect && resident_stripe_groups() > 0 && n_tok > 1) {
+    // Append window scratch only when this execution path is enabled (verify windows only: n_tok <= kWindowTokens).
+    if (!collect && resident_stripe_groups() > 0 && n_tok > 1 && n_tok <= kWindowTokens) {
         const std::size_t wn = (std::size_t) k * (std::size_t) n_tok;
         b += wn * (std::size_t) expert_dim * f;                            // the activation, one per entry
         b += own::act_size(expert_dim, (int) wn);        // and its Q8_1 image
@@ -2814,6 +3047,15 @@ void latent_moe_finish(const LatentMoeWeights& w, const float* latent, const flo
                        void* q8, MatCtx* mc, void* stream) {
     const MatIn lat = mat_stage(mc, latent, q8, expert_dim, n_tok, stream, kSiteRoutedUp);
     mat_apply(lat, w.routed_up_type, w.routed_up, out, expert_dim, n_embd, n_tok, stream, kSiteRoutedUp);
+#ifdef TUNDRA_WITH_LORA
+    if (w.lora && w.block >= 0 && w.lora->has(w.block, tundra::core::LoraTarget::FfnRoutedUp)) {
+        const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::FfnRoutedUp,
+                                                 latent, expert_dim, out, n_embd, n_tok,
+                                                 static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("latent_moe_finish routed_up lora: ") + cudaGetErrorString(le));
+    }
+#endif
     launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), out, shared, (long long) n_embd * n_tok);
     own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
@@ -2924,7 +3166,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     void* mmq_scratch = !external_parts && mmq_scratch_bytes != 0 ? take(mmq_scratch_bytes) : nullptr;
     // Append resident-window buffers in the order used by the scratch size calculation.
     const int w_entries = k * n_tok;
-    const bool size_resident_window = !external_parts && resident_stripe_groups() > 0 && n_tok > 1;
+    const bool size_resident_window = !external_parts && resident_stripe_groups() > 0 && n_tok > 1 && n_tok <= kWindowTokens;
     const bool want_resident_window = size_resident_window && w.verify_exact;
     float* w_x = nullptr; void* w_xq = nullptr;
     float* w_gate = nullptr; float* w_up = nullptr; void* w_hq = nullptr;
@@ -2986,6 +3228,20 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     local_shared = w.team && (!strata::tp::enabled() || (peer::attention_mode() & 1024)) &&
                    n_tok <= 8 && sm86::fused_window() && !teacher_fp32;
 #endif
+    bool has_sh_gate_lora = false, has_sh_up_lora = false, has_sh_down_lora = false;
+    bool has_any_sh_lora = false, has_router_lora = false;
+    bool has_routed_dn_lora = false, has_routed_up_lora = false;
+#ifdef TUNDRA_WITH_LORA
+    if (w.lora && w.block >= 0) {
+        has_sh_gate_lora   = w.lora->has(w.block, tundra::core::LoraTarget::SharedGate);
+        has_sh_up_lora     = w.lora->has(w.block, tundra::core::LoraTarget::SharedUp);
+        has_sh_down_lora   = w.lora->has(w.block, tundra::core::LoraTarget::SharedDown);
+        has_any_sh_lora    = has_sh_gate_lora || has_sh_up_lora || has_sh_down_lora;
+        has_router_lora    = w.lora->has_router(w.block);
+        has_routed_dn_lora = w.lora->has(w.block, tundra::core::LoraTarget::FfnRoutedDown);
+        has_routed_up_lora = w.lora->has(w.block, tundra::core::LoraTarget::FfnRoutedUp);
+    }
+#endif
     // Compute the unclamped shared expert from the original hidden state.
     const auto shared_expert = [&](void* st, void* branch_q8) {
         if (!local_shared && w.team && !teacher_fp32 && w.team->ffn(w.block,cur,cur_im.q8,n_tok,shexp,st)) return;
@@ -2997,8 +3253,24 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             mat_apply(cur_im, w.gate_shexp_type, w.gate_shexp, sh_gate, n_embd, expert_ff, n_tok, st, kSiteShexpGU);
             mat_apply(cur_im, w.up_shexp_type, w.up_shexp, sh_up, n_embd, expert_ff, n_tok, st, kSiteShexpGU);
         }
-        // Produce FP32 SwiGLU output for GEMM and Q8_1 output for matvec.
-        if (teacher_fp32 || mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn)) {
+#ifdef TUNDRA_WITH_LORA
+        if (has_sh_gate_lora) {
+            const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::SharedGate,
+                                                     cur, n_embd, sh_gate, expert_ff, n_tok,
+                                                     static_cast<cudaStream_t>(st));
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("latent_moe shared_gate lora: ") + cudaGetErrorString(le));
+        }
+        if (has_sh_up_lora) {
+            const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::SharedUp,
+                                                     cur, n_embd, sh_up, expert_ff, n_tok,
+                                                     static_cast<cudaStream_t>(st));
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("latent_moe shared_up lora: ") + cudaGetErrorString(le));
+        }
+#endif
+        // Produce FP32 SwiGLU output for GEMM and SharedDown LoRA, and Q8_1 output for matvec.
+        if (has_sh_down_lora || teacher_fp32 || mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn)) {
             launch_pdl(swiglu_plain_k, grid_for((long long) expert_ff * n_tok), kBlock, 0,
                        static_cast<cudaStream_t>(st), sh_gate, sh_up, (long long) expert_ff * n_tok);
             const MatIn h = mat_stage(cur_im.mc, sh_gate, branch_q8, expert_ff, n_tok, st, kSiteShexpDn);
@@ -3010,13 +3282,22 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                 mat_apply(mat_staged(cur_im.mc,sh_gate,branch_q8,expert_ff,n_tok,st),w.down_shexp_type,
                           w.down_shexp,shexp,expert_ff,n_embd,n_tok,st,kSiteShexpDn);
         }
+#ifdef TUNDRA_WITH_LORA
+        if (has_sh_down_lora) {
+            const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::SharedDown,
+                                                     sh_gate, expert_ff, shexp, n_embd, n_tok,
+                                                     static_cast<cudaStream_t>(st));
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("latent_moe shared_down lora: ") + cudaGetErrorString(le));
+        }
+#endif
     };
 
     // Fork only when the caller supplies a separate Q8 copy of cur. The routed path
     // overwrites the fallback buffer while the shared stream would still be reading it.
     // Run the shared expert on exactly one branch to avoid adding its output twice.
     static const char* shared_stream_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM");
-    const bool fork_shared = asynchronous && cur_in.q8 != nullptr && shared_stream_flag &&
+    const bool fork_shared = !has_any_sh_lora && asynchronous && cur_in.q8 != nullptr && shared_stream_flag &&
         std::atoi(shared_stream_flag) != 0 && w.async_group->shared_stream &&
         w.async_group->shared_fork_event && w.async_group->shared_join_event && w.async_group->shared_q8;
     static const char* early_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_SHARED_EARLY");
@@ -3026,7 +3307,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Keep GEMM on its bound stream when processing prompt chunks.
     ShexpStream* fork = nullptr;
-    if ((!w.team || local_shared) && !asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
+    if (!has_any_sh_lora && (!w.team || local_shared) && !asynchronous && shexp_stream_on() &&
+        cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
         fork = shexp_stream();
     const auto launch_shared = [&] {
         if (!fork || w.collect) return;
@@ -3049,7 +3331,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         throw std::runtime_error("latent_moe: invalid device-epoch descriptor");
     bool slots_mapped = false;
     auto* router = w.hooks ? w.hooks->router : nullptr;
-    const bool use_fused_router = !router && own::fused_router_enabled() && w.router_fused_scratch != nullptr &&
+    const bool use_fused_router = !has_router_lora && !router && own::fused_router_enabled() &&
+                                  w.router_fused_scratch != nullptr &&
                                   cur_im.mc == nullptr && n_tok >= 1 && n_tok <= 8 &&
                                   own::router_sigmoid_supported(n_expert, k);
     if (profile::active) profile::start("router", stream, 2. * n_embd * n_tok * n_expert,
@@ -3067,6 +3350,15 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
         launch_pdl(f32_matvec_k, (unsigned) (n_expert * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
                    w.gate_inp, cur, logits, n_embd, n_expert, n_tok);
+#ifdef TUNDRA_WITH_LORA
+        if (has_router_lora) {
+            const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::MoeRouter,
+                                                     cur, n_embd, logits, n_expert, n_tok,
+                                                     static_cast<cudaStream_t>(stream));
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("latent_moe router lora: ") + cudaGetErrorString(le));
+        }
+#endif
         if (!router || !router->select(w.block, logits, n_tok, n_expert, k, ids, rw, stream))
             own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
     }
@@ -3111,6 +3403,15 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     capture_probe(stream, "latent_moe entry (router + gate_inp)");
     mat_apply(cur_im, w.routed_down_type, w.routed_down, routed_in, n_embd, expert_dim, n_tok, stream,
               kSiteRoutedDn);
+#ifdef TUNDRA_WITH_LORA
+    if (has_routed_dn_lora) {
+        const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::FfnRoutedDown,
+                                                 cur, n_embd, routed_in, expert_dim, n_tok,
+                                                 static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("latent_moe routed_down lora: ") + cudaGetErrorString(le));
+    }
+#endif
     capture_probe(stream, "routed_down");
 
     if (w.collect) {
@@ -3694,6 +3995,15 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     const MatIn lat = mat_stage(cur_in.mc, latent, q8, expert_dim, n_tok, stream, kSiteRoutedUp);
     capture_probe(stream, "the expert path (loop or stripes) + combine");
     mat_apply(lat, w.routed_up_type, w.routed_up, out, expert_dim, n_embd, n_tok, stream, kSiteRoutedUp);
+#ifdef TUNDRA_WITH_LORA
+    if (has_routed_up_lora) {
+        const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::FfnRoutedUp,
+                                                 latent, expert_dim, out, n_embd, n_tok,
+                                                 static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("latent_moe routed_up lora: ") + cudaGetErrorString(le));
+    }
+#endif
     capture_probe(stream, "routed_up");
 
     // Start the shared expert here if it was not already dispatched to its own stream.

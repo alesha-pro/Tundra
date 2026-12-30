@@ -15,6 +15,9 @@
 #include "session.hpp"
 #include "request.hpp"
 #include "kv_policy.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 #include <iostream>
 #include <cstring>
 #include <algorithm>
@@ -564,6 +567,56 @@ struct Mesh {
 struct InvalidArgExit2 : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+static vector<tundra::core::LoraArgSpec> resolve_glimmer_lora_specs(
+    const vector<tundra::core::LoraArgSpec>& cli_specs) {
+    if(!cli_specs.empty())return cli_specs;
+    const char* env_val=getenv("TUNDRA_LORA");
+    const char* env_name="TUNDRA_LORA";
+    if(!env_val){
+        env_val=getenv("STRATA_LORA");
+        env_name="STRATA_LORA";
+    }
+    vector<tundra::core::LoraArgSpec> out;
+    if(env_val){
+        string err;
+        if(!tundra::core::parse_lora_env_list(env_val,out,err))
+            throw InvalidArgExit2(string(env_name)+": "+err);
+    }
+    return out;
+}
+static vector<tundra::core::LoraAdapter> load_glimmer_sm86_lora_adapters(
+    const vector<tundra::core::LoraArgSpec>& specs, size_t& out_active_vram_bytes) {
+    out_active_vram_bytes=0;
+    if(specs.empty())return {};
+#ifndef TUNDRA_WITH_LORA
+    throw InvalidArgExit2("--lora requires a CUDA build with TUNDRA_WITH_LORA enabled");
+#else
+    const auto schema=tundra::core::make_glimmer_lora_schema(52,H,I,32,2,128,V);
+    vector<tundra::core::LoraAdapter> loaded;
+    loaded.reserve(specs.size());
+    uint32_t max_rank=0;
+    for(const auto& sp:specs){
+        tundra::core::LoraAdapter ad;
+        string err;
+        if(!tundra::core::load_lora_gguf(sp.path,schema,sp.scale,ad,err))
+            throw InvalidArgExit2("--lora "+sp.path+": "+err);
+        if(!ad.zero_impact()){
+            tundra::core::permute_glimmer_sm86_rope_lora_b(ad,128);
+            for(const auto& p:ad.pairs){
+                out_active_vram_bytes+=p.a_bytes.size()+p.b_bytes.size();
+                if(p.rank>max_rank)max_rank=p.rank;
+            }
+        }
+        loaded.push_back(std::move(ad));
+    }
+    if(max_rank>0)out_active_vram_bytes+=size_t(512)*size_t(max_rank)*sizeof(float);
+    return loaded;
+#endif
+}
+static bool has_active_glimmer_lora(const vector<tundra::core::LoraAdapter>& loaded) noexcept {
+    for(const auto& ad:loaded)if(!ad.zero_impact())return true;
+    return false;
+}
 static t::KvFormat to_target_kv_format(KvChoice c) noexcept {
     switch (c) {
         case KvChoice::Fp16: return t::KvFormat::Fp16;
@@ -670,6 +723,9 @@ struct Rank: t::Linear {
     size_t size;
     size_t compute_scratch_bytes=0;
     void *scratch;
+#ifdef TUNDRA_WITH_LORA
+    const tundra::gpu_plugins::LoraBankGPU *lora_bank=nullptr;
+#endif
     std::unique_ptr<t::Engine> engine;
     std::unique_ptr<Graph> pre,early,tail,decode;
     void use(){CU(cudaSetDevice(device));}
@@ -1012,6 +1068,7 @@ struct Rank: t::Linear {
             return;
         }
         if(op==t::Op::head&&head_rows)m=head_rows;
+        const int m_true=m;
         l::Job j;j.m=m;
         if(mode==int8||(mode==mixed&&(!row||(cfg.wide_a8&&m>128))))j.a={z.z.a,z.z.scale,z.z.sum};
         else{
@@ -1030,22 +1087,39 @@ struct Rank: t::Linear {
                 j.m=m=16;
             }
             mark("head");j.w[0]=head;j.base_id=id*head.l.n;
+            bool head_lora=false;
+#ifdef TUNDRA_WITH_LORA
+            head_lora=(lora_bank!=nullptr&&lora_bank->has_head());
+            const uint16_t* head_x_bf16=reinterpret_cast<const uint16_t*>(z.x+size_t(head_base_offset)*H);
+#endif
             if(gpu_gumbel){
                 j.out=logits;j.head=l::Head::none;
                 run(j,st);
+#ifdef TUNDRA_WITH_LORA
+                if(head_lora){
+                    CU(lora_bank->apply_bf16(-1,tundra::core::LoraTarget::LmHead,
+                                             head_x_bf16,H,logits,head.l.n,m,st));
+                }
+#endif
                 gumbel_sample_stage1<<<dim3(m,16),256,0,st>>>(
                     logits,gumbel_partials,head.l.n,j.base_id,
                     w.state,head_base_offset,active_head_tree,d_gumbel);
                 gumbel_sample_merge<<<m,32,0,st>>>(gumbel_partials,hits);
                 if(collect_logits)softcap<<<(m*head.l.n+255)/256,256,0,st>>>(logits,m*head.l.n);
-            }else if(m>=3){
+            }else if(m>=3&&!head_lora){
                 if(teacher||save||(collect_logits&&head_rows))j.out=logits;
                 j.head=l::Head::greedy;j.top=reinterpret_cast<l::Hit*>(hits);
                 run(j,st);
             }else{
                 j.out=logits;run(j,st);
+#ifdef TUNDRA_WITH_LORA
+                if(head_lora){
+                    CU(lora_bank->apply_bf16(-1,tundra::core::LoraTarget::LmHead,
+                                             head_x_bf16,H,logits,head.l.n,m,st));
+                }
+#endif
                 greedy<<<m,1024,0,st>>>(logits,hits,head.l.n,j.base_id);
-                if(collect_logits)softcap<<<(m*head.l.n+255)/256,256,0,st>>>(logits,m*head.l.n);
+                if(teacher||save||collect_logits)softcap<<<(m*head.l.n+255)/256,256,0,st>>>(logits,m*head.l.n);
             }
             if(n>1){mark("comm");c::merge(full,hits,hits,false,st);}
             mark("commit");
@@ -1070,7 +1144,20 @@ struct Rank: t::Linear {
                 CU(cudaMemsetAsync(z.x+m*width,0,(16-m)*width*sizeof(B),st));
                 j.m=16;
             }
-            if(n==1||(op==t::Op::o&&na==1)){j.rounded=z.branch;run(j,st);}
+            if(n==1||(op==t::Op::o&&na==1)){
+                j.rounded=z.branch;run(j,st);
+#ifdef TUNDRA_WITH_LORA
+                if(lora_bank&&lora_bank->active()){
+                    const auto tgt=(op==t::Op::o)?tundra::core::LoraTarget::AttnOutput
+                                                 :tundra::core::LoraTarget::FfnDown;
+                    if(lora_bank->has(i,tgt)){
+                        CU(lora_bank->apply_bf16_to_bf16(
+                            i,tgt,reinterpret_cast<const uint16_t*>(z.x),width,
+                            reinterpret_cast<uint16_t*>(z.branch),H,m_true,st));
+                    }
+                }
+#endif
+            }
             else{
                 j.out=tmp;run(j,st);
                 // The down branch must restore the x/g swap before sum_norm.
@@ -1095,6 +1182,19 @@ struct Rank: t::Linear {
                 j.rounded=concat;run(j,st);
                 unpack<<<dim3((a.q.l.n+a.k.l.n)/128,m),256,0,st>>>(concat,z.q,z.k,z.v,z.gate,a.q.l.n,a.k.l.n);
             }
+#ifdef TUNDRA_WITH_LORA
+            if(lora_bank&&lora_bank->active()){
+                const auto* x_bf16=reinterpret_cast<const uint16_t*>(z.x);
+                if(lora_bank->has(i,tundra::core::LoraTarget::AttnQ))
+                    CU(lora_bank->apply_bf16_to_bf16(i,tundra::core::LoraTarget::AttnQ,x_bf16,H,reinterpret_cast<uint16_t*>(z.q),a.q.l.n,m_true,st));
+                if(lora_bank->has(i,tundra::core::LoraTarget::AttnK))
+                    CU(lora_bank->apply_bf16_to_bf16(i,tundra::core::LoraTarget::AttnK,x_bf16,H,reinterpret_cast<uint16_t*>(z.k),a.k.l.n,m_true,st));
+                if(lora_bank->has(i,tundra::core::LoraTarget::AttnV))
+                    CU(lora_bank->apply_bf16_to_bf16(i,tundra::core::LoraTarget::AttnV,x_bf16,H,reinterpret_cast<uint16_t*>(z.v),a.v.l.n,m_true,st));
+                if(lora_bank->has(i,tundra::core::LoraTarget::AttnGate))
+                    CU(lora_bank->apply_bf16_to_bf16(i,tundra::core::LoraTarget::AttnGate,x_bf16,H,reinterpret_cast<uint16_t*>(z.gate),a.gate.l.n,m_true,st));
+            }
+#endif
         }else if(cfg.fused&&m>=3){
             j.count=2;j.w[0]=a.g;j.w[1]=a.u;j.rounded=z.g;
             j.swiglu=true;j.single_silu=env("GLIMMER_SINGLE_SILU",1);
@@ -1104,11 +1204,20 @@ struct Rank: t::Linear {
             if(a.g.l.ggml){
                 j.direct[0]=z.g;j.direct[1]=z.up;
                 run(j,st);
-                return;
+            }else{
+                j.rounded=concat;
+                run(j,st);
+                unpack<<<dim3(a.g.l.n/128,m),256,0,st>>>(concat,z.g,nullptr,nullptr,z.up,a.g.l.n,0);
             }
-            j.rounded=concat;
-            run(j,st);
-            unpack<<<dim3(a.g.l.n/128,m),256,0,st>>>(concat,z.g,nullptr,nullptr,z.up,a.g.l.n,0);
+#ifdef TUNDRA_WITH_LORA
+            if(lora_bank&&lora_bank->active()){
+                const auto* x_bf16=reinterpret_cast<const uint16_t*>(z.x);
+                if(lora_bank->has(i,tundra::core::LoraTarget::FfnGate))
+                    CU(lora_bank->apply_bf16_to_bf16(i,tundra::core::LoraTarget::FfnGate,x_bf16,H,reinterpret_cast<uint16_t*>(z.g),a.g.l.n,m_true,st));
+                if(lora_bank->has(i,tundra::core::LoraTarget::FfnUp))
+                    CU(lora_bank->apply_bf16_to_bf16(i,tundra::core::LoraTarget::FfnUp,x_bf16,H,reinterpret_cast<uint16_t*>(z.up),a.u.l.n,m_true,st));
+            }
+#endif
         }
     }
     static cudaError_t project_pair(void* u,const d::Layer& layer,d::Scratch* b,bool qkv,cudaStream_t st){
@@ -1327,11 +1436,30 @@ struct Session final : TokenStream {
     Mesh mesh;
     Control control_cfg;
     vector<std::unique_ptr<Rank>> ranks;
+#ifdef TUNDRA_WITH_LORA
+    tundra::gpu_plugins::LoraBankGPU lora_bank;
+#endif
     Session(int n,int attention,const Weights& wt,const Weights& dr,int cap,const Control& control,
             const vector<int>& devices={},KvChoice requested_kv=KvChoice::Auto,
-            DraftTreeMode tree_mode=kDefaultDraftTreeMode)
+            DraftTreeMode tree_mode=kDefaultDraftTreeMode,
+            const vector<tundra::core::LoraAdapter>& loaded_loras={})
         :mesh(n,attention,devices),control_cfg(control){
+        const bool active_lora=has_active_glimmer_lora(loaded_loras);
+        if(active_lora&&(n>1||attention>1))
+            throw InvalidArgExit2("Muse-Glimmer --lora is not supported with multi-GPU tensor parallelism (TP > 1) in Phase 2A");
         for(int r=0;r<n;r++)ranks.emplace_back(std::make_unique<Rank>(mesh,r,wt,dr,cap,control,requested_kv,tree_mode));
+#ifdef TUNDRA_WITH_LORA
+        if(active_lora){
+            ranks[0]->use();
+            if(ranks[0]->sim)
+                throw InvalidArgExit2("Muse-Glimmer --lora is not supported with GLIMMER_SIM_TP");
+            string lerr;
+            if(!lora_bank.init(loaded_loras,52,lerr))
+                throw InvalidArgExit2("LoRA GPU init failed: "+lerr);
+            ranks[0]->lora_bank=&lora_bank;
+            ranks[0]->cfg.fused=false;
+        }
+#endif
     }
     template<class F> void each(F fn){
         if(mesh.nr==1){ranks[0]->use();fn(*ranks[0]);return;}
@@ -1602,8 +1730,15 @@ struct Session final : TokenStream {
         tundra::core::ReasoningGate local_gate;
         tundra::core::ReasoningGate& gate=first_out?stream_gate:local_gate;
         configure_gate(gate,options,test.tokens,test.ids,p);
-        const uint64_t req_cvec_key=control_cfg.additive?gate.cache_key(control_cfg.digest)
-                                                        :(control_cfg.directions.empty()?0ULL:1ULL);
+        uint64_t req_cvec_key=control_cfg.additive?gate.cache_key(control_cfg.digest)
+                                                  :(control_cfg.directions.empty()?0ULL:1ULL);
+#ifdef TUNDRA_WITH_LORA
+        if(lora_bank.active()){
+            const uint64_t ld=lora_bank.digest();
+            req_cvec_key^=ld+0x9e3779b97f4a7c15ULL+(req_cvec_key<<6)+(req_cvec_key>>2);
+            if(req_cvec_key==0ULL)req_cvec_key=ld|1ULL;
+        }
+#endif
         int cached=0;
         if(resident&&options->reuse&&previous_cvec_key==req_cvec_key){
             int limit=std::min(previous.size(),test.ids.size()-1);
@@ -2007,7 +2142,8 @@ static size_t rank_weight_bytes(const Weights& wt,const Weights& dr,int id,int n
 // Pick the best global KV and prefill width that keep the heaviest rank of every
 // requested topology below 96% of the budget.
 KvChoice fit_memory(const Weights& wt,const Weights& dr,int devices,int& capacity,const vector<Case>& tests,double budget,
-                    bool allow_step_down=false,KvChoice requested_kv=KvChoice::Auto,bool gguf_tiles=true){
+                    bool allow_step_down=false,KvChoice requested_kv=KvChoice::Auto,bool gguf_tiles=true,
+                    size_t extra_rank_bytes=0){
     vector<std::pair<int,int>> topos;
     auto push_topo=[&](int nr,int na){
         for(const auto& p:topos)if(p.first==nr&&p.second==na)return;
@@ -2052,7 +2188,7 @@ KvChoice fit_memory(const Weights& wt,const Weights& dr,int devices,int& capacit
         }
         FitMemoryInput in;
         in.budget_mib=budget;
-        in.rank_weights_bytes=double(max_rank_w);
+        in.rank_weights_bytes=double(max_rank_w+extra_rank_bytes);
         in.devices=nr;
         in.attention_tp=na;
         in.requested_capacity=capacity;
@@ -2078,11 +2214,16 @@ KvChoice fit_memory(const Weights& wt,const Weights& dr,int devices,int& capacit
 #endif
 std::unique_ptr<glimmer::TokenStream> glimmer::open_stream(const string& model,const string& draft,
         const vector<int>& devices,int attention,const Control& control,void* user,ResidualHook residual,
-        int capacity){
+        int capacity,const vector<tundra::core::LoraArgSpec>& lora_specs){
     const int n=int(devices.size());
     require((n==1||n==2||n==4)&&(attention==1||attention==2||attention==4)&&attention<=n,"bad rank group");
     require(!getenv("GLIMMER_TEACHER")&&!getenv("GLIMMER_AUDIT")&&!getenv("GLIMMER_PP_SAVE")
             &&!env("GLIMMER_REPLAY_ACCEPTANCE",0),"disable diagnostics for modular sessions");
+    const auto resolved_loras=resolve_glimmer_lora_specs(lora_specs);
+    size_t lora_vram_bytes=0;
+    const auto loaded_loras=load_glimmer_sm86_lora_adapters(resolved_loras,lora_vram_bytes);
+    if(has_active_glimmer_lora(loaded_loras)&&(n>1||attention>1))
+        throw InvalidArgExit2("Muse-Glimmer --lora is not supported with multi-GPU tensor parallelism (TP > 1) in Phase 2A");
     auto kv_res=resolve_kv_choice(nullptr,getenv("TUNDRA_KV_TYPE"),getenv("STRATA_KV_TYPE"),getenv("GLIMMER_KV"));
     require(kv_res.ok,"invalid "+kv_res.source+" value '"+kv_res.bad_value+"'; supported: "+string(kKvSupportedList));
     DraftTreeMode tree_mode=kDefaultDraftTreeMode;
@@ -2091,7 +2232,7 @@ std::unique_ptr<glimmer::TokenStream> glimmer::open_stream(const string& model,c
     Weights wt(model,false);
     Weights dr=draft.empty()?Weights{}:Weights(draft,true);
     int cap=capacity>0?std::min(capacity,262144):262144;
-    auto session=std::make_unique<Session>(n,attention,wt,dr,cap,control,devices,kv_res.choice,tree_mode);
+    auto session=std::make_unique<Session>(n,attention,wt,dr,cap,control,devices,kv_res.choice,tree_mode,loaded_loras);
     for(auto& rank:session->ranks){rank->cfg.user=user;rank->cfg.residual=residual;}
     return session;
 }
@@ -2113,6 +2254,8 @@ int glimmer::runner_main(int argc,char** argv){
         bool deadline_explicit=(getenv("GLIMMER_CVEC_DEADLINE")!=nullptr);
         string gguf_path,draft_path,cli_kv,cli_kv_flag="--kv-type";
         bool has_cli_kv=false;
+        vector<tundra::core::LoraArgSpec> cli_loras;
+        bool has_cli_lora=false;
         DraftTreeMode draft_tree_mode=kDefaultDraftTreeMode;
         bool has_cli_draft_tree=false;
         double cli_temperature=0.0;
@@ -2216,6 +2359,15 @@ int glimmer::runner_main(int argc,char** argv){
                     capacity=value;
                     explicit_capacity=true;
                 }
+            }else if(key=="--lora"||key.rfind("--lora=",0)==0){
+                const string raw=(key=="--lora")?((++i<argc)?string(argv[i]):string{}):key.substr(7);
+                if(raw.empty())throw InvalidArgExit2("missing --lora value");
+                tundra::core::LoraArgSpec spec;
+                string lerr;
+                if(!tundra::core::parse_lora_arg(raw,spec,lerr))
+                    throw InvalidArgExit2("--lora: "+lerr);
+                cli_loras.push_back(std::move(spec));
+                has_cli_lora=true;
             }else if(key=="--cvec"||key=="--cvec-scale"||key=="--cvec-layers"||
                      key=="--cvec-start"||key=="--cvec-gate"||key=="--cvec-deadline"){
                 if(++i>=argc || !*argv[i])throw InvalidArgExit2("missing "+key+" value");
@@ -2254,9 +2406,13 @@ int glimmer::runner_main(int argc,char** argv){
             cerr<<"strata-glimmer-sm86 MODEL_ROOT PLAN.txt | MODEL_ROOT 1|2|4|hybrid serial|graph|eager a8|mix|qad|a16 fp32|bf16 TOKENS IDS.json\n"
                 <<"strata-glimmer-sm86 MODEL_ROOT --serve-stdio [--gpus 1|2|4] [--capacity N]\n"
                 <<"GGUF: --gguf FILE [--draft-gguf FILE | --no-draft] [--draft-tree pastree|chain] [--max-ctx N] [--kv-type|--kv auto|fp16|bf16|fp8|q8|q4] [--vram-budget 12G] [--ubatch 16|64|128|256|512]\n"
-                <<"Options: [--temperature T] [--seed S] [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST] [--cvec-start N] [--cvec-gate think|always] [--cvec-deadline N]\n";
+                <<"Options: [--temperature T] [--seed S] [--lora FILE.gguf[:SCALE]] [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST] [--cvec-start N] [--cvec-gate think|always] [--cvec-deadline N]\n";
             return 2;
         }
+        const auto resolved_loras=has_cli_lora?cli_loras:resolve_glimmer_lora_specs({});
+        size_t lora_vram_bytes=0;
+        const auto loaded_loras=load_glimmer_sm86_lora_adapters(resolved_loras,lora_vram_bytes);
+        const bool active_lora=has_active_glimmer_lora(loaded_loras);
         vector<Case> tests;int cap=32;
         if(serve){
             require(devices==1||devices==2||devices==4,"invalid device count");
@@ -2280,10 +2436,14 @@ int glimmer::runner_main(int argc,char** argv){
         for(auto& t:tests){
             if(no_draft)t.mode="serial";
             if(explicit_devices)t.topology=std::to_string(devices);
+            if(active_lora&&t.topology!="1")
+                throw InvalidArgExit2("Muse-Glimmer --lora is not supported with multi-GPU tensor parallelism (TP > 1) in Phase 2A");
             t.temperature=cli_temperature;
             t.seed=cli_seed;
             t.load();cap=std::max(cap,int(t.ids.size())+t.tokens+16);
         }
+        if(serve&&active_lora&&devices>1)
+            throw InvalidArgExit2("Muse-Glimmer --lora is not supported with multi-GPU tensor parallelism (TP > 1) in Phase 2A");
         double started=now();
         bool need_draft=(serve&&!no_draft)||std::any_of(tests.begin(),tests.end(),[](const Case& t){
             return t.mode!="serial"&&!getenv("GLIMMER_TEACHER");
@@ -2300,11 +2460,11 @@ int glimmer::runner_main(int argc,char** argv){
         if(budget>0||auto_fit||explicit_auto){
             int& target_cap=serve?capacity:cap;
             active_kv=fit_memory(wt,dr,serve?devices:0,target_cap,tests,budget,
-                                 serve&&!explicit_capacity,active_kv,is_gguf);
+                                 serve&&!explicit_capacity,active_kv,is_gguf,lora_vram_bytes);
         }
 #endif
         if(serve){
-            Session session(devices,devices,wt,dr,capacity,control,{},active_kv,draft_tree_mode);
+            Session session(devices,devices,wt,dr,capacity,control,{},active_kv,draft_tree_mode,loaded_loras);
             const auto& r0=*session.ranks[0];
             const int kv_mib=int(double(r0.kv_bytes)/1048576.0+0.5);
             const int scratch_mib=int(double(r0.compute_scratch_bytes)/1048576.0+0.5);
@@ -2353,7 +2513,7 @@ int glimmer::runner_main(int argc,char** argv){
                 active.reset();double load=now();
                 bool hybrid=t.topology=="hybrid";
                 const int n=hybrid?4:std::stoi(t.topology);
-                active=std::make_unique<Session>(n,hybrid?2:n,wt,dr,cap,control,vector<int>{},active_kv,draft_tree_mode);
+                active=std::make_unique<Session>(n,hybrid?2:n,wt,dr,cap,control,vector<int>{},active_kv,draft_tree_mode,loaded_loras);
                 cerr<<"load "<<now()-load<<" s\n";prev=t.topology;
             }
             if(env("GLIMMER_PP_BENCH",0)){bench_wide(*active->ranks[0]);return 0;}

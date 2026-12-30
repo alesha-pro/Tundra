@@ -1,10 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <unordered_map>
 #include <set>
 #include <string>
 #include <vector>
 
+namespace tundra::comm { struct Projection; }
 namespace strata::core {
 class WeightTable;
 struct WeightRef;
@@ -23,7 +26,8 @@ public:
     /// With layer_hi >= 0, only the `blk.<l>.` matrices with layer_lo <= l < layer_hi are uploaded (a layer
     /// split's stage holds its own layers' projections, not the whole model's); the others keep data == nullptr.
     bool load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
-              bool include_ple_key = false, int64_t layer_lo = 0, int64_t layer_hi = -1);
+              bool include_ple_key = false, int64_t layer_lo = 0, int64_t layer_hi = -1, bool mixed_pair = false);
+    bool project(const void* weights, const void* x, float* output, int count, void* stream) const;
     /// Frees the uploaded matrices and the scratch, so `load` can run again.  The WeightRefs that pointed at them
     /// must not be used afterwards (the caller reloads their table too).
     void release();
@@ -70,6 +74,7 @@ public:
     size_t tensor_count() const { return tensor_count_; }
 
 private:
+    std::unordered_map<const void*, std::shared_ptr<tundra::comm::Projection>> projections_;
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with STRATA_Q8_PACKED=1
     std::vector<const void*> hc_soa_keys_;   // HC Q8_0 pointers repacked in-place with STRATA_HC_SOA128=1

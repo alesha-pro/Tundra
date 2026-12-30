@@ -1630,6 +1630,7 @@ void print_usage() {
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--cvec PATH] [--cvec-scale F] [--cvec-layers A:B]\n"
               << "                 [--cvec-start N] [--cvec-gate think|always] [--cvec-deadline N]\n"
+              << "                 [--lora PATH[:SCALE]]\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1661,6 +1662,7 @@ int main(int argc, char** argv) {
         GlimmerEngineOptions opts;
         opts.max_context = 262144;
         bool kv_cli_set = false;
+        bool lora_cli_set = false;
         int max_tokens = 128;
         std::string ids_arg;
         SampleOptions cli_opts;
@@ -1880,6 +1882,25 @@ int main(int argc, char** argv) {
                 }
                 opts.cvec_deadline = iv;
                 opts.cvec_deadline_explicit = true;
+            } else if (a == "--lora" || a.rfind("--lora=", 0) == 0) {
+                std::string raw;
+                if (a == "--lora") {
+                    if (i + 1 >= argc) {
+                        std::cerr << "Missing --lora value\n";
+                        return 2;
+                    }
+                    raw = argv[++i];
+                } else {
+                    raw = a.substr(7);
+                }
+                tundra::core::LoraArgSpec spec;
+                std::string lerr;
+                if (!tundra::core::parse_lora_arg(raw, spec, lerr)) {
+                    std::cerr << "Invalid --lora value: " << lerr << "\n";
+                    return 2;
+                }
+                opts.lora_adapters.push_back(std::move(spec));
+                lora_cli_set = true;
             } else if (a == "--max-tokens" && i + 1 < argc) {
                 max_tokens = std::stoi(argv[++i]);
             } else if (a == "--temp" && i + 1 < argc) {
@@ -1934,6 +1955,28 @@ int main(int argc, char** argv) {
                 }
                 break;
             }
+        }
+
+        if (!info_mode && !lora_cli_set) {
+            const char* env_val = std::getenv("TUNDRA_LORA");
+            const char* env_name = "TUNDRA_LORA";
+            if (!env_val) {
+                env_val = std::getenv("STRATA_LORA");
+                env_name = "STRATA_LORA";
+            }
+            if (env_val) {
+                std::string lerr;
+                if (!tundra::core::parse_lora_env_list(env_val, opts.lora_adapters, lerr)) {
+                    std::cerr << "Invalid " << env_name << " value: " << lerr << "\n";
+                    return 2;
+                }
+            }
+        }
+        if (!info_mode && !opts.lora_adapters.empty()) {
+#ifndef TUNDRA_WITH_LORA
+            std::cerr << "FAIL --lora requires a CUDA build with TUNDRA_WITH_LORA enabled\n";
+            return 2;
+#endif
         }
 
         if (info_mode) {

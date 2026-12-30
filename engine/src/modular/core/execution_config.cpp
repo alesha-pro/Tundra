@@ -204,6 +204,19 @@ std::vector<std::string> validate(const ExecutionConfig& config, bool check_file
         if (check_files && !file_exists(to_path(vec.path)))
             errors.push_back("--cvec: file not found: " + vec.path);
     }
+    for (const LoraSpec& item : config.lora_adapters) {
+        if (item.path.empty()) {
+            errors.push_back("--lora: a file is expected");
+            continue;
+        }
+        if (item.path.find(';') != std::string::npos) {
+            errors.push_back("--lora " + item.path + ": a LoRA path cannot contain ';'");
+            continue;
+        }
+        if (!std::isfinite(item.scale))
+            errors.push_back("--lora " + item.path + ": the scale must be a finite number");
+        check_gguf(errors, "--lora", item.path, check_files);
+    }
     check_gguf(errors, "--expert-predictor", config.expert_predictor_path, check_files);
     check_gguf(errors, "--looped-adapter", config.looped_adapter_path, check_files);
     if (!config.router_plugin_spec.empty() && !valid_router_plugin(config.router_plugin_spec))

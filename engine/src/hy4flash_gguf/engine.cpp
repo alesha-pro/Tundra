@@ -576,6 +576,22 @@ int run(int argc, char** argv) {
 
 namespace {
 int run_impl(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--") == 0) break;
+        if (std::strcmp(argv[i], "--lora") == 0 || std::strncmp(argv[i], "--lora=", 7) == 0) {
+            std::fprintf(stderr, "hy4_flash: legacy --pack mode does not support --lora; use direct GGUF (--hy41-direct)\n");
+            return 2;
+        }
+    }
+    for (const char* var : {"TUNDRA_LORA", "STRATA_LORA"}) {
+        if (const char* v = std::getenv(var); v != nullptr) {
+            while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+            if (*v != '\0') {
+                std::fprintf(stderr, "hy4_flash: legacy --pack mode does not support %s; use direct GGUF (--hy41-direct)\n", var);
+                return 2;
+            }
+        }
+    }
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");

@@ -8,6 +8,7 @@
 #include <cstdint>
 
 /// Gated MLA uses 192 unrotated and 64 rotary channels per query head.
+namespace tundra::gpu_plugins { class LoraBankGPU; }
 namespace strata::hy41_flash {
 
 namespace peer { class Team; }
@@ -55,7 +56,8 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
                  const int32_t* positions, float rms_eps, float rope_base, void* scratch, MlaProjected& out,
                  const MatIn& cur_in,
                  void* stream, ImageRope image = {}, KvCache* cache = nullptr, int layer = -1,
-                 const int32_t* append_at = nullptr, void* absorb_q8 = nullptr);
+                 const int32_t* append_at = nullptr, void* absorb_q8 = nullptr,
+                 const tundra::gpu_plugins::LoraBankGPU* lora = nullptr);
 
 /// Absorb the per-head key projection into the query before scoring compressed keys.
 struct MlaPerQuery {
@@ -139,7 +141,8 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
                 int wo_type, const float* post_norm, int n_embd, int attn_width, int n_tok, float rms_eps,
                 float* out, void* scratch, void* stream, const MatIn& cur_in = {},
                 void* gate_join = nullptr, peer::Team* team = nullptr, int block = 0,
-                bool defer_output_norm = false);
+                bool defer_output_norm = false,
+                const tundra::gpu_plugins::LoraBankGPU* lora = nullptr);
 
 /// Write the attention gate into the gate region of mla_output scratch.
 void mla_gate(const void* w_gate, int w_gate_type, const MatIn& cur_in, int n_embd, int attn_width,
@@ -156,7 +159,8 @@ bool f32_matvec_dequant(const void* w, int type, const float* x, float* y, int n
 /// shared expert read, so the block quantises its hidden state once rather than once per consumer.
 void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* w_up, int w_up_type,
                const void* w_down, int w_down_type, const float* post_norm, int n_embd, int n_ff, int n_tok,
-               float rms_eps, float* out, void* scratch, void* stream, const MatIn& x_in = {});
+               float rms_eps, float* out, void* scratch, void* stream, const MatIn& x_in = {},
+               const tundra::gpu_plugins::LoraBankGPU* lora = nullptr, int block = 0);
 
 /// Apply latent MoE routing, combine weighted expert outputs and add the shared expert.
 std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, int n_expert, int k,
@@ -286,6 +290,7 @@ struct LatentMoeWeights {
     /// Optional dedicated persistent zero-initialized scratch for `own::router_gemv_top16_fused`
     /// (opt-in via STRATA_HY4_FLASH_FUSED_ROUTER=1; nullptr disables the fused single-launch router).
     void* router_fused_scratch = nullptr;
+    const tundra::gpu_plugins::LoraBankGPU* lora = nullptr;
 };
 
 void latent_moe_finish(const LatentMoeWeights& w, const float* latent, const float* shared,
@@ -335,6 +340,7 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  /// Optional opt-in exact bound-and-recheck LM head index (STRATA_HY4_FLASH_HEAD_SCREEN).
                  const own::HeadScreenIndex* screen = nullptr, int screen_top_k = 1,
                  own::ShardedHead* tp_head = nullptr, int tp_candidates = 0,
-                 peer::Team* tp_team = nullptr);
+                 peer::Team* tp_team = nullptr,
+                 const tundra::gpu_plugins::LoraBankGPU* lora = nullptr);
 
 }  // namespace strata::hy41_flash

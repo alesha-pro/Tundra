@@ -103,6 +103,35 @@ void plans() {
     c.specdec_kind = SpecDecKind::DFly;
     c.drafter_path.clear();
     reject([&] { SessionPlan bad(c, 2); });
+
+    // Phase 2A: Hy4.1 single-GPU repeatable --lora accepted; TP/EP > 1 active --lora rejected, :0 no-op allowed.
+    {
+        ExecutionConfig lc;
+        lc.model_path = "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf";
+        lc.lora_adapters = {{"a.lora.gguf", 1.0f, false}, {"b.lora.gguf", 0.5f, true}};
+        SessionPlan lp(lc, 1);
+        std::vector<std::string> got_loras;
+        for (std::size_t i = 0; i + 1 < lp.args.size(); ++i) {
+            if (lp.args[i] == "--lora") got_loras.push_back(lp.args[i + 1]);
+        }
+        check(got_loras == (std::vector<std::string>{"a.lora.gguf", "b.lora.gguf:0.5"}),
+              "Hy4.1 SessionPlan repeatable --lora");
+        reject([&] { SessionPlan bad_tp(lc, 2); });
+        reject([&] { SessionPlan bad_tp4(lc, 4); });
+        lc.parallel_mode = ParallelMode::EP;
+        lc.ep_degree = 2;
+        reject([&] { SessionPlan bad_ep(lc, 2); });
+        lc.lora_adapters = {{"a.lora.gguf", 0.0f, true}};
+        check(option(SessionPlan(lc, 2), "--lora") == "a.lora.gguf:0", "Hy4.1 :0 no-op allowed on multi-GPU");
+        lc.lora_adapters = {{"", 1.0f, false}};
+        reject([&] { SessionPlan bad_empty(lc, 1); });
+
+        // CliLaunch preserves repeatable --lora and rejects :1e-400 scale underflow (P2-G).
+        std::vector<std::string> bad_words{"tundra-hy4", "--native", "model.gguf", "--lora", "a.gguf:1e-400"};
+        std::vector<char*> bad_argv;
+        for (auto& w : bad_words) bad_argv.push_back(w.data());
+        reject([&] { CliLaunch bad_cli(static_cast<int>(bad_argv.size()), bad_argv.data()); });
+    }
 }
 
 void channel() {

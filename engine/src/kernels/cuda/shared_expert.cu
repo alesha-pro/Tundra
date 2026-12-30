@@ -22,6 +22,9 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -1845,18 +1848,38 @@ int shared_expert_w64_tc_min_tok() {
 #endif
 }
 
+#if defined(STRATA_WITH_LOOP) || defined(TUNDRA_WITH_LORA)
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-#ifdef STRATA_WITH_LOOP
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse, int loop_pass,
                          int64_t loop_layer) {
 #else
+void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
+                         const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
+    constexpr int loop_pass = -1;
+    constexpr int64_t loop_layer = -1;
 #endif
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
 #ifdef STRATA_WITH_LOOP
-    const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
+    const bool has_loop_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
+#else
+    (void) loop_pass;
+    const bool has_loop_sh_lora = false;
 #endif
+#ifdef TUNDRA_WITH_LORA
+    const auto& rt_lora = tundra::gpu_plugins::global_lora_bank();
+    const int32_t rt_layer = static_cast<int32_t>(loop_layer);
+    const bool has_rt_sh_lora = loop_layer >= 0 && rt_lora.has_shared(rt_layer);
+    const bool has_rt_down_lora = loop_layer >= 0 && rt_lora.has(rt_layer, tundra::core::LoraTarget::SharedDown);
+    const bool has_rt_sgi_lora = loop_layer >= 0 && rt_lora.has(rt_layer, tundra::core::LoraTarget::SharedGateInp);
+#else
+    (void) loop_layer;
+    const bool has_rt_sh_lora = false;
+    const bool has_rt_down_lora = false;
+    const bool has_rt_sgi_lora = false;
+#endif
+    [[maybe_unused]] const bool has_sh_lora = has_loop_sh_lora || has_rt_sh_lora;
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
@@ -1873,9 +1896,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     bool w64_tc_ran = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
     if (n_tok > 16 && n_tok <= 32 && nw.gate_type == 8 && nw.up_type == 8
-#ifdef STRATA_WITH_LOOP
         && !has_sh_lora
-#endif
         && native_t32_dense_exact_q8_multi(x_q8_1, (int) n_embd, n_tok,
                                            nw.gate_data, gate, (int) n_ff,
                                            nw.up_data, up, (int) n_ff,
@@ -1892,14 +1913,9 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
 #endif
     if (!w64_tc_ran) {
-#ifdef STRATA_WITH_LOOP
         w64_tc_ran = !has_sh_lora &&
                      sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
                                        want_w64_gate, w64_tc_gate_done, cs);
-#else
-        w64_tc_ran = sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
-                                       want_w64_gate, w64_tc_gate_done, cs);
-#endif
     }
     if (w64_tc_ran && w64_tc_gate_done) {
         const cudaError_t e = cudaGetLastError();
@@ -1923,11 +1939,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-#ifdef STRATA_WITH_LOOP
     const bool r97_sh_ran = !has_sh_lora && sh_r97_wmma::launch(n_tok, nw, x_q8_1, gate, up, out, n_embd, n_ff, cs);
-#else
-    const bool r97_sh_ran = sh_r97_wmma::launch(n_tok, nw, x_q8_1, gate, up, out, n_embd, n_ff, cs);
-#endif
     if (!r97_sh_ran) {
 #endif
     const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
@@ -1955,19 +1967,33 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
     }
 #ifdef STRATA_WITH_LOOP
-    if (has_sh_lora) {
+    if (has_loop_sh_lora) {
         loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
         loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
     }
-    const bool has_down_lora =
-        has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
-#endif
-    const int n = (int) (n_ff * n_tok);
-#ifdef STRATA_WITH_LOOP
-    if (fused_swiglu_q81_enabled() && !has_down_lora) {
+    const bool has_loop_down_lora =
+        has_loop_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
 #else
-    if (fused_swiglu_q81_enabled()) {
+    const bool has_loop_down_lora = false;
 #endif
+#ifdef TUNDRA_WITH_LORA
+    auto check_rt_lora = [](cudaError_t ce, const char* which) {
+        if (ce != cudaSuccess) {
+            throw std::runtime_error(std::string("shared_expert_multi (") + which + "): " + cudaGetErrorString(ce));
+        }
+    };
+    if (has_rt_sh_lora) {
+        check_rt_lora(rt_lora.apply_f32(rt_layer, tundra::core::LoraTarget::SharedGate, x, n_embd, gate, n_ff, n_tok, cs,
+                                        tundra::gpu_plugins::LoraStreamLane::SharedAux),
+                      "SharedGate LoRA");
+        check_rt_lora(rt_lora.apply_f32(rt_layer, tundra::core::LoraTarget::SharedUp, x, n_embd, up, n_ff, n_tok, cs,
+                                        tundra::gpu_plugins::LoraStreamLane::SharedAux),
+                      "SharedUp LoRA");
+    }
+#endif
+    const bool has_down_lora = has_loop_down_lora || has_rt_down_lora;
+    const int n = (int) (n_ff * n_tok);
+    if (fused_swiglu_q81_enabled() && !has_down_lora) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
@@ -1980,8 +2006,15 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     }
 #ifdef STRATA_WITH_LOOP
-    if (has_down_lora) {
+    if (has_loop_down_lora) {
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
+    }
+#endif
+#ifdef TUNDRA_WITH_LORA
+    if (has_rt_down_lora) {
+        check_rt_lora(rt_lora.apply_f32(rt_layer, tundra::core::LoraTarget::SharedDown, gate, n_ff, out, n_embd, n_tok, cs,
+                                        tundra::gpu_plugins::LoraStreamLane::SharedAux),
+                      "SharedDown LoRA");
     }
 #endif
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
@@ -1995,16 +2028,38 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
         return;
     }
-    if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+    if ((native_bf16 || has_rt_sgi_lora) && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+#ifdef TUNDRA_WITH_LORA
+        if (has_rt_sgi_lora) {
+            check_rt_lora(rt_lora.apply_f32(rt_layer, tundra::core::LoraTarget::SharedGateInp, x, n_embd, g, 1, n_tok, cs,
+                                            tundra::gpu_plugins::LoraStreamLane::SharedAux),
+                          "SharedGateInp LoRA");
+        }
+#endif
         launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
-    } else if (native_bf16 && n_tok == 1) {
+    } else if ((native_bf16 || has_rt_sgi_lora) && n_tok == 1) {
         bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+#ifdef TUNDRA_WITH_LORA
+        if (has_rt_sgi_lora) {
+            check_rt_lora(rt_lora.apply_f32(rt_layer, tundra::core::LoraTarget::SharedGateInp, x, n_embd, g, 1, 1, cs,
+                                            tundra::gpu_plugins::LoraStreamLane::SharedAux),
+                          "SharedGateInp LoRA");
+        }
+#endif
         launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, cs);
     } else {
         for (int t = 0; t < n_tok; ++t) {
-            if (native_bf16) {
+            if (native_bf16 || has_rt_sgi_lora) {
                 bf16_gemv_fp32_mmvf(x + (size_t) t * n_embd, gate_inp_bf16, g + t, n_embd, 1, stream);
+#ifdef TUNDRA_WITH_LORA
+                if (has_rt_sgi_lora) {
+                    check_rt_lora(rt_lora.apply_f32(rt_layer, tundra::core::LoraTarget::SharedGateInp,
+                                                    x + (size_t) t * n_embd, n_embd, g + t, 1, 1, cs,
+                                                    tundra::gpu_plugins::LoraStreamLane::SharedAux),
+                                  "SharedGateInp LoRA");
+                }
+#endif
                 native_scalar_sigmoid_kernel<<<1, 1, 0, cs>>>(g + t);
             } else {
                 scalar_gate_kernel<<<1, 256, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t, (int) n_embd);

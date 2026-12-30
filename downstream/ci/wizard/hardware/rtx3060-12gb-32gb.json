@@ -1,0 +1,37 @@
+{
+ "os": {
+  "name": "Linux",
+  "detail": "Ubuntu 24.04.1 LTS"
+ },
+ "gpus": [
+  {
+   "name": "NVIDIA GeForce RTX 3060",
+   "total_mib": 12288,
+   "used_mib": 1,
+   "display": false,
+   "compute_cap": "8.6"
+  }
+ ],
+ "driver": "610.43.02",
+ "cuda_driver": "13.3",
+ "ram": {
+  "total_gib": 31.3,
+  "available_gib": 28.9
+ },
+ "cpu": {
+  "name": "AMD Ryzen 5 5600X 6-Core Processor",
+  "threads": 12,
+  "isa": [
+   "AVX2"
+  ]
+ },
+ "disk": {
+  "type": "nvme",
+  "free_gib": 420.0,
+  "path": "models"
+ },
+ "cuda_runtime": {
+  "cudart": true,
+  "cublas": true
+ }
+}

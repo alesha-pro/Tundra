@@ -20,8 +20,8 @@ namespace strata::quant::lowbit {
 __host__
 #endif
 STRATA_LOWBIT_ROW constexpr int bytes(int t) {
-    return t == 11 ? 110 : t == 16 ? 66 : t == 17 ? 74 : t == 18 ? 98 :
-           t == 21 ? 110 : t == 22 ? 82 : t == 13 ? 176 : t == 23 ? 136 : t == 40 ? 144 : 0;
+    return t == 10 ? 84 : t == 11 ? 110 : t == 16 ? 66 : t == 17 ? 74 : t == 18 ? 98 :
+           t == 21 ? 110 : t == 22 ? 82 : t == 13 ? 176 : t == 23 ? 136 : t == 40 ? 144 : t == 41 ? 36 : 0;
 }
 
 STRATA_LOWBIT_ROW uint16_t u16(const uint8_t* p) { return p[0] | (uint16_t(p[1]) << 8); }
@@ -30,10 +30,14 @@ STRATA_LOWBIT_ROW uint32_t u32(const uint8_t* p) { return u16(p) | (uint32_t(u16
 template<int T> STRATA_LOWBIT_ROW constexpr float unit() {
     return T == 18 ? 0.25f : (T == 16 || T == 17 || T == 22) ? 0.125f : 1.0f;
 }
-// Q3_K stores its half at the end; all i-quants start with it.
-template<int T> STRATA_LOWBIT_ROW uint16_t d(const uint8_t* p) { return u16(p + (T == 11 ? 108 : 0)); }
+// Q2_K and Q3_K store their half at the end; all i-quants start with it.
+template<int T> STRATA_LOWBIT_ROW uint16_t d(const uint8_t* p) {
+    return u16(p + (T == 10 ? 80 : T == 11 ? 108 : 0));
+}
 
 template<int T> STRATA_LOWBIT_ROW int scale(const uint8_t* p, int g, int half) {
+    if constexpr (T == 10) return p[2*g + half] & 15;
+    if constexpr (T == 41) return 1;
     if constexpr (T == 11) {
         const int i = 2*g + half;
         return ((p[96 + (i & 7)] >> (4 * (i >> 3))) & 15) +
@@ -51,6 +55,14 @@ template<int T> STRATA_LOWBIT_ROW int scale(const uint8_t* p, int g, int half) {
     if constexpr (T == 21) q = (p[106 + g/2] >> (4*(g & 1))) & 15;
     if constexpr (T == 17 || T == 22) q = (p[(T == 17 ? 66 : 74) + g] >> (4*half)) & 15;
     return 2*q + 1;
+}
+
+STRATA_LOWBIT_ROW int q2_min(const uint8_t* p, int g, int half) {
+    return p[2*g + half] >> 4;
+}
+
+STRATA_LOWBIT_ROW uint16_t q1_d(const uint8_t* p, int g) {
+    return u16(p + 18 * (g >> 2));
 }
 
 STRATA_LOWBIT_ROW int q5_min(const uint8_t* p, int g) {
@@ -93,7 +105,20 @@ template<int T> STRATA_LOWBIT_ROW Grid8 grid(const uint8_t* p, int g, int i) {
 // Four signed bytes per lane. Lane 8*(group mod 4)+i owns quants 4*i..4*i+3.
 template<int T> STRATA_LOWBIT_ROW uint32_t word(const uint8_t* p, int g, int i) {
     uint32_t out = 0;
-    if constexpr (T == 11) {
+    if constexpr (T == 10) {
+        for (int j = 0; j < 4; ++j) {
+            const int l = 4*i + j;
+            const int q = (p[16 + 32*(g/4) + l] >> (2*(g & 3))) & 3;
+            out |= uint32_t(uint8_t(q)) << (8*j);
+        }
+    } else if constexpr (T == 41) {
+        const uint8_t byte = p[18*(g >> 2) + 2 + 4*(g & 3) + (i >> 1)];
+        const int shift = 4*(i & 1);
+        for (int j = 0; j < 4; ++j) {
+            const int q = ((byte >> (shift + j)) & 1) ? 1 : -1;
+            out |= uint32_t(uint8_t(q)) << (8*j);
+        }
+    } else if constexpr (T == 11) {
         for (int j = 0; j < 4; ++j) {
             const int l = 4*i+j;
             const int q = ((p[32 + 32*(g/4) + l] >> (2*(g&3))) & 3) - ((p[l] >> g) & 1 ? 0 : 4);

@@ -1,5 +1,6 @@
 """Moved unchanged out of serve/server.py (file split, cleanup step 5): the Anthropic part. `serve.server` imports these names back,
-so every caller and test still reaches them as `serve.server.<name>`."""
+so every caller and test still reaches them as `serve.server.<name>`.  The small helpers of the Anthropic shape (tool_use
+ids, the ping event, is_error results) live here too."""
 from __future__ import annotations
 
 import json
@@ -7,6 +8,41 @@ import json
 #: #8535: the signature of each thinking block on /v1/messages.  Strata does not check it when a client sends the block
 #: back; it is not empty, so that strict clients (pi-ai) keep the block as thinking and do not send it back as text.
 THINKING_SIGNATURE = "tundra"
+
+#: Anthropic's keep-alive on a /v1/messages stream: a `ping` event, as the Anthropic API sends it (the SDKs skip it).
+PING_FRAME = b'event: ping\ndata: {"type": "ping"}\n\n'
+
+_CALL, _TOOLU = "call_", "toolu_"
+
+
+def tool_use_id(call_id):
+    """The id a tool_use block carries on /v1/messages: Anthropic's `toolu_` form of the server's `call_` id.  The rest
+    of the id is kept, so call_id_of gives back the server's id when the client returns the block."""
+    if isinstance(call_id, str) and call_id.startswith(_CALL):
+        return _TOOLU + call_id[len(_CALL):]
+    return call_id
+
+
+def call_id_of(tool_use_id):
+    """The server's id of a tool_use id a client sent back (tool_use.id, tool_result.tool_use_id): the inverse of
+    tool_use_id, so the written values of the server's own calls are found again (frontend.WrittenCalls).  Ids of
+    another form, a list or a missing one are returned as they are."""
+    if isinstance(tool_use_id, str) and tool_use_id.startswith(_TOOLU):
+        return _CALL + tool_use_id[len(_TOOLU):]
+    return tool_use_id
+
+
+def tool_error_content(content):
+    """A tool_result with `"is_error": true`: its content with "Error: " in front, so the model reads that the call
+    failed (the chat templates have no field for it).  The same rule as QEngine's server/core/routes_anthropic.py
+    (Copyright (c) 2026 Krzysztof Jagus, MIT License)."""
+    if content is None or content == "" or content == []:
+        return "Error"
+    if isinstance(content, str):
+        return "Error: " + content
+    if isinstance(content, list):
+        return [{"type": "text", "text": "Error: "}] + content
+    return content
 
 
 def anthropic_collect(events) -> dict:

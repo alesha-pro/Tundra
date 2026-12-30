@@ -1,0 +1,37 @@
+{
+ "os": {
+  "name": "Linux",
+  "detail": "Ubuntu 22.04.5 LTS"
+ },
+ "gpus": [
+  {
+   "name": "NVIDIA A100-SXM4-80GB",
+   "total_mib": 81920,
+   "used_mib": 3,
+   "display": false,
+   "compute_cap": "8.0"
+  }
+ ],
+ "driver": "610.43.02",
+ "cuda_driver": "13.3",
+ "ram": {
+  "total_gib": 251.6,
+  "available_gib": 240.0
+ },
+ "cpu": {
+  "name": "AMD EPYC 7742 64-Core Processor",
+  "threads": 128,
+  "isa": [
+   "AVX2"
+  ]
+ },
+ "disk": {
+  "type": "nvme",
+  "free_gib": 2000.0,
+  "path": "models"
+ },
+ "cuda_runtime": {
+  "cudart": true,
+  "cublas": true
+ }
+}

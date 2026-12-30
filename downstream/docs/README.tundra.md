@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/NVIDIA_Ampere-sm__86_%2F_sm__80-0369A1?labelColor=0F172A" alt="NVIDIA Ampere sm_86 / sm_80">
   <img src="https://img.shields.io/badge/CUDA-12.8-0284C7?labelColor=0F172A" alt="CUDA 12.8">
   <img src="https://img.shields.io/badge/Linux_%26_Windows-x86__64-0369A1?labelColor=0F172A" alt="Linux and Windows x86_64">
-  <a href="https://github.com/alesha-pro/Tundra/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/version-v0.2.1-0284C7?labelColor=0F172A" alt="v0.2.1"></a>
+  <a href="https://github.com/alesha-pro/Tundra/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/version-v0.2.2-0284C7?labelColor=0F172A" alt="v0.2.2"></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-MIT-0369A1?labelColor=0F172A" alt="MIT License"></a>
 </p>
 
@@ -32,8 +32,8 @@ Start with a current NVIDIA driver and Python 3.10+ on an `sm_86` card. For A100
 
 Ubuntu 22.04+ or equivalent, glibc 2.34+ and CUDA 12.8 runtime libraries.
 ```sh
-curl -fLO https://github.com/alesha-pro/Tundra/releases/download/v0.2.1/tundra-0.2.1-linux-x86_64-cuda12.8.tar.gz
-mkdir tundra && tar -xzf tundra-0.2.1-linux-x86_64-cuda12.8.tar.gz -C tundra && cd tundra
+curl -fLO https://github.com/alesha-pro/Tundra/releases/download/v0.2.2/tundra-0.2.2-linux-x86_64-cuda12.8.tar.gz
+mkdir tundra && tar -xzf tundra-0.2.2-linux-x86_64-cuda12.8.tar.gz -C tundra && cd tundra
 python3 -m venv .venv && . .venv/bin/activate && python -m pip install -r requirements.txt huggingface_hub && bin/tundra --version
 ```
 
@@ -42,8 +42,8 @@ python3 -m venv .venv && . .venv/bin/activate && python -m pip install -r requir
 Run in Command Prompt (`cmd.exe`) with Python on your PATH.
 
 ```bat
-curl.exe -fLO https://github.com/alesha-pro/Tundra/releases/download/v0.2.1/tundra-0.2.1-windows-x86_64-cuda12.8.zip
-mkdir tundra && tar.exe -xf tundra-0.2.1-windows-x86_64-cuda12.8.zip -C tundra && cd tundra
+curl.exe -fLO https://github.com/alesha-pro/Tundra/releases/download/v0.2.2/tundra-0.2.2-windows-x86_64-cuda12.8.zip
+mkdir tundra && tar.exe -xf tundra-0.2.2-windows-x86_64-cuda12.8.zip -C tundra && cd tundra
 python -m venv .venv && call .venv\Scripts\activate.bat && python -m pip install -r requirements.txt huggingface_hub && bin\tundra.cmd --version
 ```
 
@@ -79,7 +79,7 @@ bin/tundra serve --config glimmer.json --cvec models/glimmer/Muse-Glimmer-1.5-30
 </details>
 <details><summary><img src="../../docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
 
-**[Full model guide, benchmarks and presets →](../../docs/models/qwen3.8-flash-next.md)** · [alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF](https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF) · [Pruned Coder](https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Coder-Strata-GGUF) · [Looped adapter](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next). Use the [Linux flash_next archive](https://github.com/alesha-pro/Tundra/releases/download/v0.2.1/tundra-0.2.1-flash_next-linux-x86_64-cuda12.8.tar.gz) in its own folder. Use `--looped-adapter` with the [setup below](BUILDING.md#model-profiles). On Windows [build flash_next](BUILDING.md#model-profiles).
+**[Full model guide, benchmarks and presets →](../../docs/models/qwen3.8-flash-next.md)** · [alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF](https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF) · [Pruned Coder](https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Coder-Strata-GGUF) · [Looped adapter](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next). Use the [Linux flash_next archive](https://github.com/alesha-pro/Tundra/releases/download/v0.2.2/tundra-0.2.2-flash_next-linux-x86_64-cuda12.8.tar.gz) in its own folder. Use `--looped-adapter` with the [setup below](BUILDING.md#model-profiles). On Windows [build flash_next](BUILDING.md#model-profiles).
 
 ```sh
 hf download alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF --include "IQ3_S/*.gguf" --include "mmproj-Qwen3.8-Flash-Next-BF16.gguf" --include "Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf" --local-dir models/flash
@@ -90,11 +90,11 @@ bin/tundra serve --config flash.json --cvec models/flash/Huihui-Qwen3.8-Flash-Ne
 </details>
 <details><summary><img src="../../docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Hy4.1-Flash</b></summary>
 
-**[Full model guide, benchmarks and presets →](../../docs/models/hy4.1-flash.md)** · [alesha-pro/Hy4.1-Flash-Uncensored](https://huggingface.co/alesha-pro/Hy4.1-Flash-Uncensored) includes Maya-S, Engram, DFly and Vision. For **2× or 4× RTX 3090**, change `launch.py 1` to `launch.py 2` or `launch.py 4` and append `--tp 2` or `--tp 4` to either start command.
+**[Full model guide, benchmarks and presets →](../../docs/models/hy4.1-flash.md)** · [alesha-pro/Hy4.1-Flash-Uncensored](https://huggingface.co/alesha-pro/Hy4.1-Flash-Uncensored) includes Maya-S, Engram, DFly and Vision. For **2× or 4× RTX 3090**, change `launch.py 1` to `launch.py 2` or `launch.py 4` and append `--tp 2` or `--tp 4` to either start command. With four cards, text prompts use tensor parallelism even when the image encoder is loaded.
 
 ```sh
 hf download alesha-pro/Hy4.1-Flash-Uncensored --include "Maya-S/*" --include "Engram/*" --include "Hy4.1-flash-DFly2.1-Q8_0.gguf" --include "mmproj-Hy4.1-flash-bf16.gguf" --include "tokenizer/*" --include "refusal-directions/Hy4.1-Flash-refusal-direction.gguf" --local-dir models/hy41
-python configs/launch.py 1 --weights models/hy41 --print-config > hy41.json
+python configs/launch.py 1 --weights models/hy41 --context 262144 --print-config > hy41.json
 bin/tundra serve --config hy41.json
 bin/tundra serve --config hy41.json --cvec models/hy41/refusal-directions/Hy4.1-Flash-refusal-direction.gguf:1.0
 ```
