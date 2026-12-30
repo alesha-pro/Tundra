@@ -67,7 +67,9 @@ def program(build, name):
 def one(folder, pattern):
     files = list(folder.glob(pattern))
     if len(files) != 1:
-        raise ValueError(f"Expected one {pattern} under {folder}, found {len(files)}")
+        names = ", ".join(sorted(p.name for p in files))
+        detail = f": {names}" if names else ""
+        raise ValueError(f"Expected one {pattern} under {folder}, found {len(files)}{detail}")
     return str(files[0])
 
 

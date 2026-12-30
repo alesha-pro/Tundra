@@ -1,4 +1,8 @@
 #include "strata/core/native_dense.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "tundra/comm/projection.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#endif
 #include "strata/core/dense_arena.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
@@ -348,6 +352,7 @@ NativeDense::~NativeDense() {
 }
 
 void NativeDense::release() {
+    projections_.clear();
     // what the destructor always did first: no HC scratch pointer and no packed-Q8 registry key may outlive the memory
     for (auto& dev : g_hc_scratch)
         for (auto& cl : dev)
@@ -376,8 +381,19 @@ uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
     return n;
 }
 
+bool NativeDense::project(const void* weights, const void* x, float* output, int count, void* stream) const {
+#ifdef STRATA_RTX30_CUDA
+    const auto it = projections_.find(weights);
+    if (it != projections_.end() && count <= it->second->limit) {
+        it->second->run(weights, x, output, count, static_cast<cudaStream_t>(stream));
+        return true;
+    }
+#endif
+    return false;
+}
+
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
-                       bool include_ple_key, int64_t layer_lo, int64_t layer_hi) {
+                       bool include_ple_key, int64_t layer_lo, int64_t layer_hi, bool mixed_pair) {
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
@@ -610,6 +626,17 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
+#ifdef STRATA_RTX30_CUDA
+                // The paired replica splits only complete output rows after recurrence / attention.
+                if (mixed_pair && (tensor.name.ends_with(".ssm_out.weight") ||
+                                   tensor.name.ends_with(".attn_output.weight"))) {
+                    if (do_inplace) { err = "mixed replica pair requires STRATA_Q8_INPLACE=0"; return false; }
+                    auto projection = std::make_shared<tundra::comm::Projection>();
+                    projection->init(ref.ne0, ref.ne1, tensor.type, bytes / ref.ne1,
+                                     strata::kernels::kVerifyMaxT, gguf.tensor_data(tensor));
+                    projections_.emplace(data_ptr, std::move(projection));
+                }
+#endif
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
                 allocated += arena_on ? dense_arena_align_up(bytes) : alloc_bytes(bytes);
@@ -863,6 +890,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         scratch_ = scratch.release();
         bytes_ = total + hc_q8_bytes;
         tensor_count_ = pending.size() + hc_q8_count;
+        if (mixed_pair) {
+            if (projections_.empty()) { err = "mixed replica pair needs native layer output matrices"; return false; }
+            std::fprintf(stderr, "mixed replica pair: %zu distributed output matrices\n", projections_.size());
+        }
         layer_bytes_ = std::move(per_layer);
         allocated_ = allocated;
         if (hc_q8_skipped != 0 && strata::core::manifest::enabled())   // STRATA_MANIFEST: what the stage filter did not copy

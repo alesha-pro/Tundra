@@ -3,6 +3,7 @@
 // block types and ds4_q10_cpu (Scalar/AVX2/AVX-512) for Q1_0 (GGUF type 41).
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_q10_cpu.hpp"
+#include "ds4_lane.hpp"
 
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
@@ -25,6 +26,7 @@ namespace {
 namespace sq = strata::quant;
 
 struct CachedType {
+    IqDot* iq = nullptr;
     const sq::DotKernel* dot = nullptr;
     const sq::DotX4Kernel* dot_x4 = nullptr;
     const sq::DotMtKernel* dot_mt = nullptr;
@@ -42,14 +44,25 @@ CachedType cached_type(int type) {
         if (!ti) return;
         CachedType c;
         const sq::Arith arith = sq::default_arith();
+        const auto lane = cpu_lane();
+        const auto ceiling = lane == Lane::avx2 || lane == Lane::skx ? sq::Isa::Avx2 : sq::best_isa();
         if (ti->has_dot) {
-            c.dot = sq::checked_dot_kernel(ti->type, arith);
-            c.dot_x4 = sq::dot_x4_kernel(ti->type, arith);
-            c.dot_mt = sq::dot_mt_kernel(ti->type, arith);
+            if (ceiling == sq::best_isa()) c.dot = sq::checked_dot_kernel(ti->type, arith);
+            else {
+                c.dot = sq::dot_kernel(ti->type, arith, ceiling);
+                if (c.dot && !sq::selfcheck(*c.dot)) c.dot = nullptr;
+            }
+            c.dot_x4 = sq::dot_x4_kernel(ti->type, arith, ceiling);
+            c.dot_mt = sq::dot_mt_kernel(ti->type, arith, ceiling);
+            if (type == 16 || type == 18) c.iq = iq_lane_dot();
             c.vec_dot_type = static_cast<int>(ti->act);
         }
         if (ti->is_act) {
-            c.act = sq::checked_act_kernel(ti->type, arith);
+            if (ceiling == sq::best_isa()) c.act = sq::checked_act_kernel(ti->type, arith);
+            else {
+                c.act = sq::act_kernel(ti->type, arith, ceiling);
+                if (c.act && !sq::selfcheck(*c.act)) c.act = nullptr;
+            }
         }
         cache[type] = c;
     });
@@ -70,6 +83,12 @@ void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, 
     }
     const CachedType c = cached_type(type);
     if (dbg()) std::fprintf(stderr, "ds4 cpu dots type %d n %d rows %d..%d nt %d\n", type, n, r0, r1, nt);
+    // Keep the shared-activation IQ3 tiles where they already exist.
+    if (c.iq && !(nt == 1 && c.dot_x4) && !(nt > 1 && c.dot_mt)) {
+        for (int r = r0; r < r1; ++r)
+            for (int t = 0; t < nt; ++t) c.iq(type, n, &out[t][r], w + size_t(r) * rb, act[t]);
+        return;
+    }
     if (nt >= 2 && c.dot_mt && c.dot_mt->fn) {
         c.dot_mt->fn(n, w, rb, act, nt, out, r0, r1, 1.0f);
         return;

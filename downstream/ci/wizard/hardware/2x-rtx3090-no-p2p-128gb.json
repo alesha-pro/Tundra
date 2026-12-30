@@ -1,0 +1,53 @@
+{
+ "os": {
+  "name": "Linux",
+  "detail": "Ubuntu 22.04.5 LTS"
+ },
+ "gpus": [
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "total_mib": 24576,
+   "used_mib": 310,
+   "display": true,
+   "compute_cap": "8.6"
+  },
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "total_mib": 24576,
+   "used_mib": 4,
+   "display": false,
+   "compute_cap": "8.6"
+  }
+ ],
+ "driver": "610.43.02",
+ "cuda_driver": "13.3",
+ "ram": {
+  "total_gib": 125.7,
+  "available_gib": 118.2
+ },
+ "cpu": {
+  "name": "AMD Ryzen 9 7950X 16-Core Processor",
+  "threads": 32,
+  "isa": [
+   "AVX-512 VNNI",
+   "AVX-512 BF16",
+   "AVX-512BW",
+   "AVX2"
+  ]
+ },
+ "disk": {
+  "type": "nvme",
+  "free_gib": 900.0,
+  "path": "models"
+ },
+ "cuda_runtime": {
+  "cudart": true,
+  "cublas": true
+ },
+ "p2p": {
+  "status": "no",
+  "pairs": {
+   "0-1": false
+  }
+ }
+}

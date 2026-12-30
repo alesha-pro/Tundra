@@ -28,6 +28,7 @@
 #include <libproc.h>   // proc_pid_rusage: the bytes this process had the storage read (io_read_bytes)
 #endif
 #include "ds4_launch.h"   // ds4_dbg
+#include "ds4_plan.hpp"
 #include "../../include/strata/platform/product.hpp"   // the product name and release number --version prints
 #include "ds4_evt.hpp"
 #include "ds4_marks.hpp"
@@ -116,7 +117,8 @@ std::vector<int> parse_ids(const std::string& s) {
 void usage() {
     std::fprintf(stderr,
                  "strata-dsv41 (--model FILE.gguf|DIR [--engram PATH] [--engram-meta PATH] [--dspark FILE.gguf|on|off|none|auto] [--mmproj FILE.gguf] | --pack <dir>)\n"
-                 "           [--gpus 0,1,...] [--gpu-mode split|peer] [--max-context N] [--reserve-mib N]\n"
+                 "           [--cards 1..4] [--gpus 0,1,...] [--gpu-mode split|peer] [--layer-split N,N,...]\n"
+                 "           [--max-context N] [--lazy-context] [--reserve-mib N] [--dspark FILE.json|DIR]\n"
                  "           [--kv-type F | --kv-type=F | --kv F] auto (FP8 + FP4), bf16, fp16, fp8, q8/int8, q4/int4\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
@@ -2666,16 +2668,39 @@ int main(int argc, char** argv) {
             o.dspark_auto = false;
             spec = true;
         } else if (a == "--mmproj") o.mmproj = val("--mmproj");
-        else if (a == "--gpus") {
-            for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
+        else if (a == "--lazy-context") o.lazy_context = true;
+        else if (a == "--cards" || a == "--tp") {
+            std::vector<int> n;
+            if (!strata::ds4::plan::list(val(a.c_str()), n) || n.size() != 1 || n[0] < 1 ||
+                n[0] > (a == "--cards" ? 4 : 16)) {
+                std::fprintf(stderr, "invalid %s count\n", a.c_str());
+                return 2;
+            }
+            if (a == "--cards") o.cards = n[0];
+            else { o.explicit_tp = true; o.tp = n[0]; }
+        } else if (a == "--gpus" || a == "--layer-split") {
+            auto& values = a == "--gpus" ? o.gpus : o.layer_split;
+            const auto text = val(a.c_str());
+            if (a == "--layer-split" && text == "auto") { values.clear(); continue; }
+            if (!strata::ds4::plan::list(text, values)) {
+                std::fprintf(stderr, "invalid %s list\n", a.c_str());
+                return 2;
+            }
         } else if (a == "--gpu-mode") {
             o.gpu_mode = val("--gpu-mode");
             if (o.gpu_mode != "split" && o.gpu_mode != "peer") {
                 std::fprintf(stderr, "--gpu-mode must be split or peer\n");
                 return 2;
             }
-        } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
-        else if (a == "--reserve-mib") o.reserve_mib = std::atoll(val("--reserve-mib").c_str());
+        } else if (a == "--max-context" || a == "--reserve-mib") {
+            std::vector<int> v;
+            if (!strata::ds4::plan::list(val(a.c_str()), v) || v.size() != 1 || (a == "--max-context" && !v[0])) {
+                std::fprintf(stderr, "invalid %s value\n", a.c_str());
+                return 2;
+            }
+            if (a == "--max-context") o.max_context = v[0];
+            else o.reserve_mib = v[0];
+        }
         else if (a == "--vram-experts") { o.vram_experts = std::atof(val("--vram-experts").c_str()); o.vram_experts_auto = false; }
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(val("--cpu-threads").c_str());
         else if (a == "--expert-profile") o.profile = val("--expert-profile");
@@ -2708,7 +2733,6 @@ int main(int argc, char** argv) {
         }
         else if (a == "--dspark-block") o.dspark_block = std::max(0, std::atoi(val("--dspark-block").c_str()));
         else if (a == "--dspark-depth") g_spec_depth = std::max(1, std::atoi(val("--dspark-depth").c_str()));
-        else if (a == "--tp") o.tp = std::max(1, std::atoi(val("--tp").c_str()));
         else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
         else if (a == "--threads") o.threads = val("--threads") != "off";
         else if (a == "--decode-graphs") o.decode_graphs = val("--decode-graphs") == "on";
@@ -2765,7 +2789,6 @@ int main(int argc, char** argv) {
         }
         else if (a == "--multi-check") multi_check = true;   // (tests: --parallel's rows against each alone)
         else if (a == "--pack-info") pack_info_mode = true;
-        else if (a == "--layer-split") (void) val("--layer-split");   // the server's (this engine balances its own split)
         else if (a == "--help" || a == "-h") {
             usage();
             return 0;
@@ -2774,6 +2797,23 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+    }
+    if (!o.layer_split.empty()) {
+        if ((o.explicit_tp && o.tp != 1) || o.gpu_mode != "split") {
+            std::fprintf(stderr, "--layer-split requires split mode and --tp 1\n");
+            return 2;
+        }
+        o.tp = 1;
+        if (!o.cards && o.gpus.empty()) o.cards = int(o.layer_split.size());
+    } else if (o.cards && !o.explicit_tp && o.gpu_mode == "split") o.tp = o.cards;
+    if (o.cards && ((!o.gpus.empty() && int(o.gpus.size()) != o.cards) ||
+                    (o.gpu_mode == "split" && (o.tp > o.cards || o.cards % o.tp)))) {
+        std::fprintf(stderr, "--cards must match --gpus and contain whole tensor groups\n");
+        return 2;
+    }
+    if (o.explicit_tp && o.tp > 1 && o.gpu_mode == "peer") {
+        std::fprintf(stderr, "--gpu-mode peer cannot be combined with tensor parallelism\n");
+        return 2;
     }
     if (!strata::ds4::cache::parse_kv(strata::ds4::cache::kv_env(kv, pack_info_mode), o.kv)) return 2;
     if (pack_info_mode) {   // the pack's description only: no device, no weights, no lock

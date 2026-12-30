@@ -679,6 +679,9 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
             captured.checkpoints.push_back(std::move(c));
         }
     const auto p2 = now();
+    // An extended retained prefix spans unrelated slabs. Repack the whole
+    // active snapshot for one contiguous upload instead of appending to it.
+    if (tundra::kv_archive::budget) reuse.kv.clear();
     const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
     captured.kv = std::move(reuse.kv);
     const size_t layers = owned_qsa(ss);
@@ -712,7 +715,28 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     };
     for (size_t j = 0; j < layers; ++j) kv_need += stage_bytes(owned(ss, j), true);
     if (draft) kv_need += stage_bytes(*draft, false);
-    const bool staged = conversation_park_async_begin(kv_need);
+    std::shared_ptr<void> pinned;
+    size_t payload = 0;
+#ifdef STRATA_RTX30_CUDA
+    if (tundra::kv_archive::budget) {
+        for (size_t j = 0; j < captured.kv.size(); ++j) {
+            const auto& state = j < layers ? owned(ss, j) : *draft;
+            std::array<uint64_t, 5> sizes{};
+            if (!conversation_kv_part_sizes(state, g, upto, j < layers, sizes, error)) return false;
+            for (auto bytes : sizes)
+                if (!add(payload, bytes)) return fail(error, "archive size overflow");
+        }
+        if (payload > tundra::kv_archive::budget) return fail(error, "archive budget exceeded");
+        void* host = nullptr;
+        if (payload && cudaHostAlloc(&host, payload, cudaHostAllocPortable) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return fail(error, "cannot pin KV archive slab");
+        }
+        if (host) pinned.reset(host, [](void* p) { cudaFreeHost(p); });
+    }
+#endif
+    tundra::kv_archive::Capture archive(pinned, payload);
+    const bool staged = !pinned && conversation_park_async_begin(kv_need);
     const auto p4 = now();
     struct Abandon { bool on; ~Abandon() { if (on) conversation_park_async_abandon(); } } abandon{staged};
     double kv_max = 0, kv_sum = 0;   // (STRATA_PARK_TRACE: the per-layer save time)
@@ -1022,6 +1046,32 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
     if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
+#ifdef STRATA_RTX30_CUDA
+    tundra::kv_archive::Restore archive;
+    if (tundra::kv_archive::budget && !image.kv.empty() && !image.kv.front().k.empty()) {
+        const uint8_t* first = nullptr;
+        image.kv.front().k.visit(0, 1, [&](const uint8_t* p, size_t, size_t) { first = p; return true; });
+        auto slab = tundra::kv_archive::owner(first);
+        if (slab) {
+            const auto start = std::chrono::steady_clock::now();
+            void* stage = nullptr;
+            auto status = cudaMalloc(&stage, slab->bytes);
+            if (status == cudaSuccess) {
+                if (!archive.start(first, std::shared_ptr<void>(stage, [](void* p) { cudaFree(p); }),
+                    [&](void* dst, const void* src, size_t n) { return copy(dst, src, n, error); }))
+                    return ConversationRestore::transfer_failed;
+                std::fprintf(stderr, "KV archive: %zu bytes, one H2D %.3f ms\n", slab->bytes,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            } else if (status == cudaErrorMemoryAllocation) {
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "KV archive: no staging space, using segmented restore\n");
+            } else {
+                error = cudaGetErrorString(status);
+                return ConversationRestore::transfer_failed;
+            }
+        }
+    }
+#endif
     const int64_t upto = (int64_t) image.live.ids.size();
     for (size_t j = 0; j < owned_qsa(ss); ++j)
         if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))

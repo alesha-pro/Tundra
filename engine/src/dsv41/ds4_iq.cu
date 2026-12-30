@@ -666,7 +666,8 @@ constexpr int kGuRW = 1, kDnRW = 2;   // rows a warp: gate / up (n_embd 5120: 10
 // grid (n_ff / (8 RW), groups): RW rows of the gate and of the up a warp, NE of the group's entries a pass (each
 // sub-block decoded once for them) -> h = the clamped swiglu
 template <int T, int NE, int RW = kGuRW>
-__global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
+__global__ void DS4_ACCUM_BOUNDS(kThreads, T == kIQ2_XXS && NE == 8 ? 4 : T == kQ1_0 && NE >= 8)
+gate_up_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
@@ -706,6 +707,16 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
                 Sub sg, su;
                 decode_fast_b<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
                 decode_fast_b<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+                if constexpr (T == kIQ2_XXS && NE == 8) {
+                    // Both halves share one odd scale. Its product with
+                    // fp16/8 and the scaled integer dot (32*43*128*31)
+                    // are both exact in fp32. Keep just one scale live.
+                    sg.d *= float(sg.s0);
+                    su.d *= float(su.s0);
+                    sg.s0 = sg.s1 = su.s0 = su.s1 = 1;
+                }
+#endif
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
@@ -729,7 +740,9 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 
 // grid (n_embd / (8 RW), groups): RW rows of the down a warp for NE entries a pass, against their int8 h -> part
 template <int T, int NE, int RW = kDnRW>
-__global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
+__global__ void DS4_ACCUM_BOUNDS(kThreads, (NE == 8 && (T == kQ4_K || T == kIQ3_S)) ||
+                                (NE == 16 && (T == kQ2_K || T == kIQ4_XS || T == kIQ2_XS)))
+down_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
@@ -788,7 +801,9 @@ static_assert((BM / TM) * (BN / TN) == kThreads, "one output tile a thread");
 // sub-block of K a step, the weights dequantised into shared memory (each thread 8 values of a row), each thread RT x TN
 // outputs.  (deq8 is the tile loader a tensor-core form takes too.)
 template <int T, bool GATE_UP, int RM = BM>
-__global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
+__global__ void DS4_ACCUM_BOUNDS(kThreads, GATE_UP ? (RM == 16 ? T == kQ4_K || T == kIQ3_XXS : T == kIQ1_M)
+                                : (RM == 64 && (T == kIQ1_M || T == kIQ1_S || T == kIQ2_S || T == kIQ2_XS)))
+set_kernel(const SetArgs a) {
     constexpr int RT = RM / (kThreads / (BN / TN));
     static_assert(RT >= 1 && RT * (kThreads / (BN / TN)) == RM, "the block's rows");
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];

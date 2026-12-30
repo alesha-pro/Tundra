@@ -245,6 +245,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 32;
         bytes = 17;
         return true;
+    case 41:   // Q1_0: 128 sign bits + fp16 scale (2 B scale + 16 B bitmask)
+        elems = 128;
+        bytes = 18;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;
@@ -746,6 +750,22 @@ private:
         if (!shards_[0]->get("general.architecture"))
             throw std::runtime_error("GGUF: " + shards_[0]->path() + " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
+        // A standalone Hy4.1 Engram companion file carries only per_layer_token_embd.weight
+        // without split.* counters. Accept it alongside a single-file Hy4.1 model that omits the table.
+        if (n == 2 && (!count0 || count0->u <= 1)) {
+            const GgufFile& g0 = *shards_[0];
+            const GgufFile& g1 = *shards_[1];
+            const MetaValue* count1 = g1.get("split.count");
+            const MetaValue* arch0 = g0.get("general.architecture");
+            const MetaValue* arch1 = g1.get("general.architecture");
+            const bool arch_ok = arch0 && arch0->s == "hy_v4_flash" &&
+                                 (!arch1 || arch1->s == "hy_v4_flash");
+            if (arch_ok && (!count1 || count1->u <= 1) && g1.listed_tensors() == 1 &&
+                g1.tensors().size() == 1 && g1.tensors()[0].name == "per_layer_token_embd.weight" &&
+                g0.find("per_layer_token_embd.weight") == nullptr) {
+                return;
+            }
+        }
         const MetaValue* total = shards_[0]->get("split.tensors.count");
         uint64_t tensors = 0;
         for (size_t i = 0; i < n; ++i) {

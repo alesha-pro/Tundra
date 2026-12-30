@@ -100,6 +100,11 @@ def parser(shared=None) -> argparse.ArgumentParser:
     serve.add_argument("--host")
     serve.add_argument("--port", type=int)
     serve.add_argument("--parallel", type=int, help="requested concurrent engine slots")
+    serve.add_argument("--replicas", type=int, help="number of independent engines")
+    serve.add_argument("--gpu", help="visible GPU numbers in replica order, e.g. 0,1,2")
+    serve.add_argument("--split", choices=("mixed",), help="pair GPUs behind one port")
+    serve.add_argument("--kv-archive-gb", type=int, help="pinned KV archive GiB per engine")
+    serve.add_argument("--vision-mode", choices=("on-demand",), help="release picture weights after each image")
     serve.add_argument("--batch-groups", help="requested pipeline groups (auto or positive integer)")
     serve.add_argument("--ubatch", help="prefill micro-batch width for Muse-Glimmer (16, 64, 128, 256, or 512 on SM86; multiple of 64 in 64..4096 on portable)")
     serve.add_argument("--draft-tree", dest="draft_tree", help="DFlash-2 speculative draft policy for Muse-Glimmer SM86: pastree (default) or chain")
@@ -116,6 +121,8 @@ def parser(shared=None) -> argparse.ArgumentParser:
                        help="human output, JSON plan, or JSONL foreground lifecycle")
     serve.add_argument("--json", action="store_true", help="alias for --plan --output json")
     serve.add_argument("--quiet", action="store_true", help="suppress human informational output")
+    serve.add_argument("--no-update-check", action="store_true",
+                       help=f"skip the once-a-day check for a newer release (also {brand.ENV_PREFIX}NO_UPDATE_CHECK=1)")
 
     profile = sp.add_parser("profile", help="edit saved serving overrides outside setup's run config")
     profile_sp = profile.add_subparsers(dest="profile_command", required=True)
@@ -189,6 +196,8 @@ def parser(shared=None) -> argparse.ArgumentParser:
     components_engine.add_argument("--output", choices=("human", "json"), default="human")
     from strata_cli import update_cmd
     update_parsers = update_cmd.add_parsers(sp, components_sp)
+    from strata_cli import updater as release_updater
+    release_updater.add_arguments(update_parsers[0])
     from strata_cli import scan_cmd
     scan_cmd.add_parsers(sp)
     from strata_cli import downloads_cmd
@@ -1009,7 +1018,7 @@ def _replace_cli_flag(args: list[str], names: tuple[str, ...], flag: str, value:
 
 _GLIMMER_SM86_VALUE_FLAGS = frozenset({
     "--model-dir", "--gguf", "--draft-gguf", "--draft-tree", "--capacity", "--max-context",
-    "--vision-device", "--cvec", "--cvec-scale", "--cvec-layers",
+    "--vision-device", "--lora", "--cvec", "--cvec-scale", "--cvec-layers",
     "--cvec-start", "--cvec-gate", "--cvec-deadline",
     "--kv-type", "--kv", "--vram-budget", "--ubatch", "--gpus",
 })
@@ -1027,16 +1036,18 @@ def _validate_glimmer_sm86_args(words: list[str], kv: str | None = None, kv_word
     formats this build's frontend and runner take. A format is read in any case and forwarded in lower case, and
     --kv is forwarded as --kv-type, the spelling every frontend has."""
     seen = set()
+    gpus_degree = 1
+    has_active_lora = False
     i = 0
     while i < len(words):
         name, eq, inline = words[i].partition("=")
-        if eq and name in ("--kv", "--kv-type", "--ubatch", "--draft-tree"):
-            words[i:i + 1] = [name, inline]                  # `--kv-type=FORMAT` / `--ubatch=N` / `--draft-tree=MODE`: two words for the frontend
+        if eq and name in ("--kv", "--kv-type", "--ubatch", "--draft-tree", "--lora"):
+            words[i:i + 1] = [name, inline]                  # `--kv-type=FORMAT` / `--ubatch=N` / `--draft-tree=MODE` / `--lora=SPEC`: two words for the frontend
         if words[i] == "--kv":
             words[i] = "--kv-type"
         flag = words[i]
         key = "--capacity" if flag == "--max-context" else flag
-        if key in seen:
+        if key != "--lora" and key in seen:
             raise ProfileError(f"Duplicate Glimmer SM86 option: {flag}", 2)
         seen.add(key)
         if flag in _GLIMMER_SM86_SWITCHES:
@@ -1053,8 +1064,25 @@ def _validate_glimmer_sm86_args(words: list[str], kv: str | None = None, kv_word
             if val.lower() not in kv_words and val != kv:
                 raise ProfileError("Glimmer SM86 --kv-type takes " + ", ".join(kv_words) + " in this build", 2)
             words[i + 1] = val if val == kv else val.lower()
-        if flag == "--gpus" and val not in ("1", "2", "4"):
-            raise ProfileError("Check Glimmer SM86 frontend arguments", 2)
+        if flag == "--gpus":
+            if val not in ("1", "2", "4"):
+                raise ProfileError("Check Glimmer SM86 frontend arguments", 2)
+            gpus_degree = int(val)
+        if flag == "--lora":
+            mf = _modular_flags()
+            if mf is not None:
+                try:
+                    parsed_lora = mf.parse_lora(val)
+                except ValueError as exc:
+                    raise ProfileError(f"--lora: {exc}", 2) from exc
+                lora_path = parsed_lora.path
+                if parsed_lora.scale != 0.0:
+                    has_active_lora = True
+            else:
+                lora_path = val.split(":", 1)[0]
+                has_active_lora = True
+            if Path(lora_path).suffix.lower() != ".gguf":
+                raise ProfileError("--lora needs a .gguf file", 2)
         if flag == "--vision-device" and val not in ("auto", "gpu", "cpu"):
             raise ProfileError("Check Glimmer SM86 frontend arguments", 2)
         if flag in ("--capacity", "--max-context"):
@@ -1100,6 +1128,8 @@ def _validate_glimmer_sm86_args(words: list[str], kv: str | None = None, kv_word
         i += 2
     if "--model-dir" not in seen:
         raise ProfileError("Glimmer SM86 requires --model-dir", 2)
+    if has_active_lora and gpus_degree > 1:
+        raise ProfileError("Glimmer SM86 multi-GPU (--gpus > 1) does not support active --lora yet", 2)
     if seen.intersection(("--cvec-layers", "--cvec-scale", "--cvec-start", "--cvec-gate", "--cvec-deadline")) and "--cvec" not in seen:
         raise ProfileError("Glimmer SM86 control vector options require --cvec", 2)
 
@@ -1125,6 +1155,10 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
                    "--port", str(values["port"])]
     if cli is not None:
         server_args += ["--shutdown-timeout", str(cli.shutdown_timeout)]
+        for option in ("gpu", "replicas", "split", "kv_archive_gb", "vision_mode"):
+            value = getattr(cli, option, None)
+            if value is not None:
+                server_args += ["--" + option.replace("_", "-"), str(value)]
     for key, flag in (("parallel", "--parallel"), ("batch_groups", "--batch-groups"),
                       ("max_queue", "--max-queue"), ("queue_timeout", "--queue-timeout")):
         if values[key] is not None and origins[key] != "run_config":
@@ -1175,9 +1209,23 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
     # --tp, --offload, --cvec, --specdec, --no-... (terminal/modular_flags.py): written into the engine's arguments as the server does at its
     # start, so the plan shows the line that will run. A flag this model family cannot take is a ModularFlagError here (exit code 2).
     effective_cfg = modular_env.apply(effective_cfg, engine=getattr(cli, "engine", "strata") == "strata")
+    if getattr(cli, "gpu", None) is not None:
+        effective_cfg["gpu"] = cli.gpu
+    replica_plans = []
+    if (getattr(cli, "replicas", None) is not None or getattr(cli, "split", None)
+            or effective_cfg.get("split") == "mixed" or getattr(cli, "kv_archive_gb", None) is not None
+            or getattr(cli, "vision_mode", None)):
+        from serve.replicas import gpu_groups, replica_cfg
+        try:
+            modular_env.apply_serve_options(effective_cfg, cli)
+            for i, group in enumerate(gpu_groups(effective_cfg)):
+                child = replica_cfg(effective_cfg, i, group)
+                replica_plans.append({"gpu": group, "engine_argv": _redact_argv(engine_args(child, announce=False))})
+        except ValueError as e:
+            raise ProfileError(str(e), 2) from e
     notes = io.StringIO()
     with contextlib.redirect_stdout(notes):
-        engine_argv = engine_args(effective_cfg)
+        engine_argv = (replica_plans[0]["engine_argv"] if replica_plans else engine_args(effective_cfg))
     if cli_draft_tree_norm is not None:
         engine_argv = _replace_cli_flag(engine_argv, ("--draft-tree",), "--draft-tree", cli_draft_tree_norm)
     for line in modular_env.lines(effective_cfg):
@@ -1192,6 +1240,8 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
             "engine_exe": cfg["exe"], "engine_argv": _redact_argv(engine_argv),
             "kv_type": kv["type"], "kv": {key: value for key, value in kv.items() if key != "type"},
             "notes": [line for line in (moved_notes.getvalue() + notes.getvalue()).splitlines() if line]}
+    if replica_plans:
+        plan["replicas"] = replica_plans
     # The SM86 Glimmer runner speaks ATEM. Only its dedicated frontend can drive it.
     if _glimmer_exe_name(cfg["exe"]) == "tundra-glimmer-sm86" and getattr(cli, "engine", "strata") == "strata":
         disables = effective_cfg.get(modular_env.MARK, {}).get("disable") or []
@@ -1208,7 +1258,7 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
         _validate_glimmer_sm86_args(words, kv["engine"][1] if kv["type"] != "auto" and kv["engine"][:1] == ["--kv-type"] else None,
                                     modular_env.kv_sm86_words(effective_cfg))
         server_args = [str(frontend), "serve", "--runner", cfg["exe"], *words,
-                       "--host", host, "--port", str(values["port"])]
+                       "--host", host, "--port", str(values["port"]), *modular_env.agent_argv(effective_cfg)]
         plan["server_argv"] = server_args
     return plan, server_args
 
@@ -1299,6 +1349,24 @@ def _serve_foreground(server_main, args: list[str], plan: dict, *, output: str, 
     return server_main(args, interrupt_exit_code=130)
 
 
+def _serve_is_offline(a: argparse.Namespace, plan: dict | None = None, args=None) -> bool:
+    """True when this serve runs offline: --offline, or a saved profile or run config that says "offline": true."""
+    effective = (plan or {}).get("effective") or {}
+    return bool(getattr(a, "offline", False) or effective.get("offline") or "--offline" in (args or ()))
+
+
+def _update_notice(a: argparse.Namespace, *, offline: bool = False) -> None:
+    """One line on stderr when a newer release is out: read from a daily cache, checked in the background, silent on failure.
+    An offline server asks nothing at all."""
+    if offline or getattr(a, "offline", False):
+        return
+    try:
+        from strata_cli import updater as release_updater
+        release_updater.check_for_update_notice(flag=bool(getattr(a, "no_update_check", False)), offline=offline)
+    except Exception:  # noqa: BLE001 - the notice never stops a server from starting
+        pass
+
+
 def _serve(a: argparse.Namespace) -> int:
     if a.output == "json" and not a.plan:
         return _serve_error(a, "--output json requires --plan; use --output jsonl for foreground events")
@@ -1326,6 +1394,8 @@ def _serve(a: argparse.Namespace) -> int:
         raise
     if a.plan:
         return _success({"plan": plan}, machine=a.output == "json")
+    if not a.quiet and a.engine != "mock":
+        _update_notice(a, offline=_serve_is_offline(a, plan, args))
     if _glimmer_exe_name(plan["engine_exe"]) == "tundra-glimmer-sm86" and a.engine == "strata":
         from serve import modular_env
         return subprocess.call([sys.executable, *args], env=modular_env.scrub(os.environ.copy()))
@@ -2593,6 +2663,10 @@ def _run(a: argparse.Namespace) -> int:
             return _components_backends(a)
         if a.command == "components" and a.components_command == "engine":
             return _components_engine(a)
+        if a.command == "update":
+            from strata_cli import updater as release_updater
+            if release_updater.wants_release_path(a):
+                return release_updater.run(a)
         if a.command == "update" or (a.command == "components" and a.components_command in ("update", "rollback", "install-file", "engines", "use", "remove", "add-build")):
             from strata_cli import update_cmd
             return update_cmd.run(a)

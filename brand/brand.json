@@ -5,7 +5,7 @@
   "repo_slug": "alesha-pro/Tundra",
   "update_feed_url": "",
   "api_owned_by": "tundra",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "tagline": "Ampere-first LLM inference engine.",
   "palette": {"background": "#F8FAFC", "foreground": "#0F172A", "accent": "#0369A1"}
 }

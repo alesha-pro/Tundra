@@ -1,0 +1,37 @@
+{
+ "os": {
+  "name": "Linux",
+  "detail": "Ubuntu 24.04.1 LTS"
+ },
+ "gpus": [
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "total_mib": 24576,
+   "used_mib": 600,
+   "display": true,
+   "compute_cap": "8.6"
+  }
+ ],
+ "driver": "610.43.02",
+ "cuda_driver": "13.3",
+ "ram": {
+  "total_gib": 15.5,
+  "available_gib": 11.2
+ },
+ "cpu": {
+  "name": "AMD Ryzen 5 3600 6-Core Processor",
+  "threads": 12,
+  "isa": [
+   "AVX2"
+  ]
+ },
+ "disk": {
+  "type": "nvme",
+  "free_gib": 300.0,
+  "path": "models"
+ },
+ "cuda_runtime": {
+  "cudart": true,
+  "cublas": true
+ }
+}

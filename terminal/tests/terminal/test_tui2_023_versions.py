@@ -39,9 +39,9 @@ class VersionBump(unittest.TestCase):
         # 0.2.21.1 (Control-only: the Inkling planner on HIP #7022, the install folder #7012): the Terminal is 0.2.21.1 and Control 0.1.68; the app stays 0.2.21 and every engine package 0.1.67 (the v0.2.21 files).
         # 0.2.21.2 (Control-only again: Inkling reads the config's thinking level #7035 and names its tool results #7051, the engine READY wait follows the load #7060, the page says where the API key comes from #7063, the conversation cache grows with the RAM #7044): the Terminal is 0.2.21.2 and Control 0.1.68.1 (0.1.68.1, not 0.1.69: the next engine number stays free, as 0.1.60.1 did); the app stays 0.2.21 and every engine package 0.1.67.
         # 0.2.43 (Strata 0.2.43 release: app and Terminal 0.2.43, Control and rebuilt engines 0.1.95).
-        # Tundra 0.2.1: the product has its own version line. Control and the engines keep the build number 0.1.95,
+        # Tundra 0.2.2: the product has its own version line. Control and the engines keep the build number 0.1.95,
         # which the per-model minimum-engine tables compare against.
-        self.assertEqual(strata_cli.PRODUCT_VERSION, "0.2.1")
+        self.assertEqual(strata_cli.PRODUCT_VERSION, "0.2.2")
         self.assertEqual(strata_cli.version(), "0.1.95")             # the CMake project version: Control
         self.assertEqual(first("../engine/CMakeLists.txt", r"^project\(strata VERSION ([0-9.]+) "), "0.1.95")
         # the Metal engine's --version: the release script passes <engine version>-metal (tools/packaging/mac/build_engine.sh); a plain cmake build keeps this default
@@ -70,12 +70,12 @@ class VersionBump(unittest.TestCase):
     def test_version_prints_the_product_and_the_build(self):
         done = subprocess.run([sys.executable, str(ROOT / "strata.py"), "--version"], capture_output=True, text=True, cwd=str(ROOT),
                               env={**os.environ, "STRATA_NO_HANDOVER": "1"})
-        self.assertTrue(done.stdout.startswith(f"{CLI_PROG} 0.2.1 (python "), done.stdout)
+        self.assertTrue(done.stdout.startswith(f"{CLI_PROG} 0.2.2 (python "), done.stdout)
         self.assertNotIn("build", done.stdout)
         # the updater's start test of a Control it has just installed still reads the build number of the files
         probe = subprocess.run([sys.executable, str(ROOT / "strata.py"), "--version"], capture_output=True, text=True, cwd=str(ROOT),
                                env={**os.environ, "STRATA_NO_HANDOVER": "1", "STRATA_NO_ACQUIRE": "1"})
-        self.assertTrue(probe.stdout.startswith(f"{CLI_PROG} 0.2.1 (build 0.1.95;"), probe.stdout)
+        self.assertTrue(probe.stdout.startswith(f"{CLI_PROG} 0.2.2 (build 0.1.95;"), probe.stdout)
 
 
 class UpdateFromTheLastRelease(test_updater.UpdaterCase):

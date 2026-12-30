@@ -1,0 +1,26 @@
+{
+ "os": {
+  "name": "Linux",
+  "detail": "Ubuntu 24.04.1 LTS"
+ },
+ "gpus": [],
+ "driver": null,
+ "cuda_driver": null,
+ "ram": {
+  "total_gib": 31.3,
+  "available_gib": 28.0
+ },
+ "cpu": {
+  "name": "AMD Ryzen 7 5700G with Radeon Graphics",
+  "threads": 16,
+  "isa": [
+   "AVX2"
+  ]
+ },
+ "disk": {
+  "type": "nvme",
+  "free_gib": 200.0,
+  "path": "models"
+ },
+ "cuda_runtime": null
+}

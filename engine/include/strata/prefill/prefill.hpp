@@ -107,7 +107,8 @@ public:
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
     // On the owning device, after graph capture and before lending any expert slots.
-    uint64_t prepare_residency(int64_t chunk,execution::ExecutionBudget budget);
+    uint64_t prepare_residency(int64_t chunk, execution::ExecutionBudget budget, uint64_t wanted = 0, int64_t tail = -1);
+    static bool ampere_prompt();
     int64_t chunk() const;
 #ifdef STRATA_RTX30_CUDA
     int64_t chunk_max() const;
@@ -401,6 +402,9 @@ public:
     /// `by_default`: this path is one the share was measured on (CUDA, one GPU, no batch slots), so with the variable unset
     /// the share is on for chunks below 1024 tokens (STRATA_PREFILL_CPU_SHARE=0 turns it off).
     static void arm_cpu_share(bool applies, bool by_default = false);
+    /// STRATA_DBG_ROUTE_OVERRIDE, when the engine ends: true when the variable is unset or every record of its file was
+    /// used; otherwise false with the reason in `err` (the file was never read or was rejected, or records were never used).
+    static bool route_override_done(std::string& err);
     /// BW-H: a layer split (before arm_cpu_share): arms the default share with the link rule when `floor_ms` (the stages' stream floors summed, share_rules.hpp link_rule_floor) raises the limit above 3,072;
     /// STRATA_PREFILL_CPU_SHARE_AUTO=0 or an explicit STRATA_PREFILL_CPU_SHARE leave it as it was.  `all_cc120`: every stage's card is compute capability 12.0 (the class measured; =1 asks for any).
     static bool arm_cpu_share_split(bool applies, double floor_ms, int pool_workers, bool all_cc120);
@@ -457,7 +461,8 @@ public:
 
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                      bool owned_pages, bool src, int64_t tail = -1, bool compact = false);
+                                      bool owned_pages, bool src, int64_t tail = -1, bool compact = false,
+                                      uint64_t* region_charge = nullptr);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages

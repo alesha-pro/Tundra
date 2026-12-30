@@ -3,10 +3,12 @@
 #include "strata/hy41/own_decode.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -161,6 +163,76 @@ __global__ void dequant_k(int type, const unsigned char* blocks, long long row0,
 
 // ------------------------------------------------------------------ BF16 matvec
 
+// Each warp owns 32 output rows and 16 tokens. Use two BF16 components
+// of the FP32 activation, without an activation buffer or expanded weights.
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void split_pair(float2 v, unsigned& hi, unsigned& lo) {
+    const auto a = __float22bfloat162_rn(v);
+    const auto f = __bfloat1622float2(a);
+    const auto b = __floats2bfloat162_rn(v.x - f.x, v.y - f.y);
+    hi = __bfloat16_as_ushort(a.x) | (unsigned(__bfloat16_as_ushort(a.y)) << 16);
+    lo = __bfloat16_as_ushort(b.x) | (unsigned(__bfloat16_as_ushort(b.y)) << 16);
+}
+
+__device__ __forceinline__ void accumulate(float (&d)[4], const unsigned (&a)[4], const unsigned (&b)[2]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+#endif
+
+__global__ __launch_bounds__(128) void prompt_product(const float2* x, const unsigned* w, float* y,
+                                                      int k, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    const int warp = threadIdx.x / 32, group = (threadIdx.x / 4) % 8, pair = threadIdx.x % 4;
+    const int row = blockIdx.x * 64 + (warp % 2) * 32;
+    const int col = blockIdx.y * 32 + (warp / 2) * 16;
+    if (row >= rows || col >= tokens) return;
+    const int stride = k / 2;
+    x += size_t(blockIdx.z) * tokens * stride;
+    w += size_t(blockIdx.z) * rows * stride;
+    y += size_t(blockIdx.z) * tokens * rows;
+    float sum[2][2][4] = {};
+    #pragma unroll 2
+    for (int p = pair; p < stride; p += 8) {
+        unsigned a[2][4], hi[2][2], lo[2][2];
+        #pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            const unsigned* r = w + (row + group + m * 16) * stride + p;
+            a[m][0] = r[0];
+            a[m][1] = r[8 * stride];
+            a[m][2] = r[4];
+            a[m][3] = r[8 * stride + 4];
+            const int t = col + group + m * 8;
+            const float2* v = x + (t < tokens ? t : 0) * stride + p;
+            split_pair(v[0], hi[m][0], lo[m][0]);
+            split_pair(v[4], hi[m][1], lo[m][1]);
+        }
+        #pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                accumulate(sum[m][n], a[m], hi[n]);
+                accumulate(sum[m][n], a[m], lo[n]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int t = col + 8 * n + 2 * pair + i % 2;
+            const int r = row + group + 8 * (i / 2);
+            if (t < tokens) {
+                y[t * rows + r] = sum[0][n][i];
+                y[t * rows + r + 16] = sum[1][n][i];
+            }
+        }
+    }
+#endif
+}
+
 /// Element i of a row belongs to lane (i >> 3) & 31; a lane adds its elements in increasing i with one fma chain a
 /// column; the 32 partials are added by the xor butterfly 16, 8, 4, 2, 1.
 template <int NC, bool VEC, bool XV>
@@ -280,6 +352,21 @@ bool dequant_f32(int type, const void* blocks, std::int64_t row0, std::int64_t r
     return true;
 }
 
+bool bf16_prompt(const float* x, const void* w, float* y, int k, int rows, int heads, int tokens, void* stream) {
+    if (tokens < 32 || tokens > 65536 || heads < 1 || heads > 65535 ||
+        k < 16 || k > 32768 || k % 16 || rows < 32 || rows > 32768 || rows % 32 ||
+        !aligned16(x) || !aligned16(w)) return false;
+    const char* enabled = std::getenv("TUNDRA_HY41_BF16_PROMPT");
+    if (!enabled || !*enabled) enabled = std::getenv("STRATA_HY41_BF16_PROMPT");
+    if (enabled && enabled[0] == '0' && !enabled[1]) return false;
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, prompt_product) != cudaSuccess || attr.ptxVersion < 80) return false;
+    const dim3 grid((rows + 63) / 64, (tokens + 31) / 32, heads);
+    prompt_product<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float2*>(x), static_cast<const unsigned*>(w), y, k, rows, tokens);
+    return true;
+}
+
 void bf16_gemv(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, void* stream) {
     bf16_gemv_cols(x, w, y, n_in, n_out, 1, stream);
 }
@@ -288,6 +375,8 @@ void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64
                     void* stream) {
     need_stream("bf16_gemv", stream);
     if (n_in < 2 || n_in % 2 != 0 || n_out < 1 || ncols < 1) throw std::invalid_argument("bf16_gemv: bad shape");
+    if (ncols >= 32 && n_in <= 32768 && n_out <= 32768 &&
+        bf16_prompt(x, w, y, int(n_in), int(n_out), 1, ncols, stream)) return;
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* wv = reinterpret_cast<const unsigned short*>(w);
     for (int c0 = 0; c0 < ncols;) {

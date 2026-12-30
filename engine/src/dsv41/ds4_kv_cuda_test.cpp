@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Exercise the production kernels without a model pack.
 #include "ds4_kv_ops.cuh"
+#include "ds4_iq.cuh"
+#include "ds4_plan.hpp"
+#include "strata/dsv41/sampler.hpp"
+#include "strata/quant/dequant.hpp"
+#include <random>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +15,9 @@
 #include <vector>
 
 using namespace strata::ds4;
+#ifdef DS4_CONTEXT_TEST
+namespace strata::ds4 { bool test_context_slots(std::string&); }
+#endif
 namespace {
 void cuda_check(cudaError_t rc) {
     if (rc != cudaSuccess) {
@@ -30,6 +38,130 @@ template<typename T> struct Buffer {
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
 };
+
+void sampling() {
+    using namespace strata::dsv41k;
+    constexpr int V = 256, T = 64;
+    Buffer<float> logits(T * V);
+    Buffer<int> first(T), replay(T), drafts(T), verify(T);
+    Buffer<SpecList> q(T);
+    for (int t = 0; t < T; ++t)
+        for (int j = 0; j < V; ++j) logits.p[t * V + j] = -float((j - t + V) % V) * .125f;
+    for (float temp : {0.f, .8f}) {
+        SamplerParams p;
+        p.seed = 1214; p.counter = 71; p.top_k = 20; p.top_p = .95f;
+        p.temperature = temp; p.greedy = temp == 0;
+        sample_tokens(logits.p, T, V, nullptr, 0, p, first.p, nullptr);
+        for (int t = 0; t < T; t += 8) {
+            auto pp = p;
+            pp.counter += t;
+            sample_tokens(logits.p + t * V, 8, V, nullptr, 0, pp, replay.p + t, nullptr);
+        }
+        if (temp > 0) {
+            sample_draft(logits.p, T, V, p, q.p, drafts.p, nullptr);
+            sample_verify(logits.p, T, V, p, q.p, drafts.p, verify.p, nullptr);
+        }
+        cuda_check(cudaDeviceSynchronize());
+        int non_top = 0;
+        for (int t = 0; t < T; ++t) {
+            check(first.p[t] == replay.p[t], "sample counter drift");
+            check(first.p[t] >= t && first.p[t] < t + 20, "top-k support");
+            if (!temp) check(first.p[t] == t, "greedy reference");
+            else check(drafts.p[t] == verify.p[t], "identical distributions must accept");
+            non_top += first.p[t] != t;
+        }
+        check(!temp || non_top > 0, "positive temperature stayed greedy");
+        std::printf("PASS sample T=%.1f seed=1214 rows=%d non_top=%d\n", temp, T, non_top);
+    }
+}
+
+// Alias an actual KV suffix with an expert blob. Use powers of two so the
+// integer dot and the FP32 host accumulation agree before SwiGLU.
+void iq_rows(int type, int nt, bool bench) {
+    namespace iq = strata::ds4::gguf::iq;
+    const int D = bench ? 5120 : 512, F = bench ? 2304 : 256;
+    const size_t bytes = size_t(F) * iq::row_bytes(type, D);
+    const size_t prefix = 288 * (plan::base / 4 + 1);
+    const size_t capacity = ((prefix + 255) & ~size_t(255)) + 3 * bytes;
+    Buffer<uint8_t> arena(capacity);
+    plan::Tail tail{arena.p, capacity, 288, 4};
+    int64_t limit = 1048576;
+    uint8_t* blob = tail.take(1, 3 * bytes, limit);
+    check(blob && limit >= plan::base && !tail.capacity(3 * bytes), "lazy grant");
+    std::fill_n(arena.p, prefix, 0xa5);
+    std::mt19937 rng(1214 + type);
+    for (size_t off = 0; off < 3 * bytes; off += iq::block_bytes(type)) {
+        blob[off] = 0; blob[off + 1] = 0x18; // 2^-9
+        for (int i = 2; i < iq::block_bytes(type); ++i) blob[off + i] = uint8_t(rng());
+    }
+    Buffer<int8_t> x(nt * D), h(8 * nt * F);
+    Buffer<float> dx(nt * D / 32), dh(8 * nt * F / 32), ff(8 * nt * F), out(8 * nt * D);
+    Buffer<int> ent(nt), start(2), count(1);
+    Buffer<unsigned long long> ptr(1);
+    for (int i = 0; i < nt * D; ++i) x.p[i] = int(rng() % 31) - 15;
+    for (int i = 0; i < 8 * nt * F; ++i) h.p[i] = int(rng() % 31) - 15;
+    std::fill_n(dx.p, nt * D / 32, 1.f / 64);
+    std::fill_n(dh.p, 8 * nt * F / 32, 1.f / 64);
+    ptr.p[0] = reinterpret_cast<unsigned long long>(blob);
+    count.p[0] = 1; start.p[1] = nt;
+    for (int i = 0; i < nt; ++i) ent.p[i] = i * 8;
+    iq::Args a;
+    a.tg = a.td = type; a.n_embd = D; a.n_ff = F;
+    a.grp_ptr = ptr.p; a.grp_start = start.p; a.grp_ent = ent.p; a.n_groups = count.p;
+    a.tr[1] = bytes; a.tr[2] = 2 * bytes;
+    a.xq = x.p; a.xd = dx.p; a.hq = h.p; a.hd = dh.p; a.h = ff.p; a.part = out.p;
+    auto gate = [&] { check(iq::gate_up(a, 1, nt, nullptr), "IQ gate/up launch"); };
+    auto down = [&] { check(iq::down(a, 1, nt, nullptr), "IQ down launch"); };
+    auto run_pair = [&] { gate(); down(); };
+    run_pair();
+    cuda_check(cudaDeviceSynchronize());
+    std::vector<float> decoded(D);
+    auto dot = [&](int role, int row, int n, const int8_t* v) {
+        check(strata::quant::dequant_row(strata::quant::Type(type), blob + role * bytes + row * iq::row_bytes(type, n),
+                                          decoded.data(), n), "IQ decode");
+        float sum = 0;
+        for (int i = 0; i < n; ++i) sum += decoded[i] * v[i] / 64;
+        return sum;
+    };
+    float worst = 0;
+    for (int t = 0; t < nt; ++t) {
+        for (int r = 0; r < F; r += bench ? 131 : 1) {
+            const float g = dot(0, r, D, x.p + t * D), u = dot(1, r, D, x.p + t * D);
+            const float expect = g / (1.f + std::exp(-g)) * u;
+            const float delta = std::fabs(ff.p[t * 8 * F + r] - expect);
+            check(delta <= 2.e-6f * (1 + std::fabs(expect)), "IQ SwiGLU vs FP32");
+            worst = std::max(worst, delta);
+        }
+        for (int r = 0; r < D; r += bench ? 137 : 1)
+            check(out.p[t * 8 * D + r] == dot(2, r, F, h.p + t * 8 * F), "IQ down vs FP32");
+    }
+    std::printf("PASS %s D=%d F=%d T=%d max_abs_gu=%.8g down=exact\n", iq::name(type), D, F, nt, worst);
+    if (bench) {
+        cudaEvent_t begin, end;
+        cuda_check(cudaEventCreate(&begin)); cuda_check(cudaEventCreate(&end));
+        // Independent inputs: the isolated times need not add up to the
+        // interleaved time (the two projections have different cache reuse).
+        auto elapsed = [&](auto launch) {
+            constexpr int reps = 300;
+            for (int i = 0; i < 10; ++i) launch();
+            cuda_check(cudaEventRecord(begin));
+            for (int i = 0; i < reps; ++i) launch();
+            cuda_check(cudaEventRecord(end)); cuda_check(cudaEventSynchronize(end));
+            float ms = 0;
+            cuda_check(cudaEventElapsedTime(&ms, begin, end));
+            return ms * 1000 / reps;
+        };
+        const float gu_us = elapsed(gate);
+        const float dn_us = elapsed(down);
+        const float pair_us = elapsed(run_pair);
+        std::printf("BENCH %s T=%d bytes=%zu %.3f us/pair %.2f GB/s weights gate_up_us=%.3f down_us=%.3f\n",
+                    iq::name(type), nt, 3 * bytes, pair_us, 3 * bytes / (pair_us * 1000), gu_us, dn_us);
+        cuda_check(cudaEventDestroy(begin)); cuda_check(cudaEventDestroy(end));
+    }
+    cuda_check(cudaMemset(blob, 0, 3 * bytes));
+    cuda_check(cudaDeviceSynchronize());
+    check(std::all_of(arena.p, arena.p + prefix, [](uint8_t v) { return v == 0xa5; }), "KV prefix damaged");
+}
 
 void exceptional(int fmt) {
     constexpr int d = 512;
@@ -223,12 +355,27 @@ void run(cache::KvLayout fmt) {
                 cache::kv_name(fmt.compressed), cache::kv_name(fmt.index), rb, cache::kv_row_bytes(fmt.compressed, d), cache::kv_row_bytes(fmt.index, hd));
 }
 }
-int main() {
+int main(int argc, char** argv) {
     static_assert(cache::selectable);
     int n = 0;
     const cudaError_t rc = cudaGetDeviceCount(&n);
     if (rc == cudaErrorNoDevice || rc == cudaErrorInsufficientDriver || (rc == cudaSuccess && !n)) return 77;
     cuda_check(rc);
+#ifdef DS4_CONTEXT_TEST
+    std::string why;
+    if (!test_context_slots(why)) {
+        std::fprintf(stderr, "FAIL: lazy context: %s\n", why.c_str());
+        return 1;
+    }
+    std::puts("PASS lazy 256K: 7 -> 4 -> 0 expert slots, reset x3, guards, prefix, table and bytes");
+#endif
+    sampling();
+    const bool bench = argc > 1 && !std::strcmp(argv[1], "--bench");
+    for (int type : {16, 18})
+        for (int nt : {1, 2, 4, 5, 7, 8, 9, 15, 16}) {
+            if (bench && nt != 1 && nt != 4 && nt != 8 && nt != 16) continue;
+            iq_rows(type, nt, bench);
+        }
     run({});
     for (int f : {kKvBf16, cache::kKvF16, kKvFp8, cache::kKvQ8, cache::kKvQ4}) run({f, f, f});
 }

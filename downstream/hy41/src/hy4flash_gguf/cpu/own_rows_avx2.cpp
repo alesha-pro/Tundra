@@ -16,7 +16,16 @@ namespace {
 // activations in [-127,127]. The signed scale enters the widening madd.
 template<int T>
 inline __m256i unpack(const uint8_t* p, int g) {
-    if constexpr (T == 11) {
+    if constexpr (T == 10) {
+        return _mm256_and_si256(_mm256_srli_epi16(load256(p+16+32*(g/4)), 2*(g&3)), _mm256_set1_epi8(3));
+    } else if constexpr (T == 41) {
+        const uint32_t bits = lowbit::u32(p + 18*(g >> 2) + 2 + 4*(g & 3));
+        const auto bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(int(bits)),
+            _mm256_set_epi64x(0x0303030303030303LL,0x0202020202020202LL,0x0101010101010101LL,0));
+        const auto sel = _mm256_set1_epi64x(0x8040201008040201ULL);
+        const auto pos = _mm256_cmpeq_epi8(_mm256_and_si256(bytes,sel),sel);
+        return _mm256_sub_epi8(_mm256_and_si256(pos,_mm256_set1_epi8(2)),_mm256_set1_epi8(1));
+    } else if constexpr (T == 11) {
         const auto lo = _mm256_and_si256(_mm256_srli_epi16(load256(p+32+32*(g/4)), 2*(g&3)), _mm256_set1_epi8(3));
         // Align the sign plane with bit 2. A cleared high bit subtracts 4.
         const auto h = g>=2 ? _mm256_srli_epi16(load256(p),g-2) : _mm256_slli_epi16(load256(p),2-g);
@@ -117,7 +126,8 @@ inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* co
             if constexpr (N > 1 && (T == 11 || T == 16 || T == 18 || T == 22)) {
                 if (b+2 < k/256) _mm_prefetch(reinterpret_cast<const char*>(p+2*lowbit::bytes(T)), _MM_HINT_T0);
             }
-            const float d = h2f(lowbit::d<T>(p)) * lowbit::unit<T>();
+            const float d = T == 41 ? 0.f : h2f(lowbit::d<T>(p)) * lowbit::unit<T>();
+            const float dmin = T == 10 ? h2f(lowbit::u16(p + 82)) : 0.f;
             // The shift counts, half-scale fields and four accumulator
             // indices are all constant for a given superblock group.
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
@@ -131,9 +141,16 @@ inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* co
                 const int g = paired ? step/2 + 4*(step&1) : step;
                 const auto q = dot_bytes<T>(p,g);
                 const auto scale = group_scale<T>(p,g,q);
+                const float dg = T == 41 ? h2f(lowbit::q1_d(p, g)) : d;
+                __m256i q2_mins = _mm256_setzero_si256();
+                if constexpr (T == 10) {
+                    q2_mins = _mm256_set_m128i(_mm_set1_epi16(short(-lowbit::q2_min(p,g,1))),
+                                               _mm_set1_epi16(short(-lowbit::q2_min(p,g,0))));
+                }
                 for (int t=0; t<N; ++t) {
                     const auto& a = ab(act[t])[8*b+g];
-                    const auto pairs = _mm256_maddubs_epi16(q.magnitude,_mm256_sign_epi8(load256(a.q),q.sign));
+                    const auto aq = load256(a.q);
+                    const auto pairs = _mm256_maddubs_epi16(q.magnitude,_mm256_sign_epi8(aq,q.sign));
                     auto& s = sums[t][g&3];
                     const auto dots = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs,scale));
                     if constexpr (T == 40) {
@@ -141,7 +158,12 @@ inline void dot_chunk(const uint8_t* w, size_t stride, int64_t k, const void* co
                                                        _mm_set1_ps(lowbit::nv_scale(p,g,0)));
                         s = _mm256_fmadd_ps(dots, _mm256_mul_ps(ds,_mm256_set1_ps(a.d)), s);
                     } else {
-                        s = _mm256_fmadd_ps(dots,_mm256_set1_ps(d*a.d),s);
+                        s = _mm256_fmadd_ps(dots,_mm256_set1_ps(dg*a.d),s);
+                        if constexpr (T == 10) {
+                            const auto asums = _mm256_maddubs_epi16(_mm256_set1_epi8(1),aq);
+                            const auto mdots = _mm256_cvtepi32_ps(_mm256_madd_epi16(asums,q2_mins));
+                            s = _mm256_fmadd_ps(mdots,_mm256_set1_ps(dmin*a.d),s);
+                        }
                         if constexpr (T == 13) {
                             const float bias = -h2f(lowbit::u16(p+2)) * lowbit::q5_min(p,g);
                             s = _mm256_fmadd_ps(_mm256_setr_ps(bias,0,0,0,0,0,0,0), _mm256_set1_ps(a.s), s);
@@ -313,16 +335,18 @@ bool weighted_half_avx2(const float* parts, const float* weights, uint32_t mask,
 DotRowsFn lowbit_avx2(int type) {
     switch (type) {
 #ifdef STRATA_HY41_SM86_MOE
-        case 13: return dot_lowbit<13>;
-        case 23: return dot_lowbit<23>;
         case 40: return dot_lowbit<40>;
 #endif
+        case 10: return dot_lowbit<10>;
         case 11: return dot_lowbit<11>;
+        case 13: return dot_lowbit<13>;
         case 16: return dot_lowbit<16>;
         case 17: return dot_lowbit<17>;
         case 18: return dot_lowbit<18>;
         case 21: return dot_lowbit<21>;
         case 22: return dot_lowbit<22>;
+        case 23: return dot_lowbit<23>;
+        case 41: return dot_lowbit<41>;
         default: return nullptr;
     }
 }

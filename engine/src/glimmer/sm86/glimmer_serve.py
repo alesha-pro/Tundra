@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Chat with a packed INT4 or GGUF target, image encoder and DFlash-2 assistant."""
 import argparse
+import importlib.util
 import json
 import re
 import signal
@@ -16,6 +17,54 @@ from glimmer_protocol import Channels, Policy, fail, history
 
 MODEL = "muse-glimmer"
 EFFORTS = ("low", "medium", "high", "xhigh")
+THINK = " to=self<|message|>"
+
+
+def agent_layer():
+    """terminal/serve/agent_template.py, the same clock and rules as the main server's. Loaded only when asked for."""
+    if "agent_template" not in sys.modules:
+        here = Path(__file__).resolve()
+        roots = (here.parent, *here.parents[3:5])
+        path = next((r / "terminal/serve/agent_template.py" for r in roots
+                     if (r / "terminal/serve/agent_template.py").is_file()), None)
+        if path is None:
+            fail("the agent mode needs terminal/serve/agent_template.py next to this frontend")
+        spec = importlib.util.spec_from_file_location("agent_template", path)
+        module = sys.modules["agent_template"] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return sys.modules["agent_template"]
+
+
+def native_effort(word):
+    """The level of this model behind a level or a mode of the agent layer. It has no level above xhigh."""
+    word = agent_layer().native_effort(word)
+    return {"none": "low", "max": "xhigh"}.get(word, word)
+
+
+def agent_request(request, settings, default):
+    """(request, Plan or None, layer or None). The request comes back as it is when nothing asks for the agent mode."""
+    kwargs = request.get("chat_template_kwargs")
+    if settings is None and not any(name in source for name in ("agent_template", "clock_inject")
+                                    for source in (request, kwargs if isinstance(kwargs, dict) else {})):
+        return request, None, None
+    layer = agent_layer()
+    request, plan = layer.plan(request, "openai", settings or layer.OFF, default)
+    if plan and plan.template:
+        request = {**request, "reasoning_effort": native_effort(request.get("reasoning_effort", default))}
+        if plan.effort == "none":
+            request["enable_thinking"] = False
+    return request, plan, layer if plan else None
+
+
+def clocked(messages, policy, layer):
+    """The clock opens the thinking, in the prompt and in the parser alike; without thinking it ends the last message."""
+    if not isinstance(messages[-1], dict) or messages[-1].get("role") == "assistant":
+        return messages
+    stamp = layer.clock_text(layer.agent_step(messages))
+    if policy.thinking is False:
+        return layer.with_reminder(messages, stamp)
+    policy.prefix = THINK + stamp
+    return messages
 
 
 class ChatFormat:
@@ -33,10 +82,12 @@ class ChatFormat:
         env.globals["raise_exception"] = fail
         self.template = env.from_string(source)
 
-    def encode(self, messages, effort, date=None, policy=None, images=None):
+    def encode(self, messages, effort, date=None, policy=None, images=None, layer=None):
         if effort not in EFFORTS:
             fail("unsupported reasoning_effort")
         policy = policy or Policy({})
+        if layer:                               # the clocks in the earlier reasoning stay whole whatever the template trims
+            messages, restore = layer.hide_clocks(messages, ("reasoning_content", "reasoning"))
         messages = history(messages, images)
         # The native template has no tool_choice or thinking switch.
         # Restrict available schemas and prime the corresponding recipient.
@@ -50,7 +101,7 @@ class ChatFormat:
             messages=messages, tools=policy.tools,
             reasoning_effort=effort, add_generation_prompt=True, bos_token=self.bos,
             current_date=date or datetime.now(timezone.utc).date().isoformat())
-        return self.tok.encode(text + policy.prefix, add_special_tokens=False).ids
+        return self.tok.encode((restore(text) if layer else text) + policy.prefix, add_special_tokens=False).ids
 
     def decode(self, ids, policy=None):
         channels = Channels(policy or Policy({}), lambda delta: None)
@@ -78,6 +129,8 @@ class Runner:
             value = getattr(args, flag, None)
             if value is not None:
                 cmd.extend(["--" + flag.replace("_", "-"), str(value)])
+        for lora_spec in (getattr(args, "lora", None) or ()):
+            cmd.extend(["--lora", str(lora_spec)])
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      text=True, bufsize=1)
         try:
@@ -135,10 +188,17 @@ class Runner:
         limit = request.get("max_completion_tokens", request.get("max_tokens", self.args.max_tokens))
         if type(limit) is not int or not 1 <= limit <= 16384:
             fail("max_tokens must be an integer in [1,16384]")
+        request, agent, layer = agent_request(request, getattr(self.args, "agent", None),
+                                              getattr(self.args, "agent_effort", None) or self.args.reasoning_effort)
         policy = Policy(request)
         effort = request.get("reasoning_effort", self.args.reasoning_effort)
+        messages = request.get("messages")
+        if agent and isinstance(messages, list) and messages:
+            messages = agent.apply(messages, policy.tools, {})[0]
+            if agent.clock:
+                messages = clocked(messages, policy, layer)
         urls = []
-        ids = self.format.encode(request.get("messages"), effort, policy=policy, images=urls)
+        ids = self.format.encode(messages, effort, policy=policy, images=urls, **({"layer": layer} if agent and agent.clock else {}))
         if urls:
             if self.vision is None:
                 from glimmer_vision import Vision
@@ -357,18 +417,32 @@ def main():
                         help="Disable KV prefix cache reuse between turns")
     parser.add_argument("--prompt-cache", choices=(0, 1), type=int, default=1)
     parser.add_argument("--max-tokens", type=int, default=2048)
-    parser.add_argument("--reasoning-effort", choices=EFFORTS, default="low")
+    parser.add_argument("--reasoning-effort", choices=(*EFFORTS, "none", "max", "chat", "brainstorm"), default="low",
+                        help="chat and brainstorm need --agent-template on; without it none is low and max is xhigh")
+    parser.add_argument("--agent-template", choices=("off", "on"), default="off",
+                        help="working rules for agents in the system message (terminal/serve/agent_template.py)")
+    parser.add_argument("--clock-inject", choices=("off", "on"),
+                        help="the UTC time and the step number at the start of the thinking; follows --agent-template")
     parser.add_argument("--cvec", type=Path)
     parser.add_argument("--cvec-scale", type=float)
     parser.add_argument("--cvec-layers")
     parser.add_argument("--cvec-start", type=int)
     parser.add_argument("--cvec-gate", choices=("think", "always"))
     parser.add_argument("--cvec-deadline", type=int)
+    parser.add_argument("--lora", action="append", default=[],
+                        help="Runtime GGUF LoRA adapter PATH[:SCALE] (repeatable)")
     parser.add_argument("--prompt")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18000)
     args = parser.parse_args()
     args.no_prompt_cache = args.no_prompt_cache or not args.prompt_cache
+    args.agent, args.agent_effort = None, args.reasoning_effort
+    if args.reasoning_effort in ("chat", "brainstorm") and args.agent_template == "off":
+        parser.error(f"--reasoning-effort {args.reasoning_effort} is a mode of --agent-template on")
+    if args.agent_template == "on" or args.clock_inject == "on":
+        args.agent = agent_layer().Settings(args.agent_template == "on", {"on": True, "off": False}.get(args.clock_inject))
+    if args.reasoning_effort not in EFFORTS:
+        args.reasoning_effort = native_effort(args.reasoning_effort)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     runner = Runner(args)
     try:

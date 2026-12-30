@@ -1,0 +1,37 @@
+{
+ "os": {
+  "name": "Linux",
+  "detail": "Ubuntu 22.04.5 LTS"
+ },
+ "gpus": [
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "total_mib": 24576,
+   "used_mib": 5,
+   "display": false,
+   "compute_cap": "8.6"
+  }
+ ],
+ "driver": "610.43.02",
+ "cuda_driver": "13.3",
+ "ram": {
+  "total_gib": 62.7,
+  "available_gib": 58.0
+ },
+ "cpu": {
+  "name": "Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz",
+  "threads": 20,
+  "isa": [
+   "AVX2"
+  ]
+ },
+ "disk": {
+  "type": "sata-ssd",
+  "free_gib": 700.0,
+  "path": "models"
+ },
+ "cuda_runtime": {
+  "cudart": true,
+  "cublas": true
+ }
+}

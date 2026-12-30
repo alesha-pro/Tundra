@@ -823,7 +823,10 @@ def layer_split_of(cfg: dict) -> bool:
     NemoChonk (ncx) never uses --layer-split (#10329)."""
     if str(cfg.get("arch") or "").lower() in ("nemochonk", "muse-glimmer"):
         return False
-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+    args = cfg.get("args") or []
+    if "--mixed-replica-pair" in args and "--native" in args:
+        return False
+    return len(gpu_list(cfg)) > 1 and "--peer-device" not in args
 
 
 def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> str | None:

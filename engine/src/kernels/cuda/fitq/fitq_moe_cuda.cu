@@ -516,6 +516,7 @@ __device__ __forceinline__ void moe_dot_fast(
 
                 uint32_t q0 = 0u, q1 = 0u;
                 dev::decode_half_row_precomputed(p, sw[cur], q0, q1);
+                __syncwarp();
                 const uint32_t col = (tj << 4) + static_cast<uint32_t>(half << 3);
                 #pragma unroll
                 for (int c = 0; c < T_CNT; ++c) {
@@ -560,6 +561,7 @@ __device__ __forceinline__ void moe_dot_fast(
                     const uint32_t* src = w32 + (static_cast<size_t>(ti) * kt + tj) * static_cast<size_t>(hc.w_words);
                     dev::load_tile_smem(src, sw[0], hc.w_words, lane);
                     dev::decode_half_row_hoisted(hc, sw[0], row_in_tile, half, q0, q1);
+                    __syncwarp();
                 }
                 q0 ^= xor_mask; q1 ^= xor_mask;
                 #pragma unroll
@@ -1542,133 +1544,16 @@ __device__ __forceinline__ void ldmatrix_x4(
 #endif
 }
 
-// ---- Zero-spill compact specialized decoders for ALL sc_mode==0 codes (Fq2p5..Fq4p5, T3p5, T4 -> >97% of experts) ----
-struct FastLaneK8 {
-    uint32_t pk;    // i0a | (i0b<<8) | (fw_idx<<16) | (fs0<<24)
-    uint32_t perm0;
-    uint32_t perm1;
-};
-
-__device__ __forceinline__ FastLaneK8 make_fast_k8(int row_in_tile, int half, int fb) {
-    FastLaneK8 f{};
-    const int t0 = 4 * row_in_tile + 2 * half;
-    int s0 = (t0 + 1) * 8 - 32;
-    if (s0 < 0) s0 += 512;
-    const uint32_t i0 = static_cast<uint32_t>(s0 >> 5);
-    const uint32_t i1 = (i0 + 1u == 16u) ? 0u : (i0 + 1u);
-    const int off = s0 & 31;
-    f.perm0 = (off == 0) ? 0x7654u : (off == 8) ? 0x6543u : (off == 16) ? 0x5432u : 0x4321u;
-    f.perm1 = (off == 0) ? 0x6543u : (off == 8) ? 0x5432u : (off == 16) ? 0x4321u : 0x3210u;
-    const uint32_t fw_idx = static_cast<uint32_t>((fb == 1) ? (16 + (t0 >> 3)) : (16 + (t0 >> 2)));
-    const uint32_t fs0 = static_cast<uint32_t>((fb == 1) ? (t0 & 7) : (2 * (t0 & 3)));
-    f.pk = i0 | (i1 << 8) | (fw_idx << 16) | (fs0 << 24);
-    return f;
-}
-
-template <bool IS_Q3, int FB>
-__device__ __forceinline__ void decode_fast_k8(
-    const FastLaneK8& f, int half, const uint32_t* __restrict__ sw, uint32_t& q0, uint32_t& q1) {
-    const uint32_t w0 = sw[f.pk & 255u];
-    const uint32_t w1 = sw[(f.pk >> 8) & 255u];
-    const uint32_t st0 = __byte_perm(w1, w0, f.perm0);
-    const uint32_t st1 = __byte_perm(w1, w0, f.perm1);
-    const uint32_t A0 = st0 * (half ? 0x67BC822Du : 0xA4B0A0D3u);
-    const uint32_t A1 = st1 * (half ? 0xED744423u : 0x56A38BFBu);
-    uint32_t c0 = A0 - 15u * ((A0 >> 4) & 0x0F0F0F0Fu);
-    uint32_t c1 = A1 - 15u * ((A1 >> 4) & 0x0F0F0F0Fu);
-    if constexpr (IS_Q3) {
-        c0 += (st0 * (half ? 0x30541CA5u : 0xCA260199u)) & 0x0F0F0F0Fu;
-        c1 += (st1 * (half ? 0x6764AA37u : 0xE0A3BAE7u)) & 0x0F0F0F0Fu;
-    }
-    const uint32_t fw = sw[(f.pk >> 16) & 255u];
-    const uint32_t fs0 = f.pk >> 24;
-    if constexpr (FB == 1) {
-        q0 = c0 + (((fw >> fs0) & 0x01010101u) << 3);
-        q1 = c1 + (((fw >> (fs0 + 1u)) & 0x01010101u) << 3);
-    } else {
-        q0 = c0 + (((fw >> fs0) & 0x03030303u) << 2);
-        q1 = c1 + (((fw >> (fs0 + 2u)) & 0x03030303u) << 2);
-    }
-}
-
-struct FastLaneFq3p5 {
-    uint32_t pk;   // i0a | (i0b<<8) | (off0<<16) | (fw_idx<<24)
-    uint32_t fs0;
-};
-
-__device__ __forceinline__ FastLaneFq3p5 make_fast_fq3p5(int row_in_tile, int half) {
-    FastLaneFq3p5 f{};
-    const int t0 = 4 * row_in_tile + 2 * half;
-    int s0 = (t0 + 1) * 6 - 24;
-    if (s0 < 0) s0 += 384;
-    const uint32_t i0 = static_cast<uint32_t>(s0 >> 5);
-    const uint32_t i1 = (i0 + 1u == 12u) ? 0u : (i0 + 1u);
-    const uint32_t off0 = static_cast<uint32_t>(s0 & 31);
-    const uint32_t fw_idx = static_cast<uint32_t>(12 + (t0 >> 2));
-    f.pk = i0 | (i1 << 8) | (off0 << 16) | (fw_idx << 24);
-    f.fs0 = static_cast<uint32_t>(2 * (t0 & 3));
-    return f;
-}
-
-__device__ __forceinline__ void decode_fast_fq3p5(
-    const FastLaneFq3p5& f, int half, const uint32_t* __restrict__ sw, uint32_t& q0, uint32_t& q1) {
-    const uint32_t w0 = sw[f.pk & 255u];
-    const uint32_t w1 = sw[(f.pk >> 8) & 255u];
-    const uint32_t off0 = (f.pk >> 16) & 255u;
-    const uint32_t off1 = off0 + 6u;
-    const uint32_t st0 = __funnelshift_l(w1, w0, off0) >> 8;
-    const uint32_t st1 = (off1 < 32u) ? (__funnelshift_l(w1, w0, off1) >> 8) : ((w1 << (off1 - 32u)) >> 8);
-    const uint32_t A0 = st0 * (half ? 0x67BC822Du : 0xA4B0A0D3u);
-    const uint32_t A1 = st1 * (half ? 0xED744423u : 0x56A38BFBu);
-    const uint32_t fw = sw[f.pk >> 24];
-    q0 = (A0 - 15u * ((A0 >> 4) & 0x0F0F0F0Fu)) + (((fw >> f.fs0) & 0x03030303u) << 2);
-    q1 = (A1 - 15u * ((A1 >> 4) & 0x0F0F0F0Fu)) + (((fw >> (f.fs0 + 2u)) & 0x03030303u) << 2);
-}
-
-// Compact 2-register decoder for ksc=10, L=32, Q3 codes (Fq2p5: fb=0, ww=20; Fq4p5: fb=2, ww=36).
-struct FastLaneK10 {
-    uint32_t idx;  // i0a | (i0b<<8) | (i1a<<16) | (i1b<<24)
-    uint32_t sh;   // off0 | (off1<<8) | (fw_idx<<16) | (fs0<<24)
-};
-
-__device__ __forceinline__ FastLaneK10 make_fast_k10(int row_in_tile, int half) {
-    FastLaneK10 f{};
-    const int t0 = 4 * row_in_tile + 2 * half;
-    int s0 = (t0 + 1) * 10 - 32;
-    if (s0 < 0) s0 += 640;
-    int s1 = s0 + 10;
-    if (s1 >= 640) s1 -= 640;
-    const uint32_t i0a = static_cast<uint32_t>(s0 >> 5);
-    const uint32_t i0b = (i0a + 1u == 20u) ? 0u : (i0a + 1u);
-    const uint32_t i1a = static_cast<uint32_t>(s1 >> 5);
-    const uint32_t i1b = (i1a + 1u == 20u) ? 0u : (i1a + 1u);
-    const uint32_t off0 = static_cast<uint32_t>(s0 & 31);
-    const uint32_t off1 = static_cast<uint32_t>(s1 & 31);
-    const uint32_t fw_idx = static_cast<uint32_t>(20 + (t0 >> 2));
-    const uint32_t fs0 = static_cast<uint32_t>(2 * (t0 & 3));
-    f.idx = i0a | (i0b << 8) | (i1a << 16) | (i1b << 24);
-    f.sh  = off0 | (off1 << 8) | (fw_idx << 16) | (fs0 << 24);
-    return f;
-}
-
-__device__ __forceinline__ void decode_fast_k10(
-    const FastLaneK10& f, int half, bool has_fb2, const uint32_t* __restrict__ sw, uint32_t& q0, uint32_t& q1) {
-    const uint32_t st0 = __funnelshift_l(sw[(f.idx >> 8) & 255u], sw[f.idx & 255u], f.sh & 255u);
-    const uint32_t st1 = __funnelshift_l(sw[f.idx >> 24], sw[(f.idx >> 16) & 255u], (f.sh >> 8) & 255u);
-    const uint32_t A0 = st0 * (half ? 0x67BC822Du : 0xA4B0A0D3u);
-    const uint32_t A1 = st1 * (half ? 0xED744423u : 0x56A38BFBu);
-    const uint32_t c0 = (A0 - 15u * ((A0 >> 4) & 0x0F0F0F0Fu)) + ((st0 * (half ? 0x30541CA5u : 0xCA260199u)) & 0x0F0F0F0Fu);
-    const uint32_t c1 = (A1 - 15u * ((A1 >> 4) & 0x0F0F0F0Fu)) + ((st1 * (half ? 0x6764AA37u : 0xE0A3BAE7u)) & 0x0F0F0F0Fu);
-    if (has_fb2) {
-        const uint32_t fw = sw[(f.sh >> 16) & 255u];
-        const uint32_t fs0 = f.sh >> 24;
-        q0 = c0 + (((fw >> fs0) & 0x03030303u) << 2);
-        q1 = c1 + (((fw >> (fs0 + 2u)) & 0x03030303u) << 2);
-    } else {
-        q0 = c0;
-        q1 = c1;
-    }
-}
+// Reuse shared compact specialized decoders from fitq_dev_codes.cuh.
+using dev::FastLaneK8;
+using dev::make_fast_k8;
+using dev::decode_fast_k8;
+using dev::FastLaneFq3p5;
+using dev::make_fast_fq3p5;
+using dev::decode_fast_fq3p5;
+using dev::FastLaneK10;
+using dev::make_fast_k10;
+using dev::decode_fast_k10;
 
 // Maps any V4 FITQ 2.0 code to its compact L1-I-cache-resident prefill CMODE bucket (0..4):
 //   0: Fq3p5 (ww=28), 1: Fq4 (ww=32), 2: Fq3 (ww=24),
@@ -1859,6 +1744,7 @@ fitq_moe_tc_prefill_4w_k128_kernel(
     const int32_t eid = d_work_eid[wi];
     const FitqDeviceExpertDesc& ex = experts[eid];
     if (!cm_bucketed && fitq_v4_cmode(ex.code) != CMODE) {
+        __syncthreads();
         if (threadIdx.x == 0u) S.cur_wi = wi + static_cast<int32_t>(gridDim.y);
         __syncthreads();
         continue;
@@ -2021,6 +1907,7 @@ fitq_moe_tc_prefill_4w_k128_kernel(
                 *reinterpret_cast<uint2*>(&S.u.main.a[warp][row_in_tile][dec_off1]) = make_uint2(q0, q1);
                 __syncwarp();
                 ldmatrix_x4(a0, a1, a2, a3, &S.u.main.a[warp][a_row][a_c_swiz << 4]);
+                __syncwarp();
             }
 
             #pragma unroll
@@ -2063,6 +1950,7 @@ fitq_moe_tc_prefill_4w_k128_kernel(
                 if (ks < 3u) {
                     __syncwarp();
                     ldmatrix_x4(a0, a1, a2, a3, &S.u.main.a[warp][a_row][a_c_swiz << 4]);
+                    __syncwarp();
                 }
             }
 
@@ -2587,6 +2475,7 @@ __device__ __forceinline__ void moe_dot_sc0_4tile_slice(
                 acc[c] = dp4a_s8(q1, x2.y, acc[c]);
             }
         }
+        __syncwarp();
 
         const bool at_blk_end = ((ch + 1u) % chunks_per_blk == 0u) || (ch + 1u == c_end);
         if (at_blk_end) {
@@ -2646,8 +2535,8 @@ __device__ __forceinline__ void moe_dot_sc0_dispatch(
     }
 }
 
-// ---- M == 1 Ultra-Fast Split-K gate_up (4 warps split K per 16-row tile, 0 atomics, 4x occupancy) ----
-__global__ void __launch_bounds__(128, 6)
+// ---- M == 1 Ultra-Fast Split-K gate_up (4 warps split K per 16-row tile, 0 atomics) ----
+__global__ void __launch_bounds__(128, 4)
 fitq_moe_m1_gu_sc0_kernel(
     const FitqDeviceExpertDesc* __restrict__ experts,
     const int32_t* __restrict__ expert_ids,
@@ -2706,7 +2595,7 @@ fitq_moe_m1_gu_sc0_kernel(
 }
 
 // ---- M = 2..16 Ultra-Fast Deduplicated Split-K gate_up (4 warps split K/tile, single-pass cnt=1..4!) ----
-__global__ void __launch_bounds__(128, 6)
+__global__ void __launch_bounds__(128, 4)
 fitq_moe_dedup_gu_sc0_kernel(
     const FitqDeviceExpertDesc* __restrict__ experts,
     const int32_t* __restrict__ d_n_work,
@@ -2877,8 +2766,8 @@ fitq_moe_m1_down_sc0_kernel(
     }
 }
 
-// ---- M = 2..16 Ultra-Fast Deduplicated down_proj (4-tile cp.async, cnt==1 vs cnt>=2 dynamic, <=64 regs!) ----
-__global__ void __launch_bounds__(256, 3)
+// ---- M = 2..16 Ultra-Fast Deduplicated down_proj (4-tile cp.async, cnt==1 vs cnt>=2 dynamic, 0 spills!) ----
+__global__ void __launch_bounds__(256, 2)
 fitq_moe_dedup_down_sc0_kernel(
     const FitqDeviceExpertDesc* __restrict__ down_experts,
     const int32_t* __restrict__ d_n_work,
@@ -3324,6 +3213,7 @@ fitq_moe_fallback_down_kernel(
                 for (int i = static_cast<int>(lane); i < static_cast<int>(ex.w_words); i += 32) smem_tiles[warp][0][i] = src[i];
                 __syncwarp();
                 dev::decode_half_row_smem(ex.code, smem_tiles[warp][0], row_in_tile, half, q0, q1);
+                __syncwarp();
             }
             const float* xp = xf + col;
             #pragma unroll

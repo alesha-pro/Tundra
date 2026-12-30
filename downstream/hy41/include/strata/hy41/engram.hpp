@@ -6,6 +6,7 @@
 #include <vector>
 
 /// Hash the current token and its history to select rows in the four Engram tables.
+namespace tundra::gpu_plugins { class LoraBankGPU; }
 namespace strata::hy41_flash {
 
 /// The per-table constants the hash needs, as read from the GGUF (see Geometry::engram_tables) plus the token
@@ -56,6 +57,7 @@ void engram_lookup(const float* rows, const float* norm, const float* valid, int
 
 void engram_layer(const float* x, const float* rows, const float* valid, const EngramLayerWeights& w,
                   int n_embd, int hc, int head_dim, int columns, int n_tok, float* out, void* scratch,
-                  void* stream, MatCtx* mc = nullptr);
+                  void* stream, MatCtx* mc = nullptr,
+                  const tundra::gpu_plugins::LoraBankGPU* lora = nullptr, int block = -1);
 
 }  // namespace strata::hy41_flash

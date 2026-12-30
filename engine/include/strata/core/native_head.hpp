@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <memory>
+namespace tundra::comm { struct Projection; }
 
 namespace strata::kernels {
 struct BitplaneHeadHandle;
@@ -11,6 +13,7 @@ struct BitplaneHeadHandle;
 
 namespace strata::artifact::fitq { class FitqArchive; }
 namespace strata::core {
+class NativeDense;
 
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
 /// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
@@ -24,8 +27,12 @@ public:
     NativeHead(const NativeHead&) = delete;
     NativeHead& operator=(const NativeHead&) = delete;
 
-    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1);
+    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1, bool mixed_pair = false);
     bool load_fitq(const strata::artifact::fitq::FitqArchive& archive, int64_t n_in, int64_t n_out, std::string& err);
+    bool distributed() const { return bool(tp_); }
+    void bind_projections(const NativeDense& dense) { dense_ = &dense; }
+    const NativeDense* projections() const { return dense_; }
+    void project(const void* x, float* y, int count, void* stream) const;
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
@@ -63,6 +70,8 @@ public:
 #endif  // STRATA_RTX30_CUDA
 
 private:
+    std::shared_ptr<tundra::comm::Projection> tp_;
+    const NativeDense* dense_ = nullptr;
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;

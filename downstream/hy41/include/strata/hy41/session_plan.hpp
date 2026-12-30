@@ -6,7 +6,11 @@
 #include "strata/hy41/kv_format.hpp"
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <iomanip>
+#include <locale>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 
 namespace strata::hy41_flash {
@@ -41,6 +45,12 @@ struct SessionPlan {
             throw std::invalid_argument("Hy4.1 --expert-predictor is not connected to the native expert cache");
         if (config.specdec_max_draft < 0 || config.specdec_max_draft > 7)
             throw std::invalid_argument("Hy4.1 supports at most seven draft tokens");
+        for (const auto& l : config.lora_adapters) {
+            if (l.path.empty() || !std::isfinite(l.scale))
+                throw std::invalid_argument("Hy4.1 --lora requires a file path and finite scale");
+            if (ranks > 1 && l.scale != 0.0f)
+                throw std::invalid_argument("Hy4.1 multi-GPU TP/EP does not support active --lora yet (Phase 2C)");
+        }
         const bool vision = config.defaults.vision && !config.vision_path.empty();
         const bool ep = config.parallel_mode == ParallelMode::EP && ranks > 1;
         const int tp = ep ? 1 : ranks;
@@ -118,6 +128,16 @@ struct SessionPlan {
             break;
         case SpecDecKind::Off: settings["STRATA_HY4_FLASH_SUFFIX"] = "0"; break;
         default: throw std::invalid_argument("Hy4.1 supports auto, dfly, mtp or off");
+        }
+        for (const auto& l : config.lora_adapters) {
+            if (l.scale_explicit || l.scale != 1.0f) {
+                std::ostringstream sc;
+                sc.imbue(std::locale::classic());
+                sc << l.path << ':' << std::setprecision(9) << l.scale;
+                option("--lora", sc.str());
+            } else {
+                option("--lora", l.path);
+            }
         }
     }
 };

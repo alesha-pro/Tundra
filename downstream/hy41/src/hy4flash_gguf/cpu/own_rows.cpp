@@ -35,7 +35,7 @@ using own::ActBlock;
 bool type_supported(int type) { return block_bytes(type) != 0; }
 int block_elems(int type) { return type == kTypeQ8_0 ? 32 : type_supported(type) ? 256 : 0; }
 std::size_t block_bytes(int type) {
-    if (type == 13 || type == 23 || type == 40) {
+    if (type == 40) {
 #ifdef STRATA_HY41_SM86_MOE
         static const bool enabled = [] {
             const char* v = std::getenv("STRATA_HY41_HYBRID");
@@ -267,18 +267,27 @@ void lowbit_scalar(const uint8_t* w, size_t stride, int64_t k, const void* const
         float sums[32] = {};
         for (int b = 0; b < k / 256; ++b) {
             const auto* p = w + stride*r + b*lowbit::bytes(T);
-            const float d = half_to_float(lowbit::d<T>(p)) * lowbit::unit<T>();
+            const float d = T == 41 ? 0.f : half_to_float(lowbit::d<T>(p)) * lowbit::unit<T>();
+            const float dmin = T == 10 ? half_to_float(lowbit::u16(p + 82)) : 0.f;
             for (int g = 0; g < 8; ++g) {
                 const auto& a = ab(act[t])[8*b + g];
+                const float dg = T == 41 ? half_to_float(lowbit::q1_d(p, g)) : d;
                 for (int i = 0; i < 8; ++i) {
                     const auto word = lowbit::word<T>(p, g, i);
-                    int dot = 0;
-                    for (int j = 0; j < 4; ++j) dot += int8_t(word >> (8*j)) * a.q[4*i + j];
+                    int dot = 0, qsum = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        dot += int8_t(word >> (8*j)) * a.q[4*i + j];
+                        if constexpr (T == 10) qsum += a.q[4*i + j];
+                    }
                     auto& x = sums[8*(g&3) + i];
                     if constexpr (T == 40) {
                         x = std::fmaf(float(dot), lowbit::nv_scale(p, g, i/4) * a.d, x);
+                    } else if constexpr (T == 41) {
+                        x = std::fmaf(float(dot), dg * a.d, x);
                     } else {
-                        x = std::fmaf(float(lowbit::scale<T>(p, g, i/4) * dot), d * a.d, x);
+                        x = std::fmaf(float(lowbit::scale<T>(p, g, i/4) * dot), dg * a.d, x);
+                        if constexpr (T == 10)
+                            x = std::fmaf(float(-lowbit::q2_min(p, g, i/4) * qsum), dmin * a.d, x);
                         if constexpr (T == 13)
                             if (i == 0) x = std::fmaf(-half_to_float(lowbit::u16(p+2)) * lowbit::q5_min(p,g), a.s, x);
                     }
@@ -364,16 +373,18 @@ DotRowsFn Kernels::for_type(int type) const {
 #endif
     switch (type) {
 #ifdef STRATA_HY41_SM86_MOE
-        case 13: return lowbit_scalar<13>;
-        case 23: return lowbit_scalar<23>;
         case 40: return lowbit_scalar<40>;
 #endif
+        case 10: return lowbit_scalar<10>;
         case 11: return lowbit_scalar<11>;
+        case 13: return lowbit_scalar<13>;
         case 16: return lowbit_scalar<16>;
         case 17: return lowbit_scalar<17>;
         case 18: return lowbit_scalar<18>;
         case 21: return lowbit_scalar<21>;
         case 22: return lowbit_scalar<22>;
+        case 23: return lowbit_scalar<23>;
+        case 41: return lowbit_scalar<41>;
         default: return nullptr;
     }
 }

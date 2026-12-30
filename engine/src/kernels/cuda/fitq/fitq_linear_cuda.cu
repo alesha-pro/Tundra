@@ -88,6 +88,7 @@ fitq_linear_unrotated_f32_kernel(
             for (int i = static_cast<int>(lane); i < w_words; i += 32) sw[i] = src[i];
             __syncwarp();
             dev::decode_half_row_smem(code_u8, sw, row_in_tile, half, q0, q1);
+            __syncwarp();
         }
 
         const float* xp = xm + col;
@@ -182,6 +183,7 @@ fitq_linear_decode_a8_kernel(
                 for (int i = static_cast<int>(lane); i < w_words; i += 32) sw[i] = src[i];
                 __syncwarp();
                 dev::decode_half_row_smem(code_u8, sw, row_in_tile, half, q0, q1);
+                __syncwarp();
             }
 
             q0 ^= xor_mask;
@@ -296,6 +298,420 @@ __device__ __forceinline__ void dense_ldmatrix_x4(
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
 #endif
+
+__device__ __forceinline__ void dense_cp_async_16_compat(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    dense_cp_async_16(dst, src);
+#else
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+}
+
+__device__ __forceinline__ void dense_cp_async_commit_compat() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    dense_cp_async_commit();
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void dense_cp_async_wait_compat() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    dense_cp_async_wait<N>();
+#endif
+}
+
+// High-occupancy 8-warp (256 threads/CTA) coalesced double-buffered dense decode kernel (M <= 32).
+// Each CTA computes 1 tile-row (16 output rows) for up to T_CNT tokens, splitting K across all 8 warps
+// (zero atomicAdd when nks == 1, full SM saturation on large N and Split-K fallback on small N).
+// DMODE:
+//   0: Fq2 (8-tile chunks = 128 words = 512 B, requires K % 128 == 0 && a8_blk % 128 == 0)
+//   1: Fq4 (4-tile chunks = 128 words = 512 B)
+//   2: Fq3p5 (4-tile chunks = 112 words = 448 B)
+//   3: Fq3 (4-tile chunks = 96 words = 384 B)
+//   4: Fq2p5 / Fq4p5 (4-tile chunks = 80 / 144 words)
+//   5: Fq5 / Fq5p5 / Fq6 (4-tile chunks = 160 / 176 / 192 words, precomputed V4 with baked xor_mask)
+//   6: Low-bit V16/V8/V4 codes (Fq0p5..Fq1p75, or Fq2 with a8_blk == 64; 4-tile chunks <= 64 words)
+template <int T_CNT, int DMODE>
+__global__ void __launch_bounds__(256, 2)
+fitq_linear_decode_a8_fast_kernel(
+    uint8_t code_u8,
+    const uint32_t* __restrict__ weights,
+    const float* __restrict__ s_row,
+    float unit,
+    float eff_centre,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t a8_blk,
+    uint32_t n_blocks,
+    uint32_t nks,
+    const int8_t* __restrict__ x_q,
+    const float* __restrict__ x_scale,
+    const int32_t* __restrict__ x_sum,
+    float* __restrict__ y_out,
+    int accumulate) {
+    constexpr uint32_t TILES_PER_CHUNK = (DMODE == 0) ? 8u : 4u;
+    constexpr uint32_t MAX_CHUNK_WORDS =
+        (DMODE == 0) ? 128u : (DMODE == 1) ? 128u : (DMODE == 2) ? 112u :
+        (DMODE == 3) ? 96u : (DMODE == 4) ? 144u : (DMODE == 5) ? 192u : 64u;
+    __shared__ alignas(16) uint32_t sw[8][2][MAX_CHUNK_WORDS];
+    __shared__ float s_sd[8][T_CNT][16];
+    __shared__ float s_ss[8][T_CNT][16];
+
+    const uint32_t nt = N >> 4;
+    const uint32_t ti = blockIdx.x;
+    const uint32_t ks = blockIdx.y;
+    const uint32_t m0 = blockIdx.z * static_cast<uint32_t>(T_CNT);
+    if (ti >= nt || ks >= nks || m0 >= M) return;
+
+    const uint32_t active = (M - m0 < static_cast<uint32_t>(T_CNT)) ? (M - m0) : static_cast<uint32_t>(T_CNT);
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const int row_in_tile = static_cast<int>(lane >> 1);
+    const int half = static_cast<int>(lane & 1u);
+    const uint32_t row = (ti << 4) + static_cast<uint32_t>(row_in_tile);
+
+    const uint32_t n_chunks = K / (TILES_PER_CHUNK << 4);
+    const uint32_t total_warps = nks * 8u;
+    const uint32_t g_warp = ks * 8u + warp;
+    const uint32_t c_begin = (g_warp * n_chunks) / total_warps;
+    const uint32_t c_end   = ((g_warp + 1u) * n_chunks) / total_warps;
+
+    float sd[T_CNT];
+    float ss[T_CNT];
+    #pragma unroll
+    for (int c = 0; c < T_CNT; ++c) {
+        sd[c] = 0.0f;
+        ss[c] = 0.0f;
+    }
+
+    if (c_begin < c_end) {
+        const dev::FastLaneK8 fk8 = (DMODE == 0) ? dev::make_fast_k8(row_in_tile, half, 0)
+                                  : (DMODE == 1) ? dev::make_fast_k8(row_in_tile, half, 2)
+                                  : (DMODE == 3) ? dev::make_fast_k8(row_in_tile, half, 1) : dev::FastLaneK8{};
+        const dev::FastLaneFq3p5 f35 = (DMODE == 2) ? dev::make_fast_fq3p5(row_in_tile, half) : dev::FastLaneFq3p5{};
+        const dev::FastLaneK10 fk10 = (DMODE == 4) ? dev::make_fast_k10(row_in_tile, half) : dev::FastLaneK10{};
+        const bool k10_fb2 = (DMODE == 4) && (code_u8 == static_cast<uint8_t>(FitqCode::Fq4p5));
+        const dev::PrecomputedV4Lane pgen = (DMODE == 5) ? dev::precompute_v4_lane(code_u8, row_in_tile, half)
+                                                         : dev::PrecomputedV4Lane{};
+        const dev::HoistedCode hc = (DMODE == 6) ? dev::hoist_code(code_u8) : dev::HoistedCode{};
+
+        const uint32_t ww = (DMODE == 0) ? 16u
+                          : (DMODE == 1) ? 32u
+                          : (DMODE == 2) ? 28u
+                          : (DMODE == 3) ? 24u
+                          : (DMODE == 4) ? (k10_fb2 ? 36u : 20u)
+                          : (DMODE == 5) ? static_cast<uint32_t>(pgen.w_words)
+                                         : static_cast<uint32_t>(hc.w_words);
+        const uint32_t chunk_words = ww * TILES_PER_CHUNK;
+        const uint32_t n_vec4 = chunk_words >> 2;
+        const uint32_t kt = K >> 4;
+        const uint32_t* row_tiles = weights + static_cast<size_t>(ti) * kt * static_cast<size_t>(ww);
+        const uint32_t chunks_per_blk = a8_blk / (TILES_PER_CHUNK << 4);
+
+        uint32_t m_idx[T_CNT];
+        #pragma unroll
+        for (int c = 0; c < T_CNT; ++c) {
+            m_idx[c] = m0 + ((static_cast<uint32_t>(c) < active) ? static_cast<uint32_t>(c) : 0u);
+        }
+
+        auto issue_chunk = [&](uint32_t ch, uint32_t st) {
+            if (ch < c_end) {
+                const uint32_t* src = row_tiles + static_cast<size_t>(ch) * chunk_words;
+                uint32_t* dst = sw[warp][st];
+                if constexpr (MAX_CHUNK_WORDS <= 128u) {
+                    if (lane < n_vec4) dense_cp_async_16_compat(dst + lane * 4u, src + lane * 4u);
+                } else {
+                    for (uint32_t v = lane; v < n_vec4; v += 32u) {
+                        dense_cp_async_16_compat(dst + v * 4u, src + v * 4u);
+                    }
+                }
+            }
+            dense_cp_async_commit_compat();
+        };
+
+        issue_chunk(c_begin, 0u);
+
+        int32_t acc[T_CNT];
+        #pragma unroll
+        for (int c = 0; c < T_CNT; ++c) acc[c] = 0;
+
+        for (uint32_t ch = c_begin; ch < c_end; ++ch) {
+            const uint32_t cur = (ch - c_begin) & 1u;
+            const uint32_t nxt = cur ^ 1u;
+            issue_chunk(ch + 1u, nxt);
+            dense_cp_async_wait_compat<1>();
+            __syncwarp();
+
+            const uint32_t* wp = sw[warp][cur];
+            const uint32_t col_base = ch * (TILES_PER_CHUNK << 4) + static_cast<uint32_t>(half << 3);
+            #pragma unroll (T_CNT == 1 ? 8 : 2)
+            for (uint32_t t = 0u; t < TILES_PER_CHUNK; ++t) {
+                uint32_t q0 = 0u, q1 = 0u;
+                if constexpr (DMODE == 0)      dev::decode_fast_k8<true, 0>(fk8, half, wp, q0, q1);
+                else if constexpr (DMODE == 1) dev::decode_fast_k8<true, 2>(fk8, half, wp, q0, q1);
+                else if constexpr (DMODE == 2) dev::decode_fast_fq3p5(f35, half, wp, q0, q1);
+                else if constexpr (DMODE == 3) dev::decode_fast_k8<false, 1>(fk8, half, wp, q0, q1);
+                else if constexpr (DMODE == 4) dev::decode_fast_k10(fk10, half, k10_fb2, wp, q0, q1);
+                else if constexpr (DMODE == 5) dev::decode_half_row_precomputed(pgen, wp, q0, q1);
+                else                           dev::decode_half_row_hoisted(hc, wp, row_in_tile, half, q0, q1);
+                wp += ww;
+                const uint32_t col = col_base + (t << 4);
+                #pragma unroll
+                for (int c = 0; c < T_CNT; ++c) {
+                    const int2 x2 = __ldg(reinterpret_cast<const int2*>(x_q + static_cast<size_t>(m_idx[c]) * K + col));
+                    acc[c] = dp4a_s8(q0, x2.x, acc[c]);
+                    acc[c] = dp4a_s8(q1, x2.y, acc[c]);
+                }
+            }
+            __syncwarp();
+
+            const bool at_blk_end = ((ch + 1u) % chunks_per_blk == 0u) || (ch + 1u == c_end);
+            if (at_blk_end) {
+                const uint32_t b = ch / chunks_per_blk;
+                const bool add_sum = (c_begin <= b * chunks_per_blk);
+                #pragma unroll
+                for (int c = 0; c < T_CNT; ++c) {
+                    acc[c] += __shfl_xor_sync(0xFFFFFFFFu, acc[c], 1);
+                    if (half == 0) {
+                        const size_t bi = static_cast<size_t>(m_idx[c]) * n_blocks + b;
+                        const float sc = x_scale[bi];
+                        sd[c] += sc * static_cast<float>(acc[c]);
+                        if (add_sum) ss[c] += sc * static_cast<float>(x_sum[bi]);
+                    }
+                    acc[c] = 0;
+                }
+            }
+        }
+        dense_cp_async_wait_compat<0>();
+    }
+
+    if (half == 0) {
+        #pragma unroll
+        for (int c = 0; c < T_CNT; ++c) {
+            s_sd[warp][c][row_in_tile] = sd[c];
+            s_ss[warp][c][row_in_tile] = ss[c];
+        }
+    }
+    __syncthreads();
+
+    if (warp < active && half == 0) {
+        float tot_sd = 0.0f;
+        float tot_ss = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            tot_sd += s_sd[w][warp][row_in_tile];
+            tot_ss += s_ss[w][warp][row_in_tile];
+        }
+        const float val = (s_row[row] * unit) * (tot_sd - eff_centre * tot_ss);
+        const size_t out_idx = static_cast<size_t>(m0 + warp) * static_cast<size_t>(N) + row;
+        if (nks > 1u) {
+            atomicAdd(&y_out[out_idx], val);
+        } else if (accumulate) {
+            y_out[out_idx] += val;
+        } else {
+            y_out[out_idx] = val;
+        }
+    }
+}
+
+template <int T_CNT>
+__global__ void __launch_bounds__(256, 2)
+fitq_linear_decode_plain8_fast_kernel(
+    const uint8_t* __restrict__ weights,
+    const float* __restrict__ s_row,
+    float unit,
+    float eff_centre,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t a8_blk,
+    uint32_t n_blocks,
+    uint32_t nks,
+    const int8_t* __restrict__ x_q,
+    const float* __restrict__ x_scale,
+    const int32_t* __restrict__ x_sum,
+    float* __restrict__ y_out,
+    int accumulate) {
+    __shared__ float s_sd[8][T_CNT][16];
+    __shared__ float s_ss[8][T_CNT][16];
+
+    const uint32_t nt = N >> 4;
+    const uint32_t ti = blockIdx.x;
+    const uint32_t ks = blockIdx.y;
+    const uint32_t m0 = blockIdx.z * static_cast<uint32_t>(T_CNT);
+    if (ti >= nt || ks >= nks || m0 >= M) return;
+
+    const uint32_t active = (M - m0 < static_cast<uint32_t>(T_CNT)) ? (M - m0) : static_cast<uint32_t>(T_CNT);
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const int row_in_tile = static_cast<int>(lane >> 1);
+    const int half = static_cast<int>(lane & 1u);
+    const uint32_t row = (ti << 4) + static_cast<uint32_t>(row_in_tile);
+
+    const uint32_t n_chunks = K >> 6;  // 64-col chunks
+    const uint32_t total_warps = nks * 8u;
+    const uint32_t g_warp = ks * 8u + warp;
+    const uint32_t c_begin = (g_warp * n_chunks) / total_warps;
+    const uint32_t c_end   = ((g_warp + 1u) * n_chunks) / total_warps;
+
+    float sd[T_CNT];
+    float ss[T_CNT];
+    #pragma unroll
+    for (int c = 0; c < T_CNT; ++c) {
+        sd[c] = 0.0f;
+        ss[c] = 0.0f;
+    }
+
+    if (c_begin < c_end) {
+        const uint32_t chunks_per_blk = a8_blk >> 6;
+        uint32_t m_idx[T_CNT];
+        #pragma unroll
+        for (int c = 0; c < T_CNT; ++c) {
+            m_idx[c] = m0 + ((static_cast<uint32_t>(c) < active) ? static_cast<uint32_t>(c) : 0u);
+        }
+        const uint8_t* w_row = weights + static_cast<size_t>(row) * static_cast<size_t>(K);
+        int32_t acc[T_CNT];
+        #pragma unroll
+        for (int c = 0; c < T_CNT; ++c) acc[c] = 0;
+
+        for (uint32_t ch = c_begin; ch < c_end; ++ch) {
+            const uint32_t col_base = (ch << 6) + static_cast<uint32_t>(half << 3);
+            #pragma unroll
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                const uint32_t col = col_base + (t << 4);
+                const uint2 w2 = __ldg(reinterpret_cast<const uint2*>(w_row + col));
+                const uint32_t q0 = w2.x ^ 0x80808080u;
+                const uint32_t q1 = w2.y ^ 0x80808080u;
+                #pragma unroll
+                for (int c = 0; c < T_CNT; ++c) {
+                    const int2 x2 = __ldg(reinterpret_cast<const int2*>(x_q + static_cast<size_t>(m_idx[c]) * K + col));
+                    acc[c] = dp4a_s8(q0, x2.x, acc[c]);
+                    acc[c] = dp4a_s8(q1, x2.y, acc[c]);
+                }
+            }
+            const bool at_blk_end = ((ch + 1u) % chunks_per_blk == 0u) || (ch + 1u == c_end);
+            if (at_blk_end) {
+                const uint32_t b = ch / chunks_per_blk;
+                const bool add_sum = (c_begin <= b * chunks_per_blk);
+                #pragma unroll
+                for (int c = 0; c < T_CNT; ++c) {
+                    acc[c] += __shfl_xor_sync(0xFFFFFFFFu, acc[c], 1);
+                    if (half == 0) {
+                        const size_t bi = static_cast<size_t>(m_idx[c]) * n_blocks + b;
+                        const float sc = x_scale[bi];
+                        sd[c] += sc * static_cast<float>(acc[c]);
+                        if (add_sum) ss[c] += sc * static_cast<float>(x_sum[bi]);
+                    }
+                    acc[c] = 0;
+                }
+            }
+        }
+    }
+
+    if (half == 0) {
+        #pragma unroll
+        for (int c = 0; c < T_CNT; ++c) {
+            s_sd[warp][c][row_in_tile] = sd[c];
+            s_ss[warp][c][row_in_tile] = ss[c];
+        }
+    }
+    __syncthreads();
+
+    if (warp < active && half == 0) {
+        float tot_sd = 0.0f;
+        float tot_ss = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            tot_sd += s_sd[w][warp][row_in_tile];
+            tot_ss += s_ss[w][warp][row_in_tile];
+        }
+        const float val = (s_row[row] * unit) * (tot_sd - eff_centre * tot_ss);
+        const size_t out_idx = static_cast<size_t>(m0 + warp) * static_cast<size_t>(N) + row;
+        if (nks > 1u) {
+            atomicAdd(&y_out[out_idx], val);
+        } else if (accumulate) {
+            y_out[out_idx] += val;
+        } else {
+            y_out[out_idx] = val;
+        }
+    }
+}
+
+template <int T_CNT>
+bool launch_dense_decode_fast(
+    const FitqDeviceMatrix& mat,
+    float eff_centre,
+    uint32_t M,
+    uint32_t eff_blk,
+    uint32_t n_blocks,
+    const FitqWorkspace& ws,
+    float* y_rot_dst,
+    bool inner_acc,
+    cudaStream_t stream,
+    std::string& err) {
+    const uint32_t nt = mat.N >> 4;
+    const uint32_t m_groups = (M + static_cast<uint32_t>(T_CNT) - 1u) / static_cast<uint32_t>(T_CNT);
+    const bool fq2_8tile = (mat.code == FitqCode::Fq2) && ((mat.K & 127u) == 0u) && ((eff_blk & 127u) == 0u);
+    const uint32_t n_chunks = fq2_8tile ? (mat.K >> 7) : (mat.K >> 6);
+
+    uint32_t nks = 1u;
+    if (nt * m_groups < 82u && n_chunks >= 16u) {
+        const uint32_t want = (164u + nt * m_groups - 1u) / std::max<uint32_t>(1u, nt * m_groups);
+        nks = std::min<uint32_t>(std::min<uint32_t>(want, 4u), n_chunks / 8u);
+        if (nks == 0u) nks = 1u;
+    }
+    if (nks > 1u && !inner_acc) {
+        if (!cuda_check(cudaMemsetAsync(y_rot_dst, 0,
+                                        static_cast<size_t>(M) * mat.N * sizeof(float), stream),
+                        "fitq_linear_fast split-K zero", err)) {
+            return false;
+        }
+    }
+
+    const dim3 grid(nt, nks, m_groups);
+    const int acc_i = inner_acc ? 1 : 0;
+    const uint8_t code_u8 = static_cast<uint8_t>(mat.code);
+
+    if (mat.code == FitqCode::Plain8) {
+        fitq_linear_decode_plain8_fast_kernel<T_CNT><<<grid, 256, 0, stream>>>(
+            static_cast<const uint8_t*>(mat.d_weights), mat.d_srow, mat.unit, eff_centre,
+            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+        return cuda_check(cudaGetLastError(), "fitq_linear_decode_plain8_fast_kernel", err);
+    }
+
+    const auto* w32 = static_cast<const uint32_t*>(mat.d_weights);
+    if (fq2_8tile) {
+        fitq_linear_decode_a8_fast_kernel<T_CNT, 0><<<grid, 256, 0, stream>>>(
+            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+    } else if (mat.code == FitqCode::Fq4) {
+        fitq_linear_decode_a8_fast_kernel<T_CNT, 1><<<grid, 256, 0, stream>>>(
+            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+    } else if (mat.code == FitqCode::Fq3p5) {
+        fitq_linear_decode_a8_fast_kernel<T_CNT, 2><<<grid, 256, 0, stream>>>(
+            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+    } else if (mat.code == FitqCode::Fq3) {
+        fitq_linear_decode_a8_fast_kernel<T_CNT, 3><<<grid, 256, 0, stream>>>(
+            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+    } else if (mat.code == FitqCode::Fq2p5 || mat.code == FitqCode::Fq4p5) {
+        fitq_linear_decode_a8_fast_kernel<T_CNT, 4><<<grid, 256, 0, stream>>>(
+            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+    } else if (mat.code == FitqCode::Fq5 || mat.code == FitqCode::Fq5p5 || mat.code == FitqCode::Fq6) {
+        fitq_linear_decode_a8_fast_kernel<T_CNT, 5><<<grid, 256, 0, stream>>>(
+            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+    } else {
+        fitq_linear_decode_a8_fast_kernel<T_CNT, 6><<<grid, 256, 0, stream>>>(
+            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+    }
+    return cuda_check(cudaGetLastError(), "fitq_linear_decode_a8_fast_kernel", err);
+}
 
 __device__ __forceinline__ void dense_fwht128_warp(float& v0, float& v1, float& v2, float& v3) {
     const float a = v0 + v1, b = v0 - v1, c = v2 + v3, d = v2 - v3;
@@ -753,10 +1169,19 @@ bool fitq_linear_forward_f32(
         return false;
     }
 
+    const uint32_t eff_blk = (mat.rot_in > 1u)
+        ? static_cast<uint32_t>(strata::quant::fitq::effective_a8_block_size(mat.K, mat.a8_block_size))
+        : 0u;
+    if (mat.rot_in > 1u && (eff_blk == 0u || (mat.K % eff_blk) != 0u)) {
+        err = "fitq_linear_forward_f32: invalid effective A8 block size";
+        return false;
+    }
+
     const bool use_tc_prefill =
         (mat.rot_in > 1u) && (M > 32u) && fitq_dense_tc_arch_ok() &&
         ((mat.N & 127u) == 0u) && ((mat.K & 127u) == 0u) &&
-        (mat.rot_out == 1u || mat.rot_out == 128u);
+        (mat.rot_out == 1u || mat.rot_out == 128u) &&
+        (eff_blk == 128u || eff_blk == mat.K);
 
     // Output destination before optional rot_out unrotation (fused directly when use_tc_prefill handles rot_out=128)
     float* y_rot_dst = d_y_out;
@@ -781,12 +1206,6 @@ bool fitq_linear_forward_f32(
         if (!cuda_check(cudaGetLastError(), "fitq_linear_unrotated_f32_kernel", err)) return false;
     } else {
         // Rotated tensor (rot_in > 1): dynamic block-A8 quantization + INT8 dot + factored centre.
-        const uint32_t eff_blk = static_cast<uint32_t>(
-            strata::quant::fitq::effective_a8_block_size(mat.K, mat.a8_block_size));
-        if (eff_blk == 0 || (mat.K % eff_blk) != 0) {
-            err = "fitq_linear_forward_f32: invalid effective A8 block size";
-            return false;
-        }
         const uint32_t n_blocks = mat.K / eff_blk;
         if (!ws.ensure_act(M, mat.K, eff_blk, err)) return false;
 
@@ -802,28 +1221,35 @@ bool fitq_linear_forward_f32(
         const float eff_centre = mat.needs_s8_bias ? (mat.centre - 128.0f) : mat.centre;
 
         if (M <= 32u) {
-            // Decode / verify path: fused warp-tile dp4a with dynamic Split-K across A8 blocks.
-            const uint32_t nt = mat.N >> 4;
-            const uint32_t row_ctas = (nt + 3u) / 4u;
-            uint32_t nks = 1u;
-            if (n_blocks >= 2u && row_ctas * M < 64u) {
-                nks = std::min<uint32_t>(n_blocks, std::max<uint32_t>(1u, 82u / std::max<uint32_t>(1u, row_ctas * M)));
-                nks = std::min<uint32_t>(nks, 8u);
-            }
-            if (nks > 1u && !inner_acc) {
-                if (!cuda_check(cudaMemsetAsync(y_rot_dst, 0,
-                                                static_cast<size_t>(M) * mat.N * sizeof(float), stream),
-                                "fitq_linear split-K zero", err)) {
-                    return false;
+            if ((mat.K & 63u) == 0u && (eff_blk & 63u) == 0u) {
+                const bool ok = (M == 1u)
+                    ? launch_dense_decode_fast<1>(mat, eff_centre, M, eff_blk, n_blocks, ws, y_rot_dst, inner_acc, stream, err)
+                    : launch_dense_decode_fast<4>(mat, eff_centre, M, eff_blk, n_blocks, ws, y_rot_dst, inner_acc, stream, err);
+                if (!ok) return false;
+            } else {
+                // General fallback decode path for non-64-aligned K or a8_blk.
+                const uint32_t nt = mat.N >> 4;
+                const uint32_t row_ctas = (nt + 3u) / 4u;
+                uint32_t nks = 1u;
+                if (n_blocks >= 2u && row_ctas * M < 64u) {
+                    nks = std::min<uint32_t>(n_blocks, std::max<uint32_t>(1u, 82u / std::max<uint32_t>(1u, row_ctas * M)));
+                    nks = std::min<uint32_t>(nks, 8u);
                 }
+                if (nks > 1u && !inner_acc) {
+                    if (!cuda_check(cudaMemsetAsync(y_rot_dst, 0,
+                                                    static_cast<size_t>(M) * mat.N * sizeof(float), stream),
+                                    "fitq_linear split-K zero", err)) {
+                        return false;
+                    }
+                }
+                const dim3 grid(row_ctas, nks, M);
+                fitq_linear_decode_a8_kernel<<<grid, 128, 0, stream>>>(
+                    static_cast<uint8_t>(mat.code), w_words, xor_mask, mat.d_weights, mat.d_srow,
+                    mat.unit, eff_centre, M, mat.N, mat.K, eff_blk, n_blocks, nks,
+                    ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, inner_acc ? 1 : 0);
+                if (!cuda_check(cudaGetLastError(), "fitq_linear_decode_a8_kernel", err)) return false;
             }
-            const dim3 grid(row_ctas, nks, M);
-            fitq_linear_decode_a8_kernel<<<grid, 128, 0, stream>>>(
-                static_cast<uint8_t>(mat.code), w_words, xor_mask, mat.d_weights, mat.d_srow,
-                mat.unit, eff_centre, M, mat.N, mat.K, eff_blk, n_blocks, nks,
-                ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, inner_acc ? 1 : 0);
-            if (!cuda_check(cudaGetLastError(), "fitq_linear_decode_a8_kernel", err)) return false;
-        } else if (use_tc_prefill && (eff_blk == 128u || eff_blk == mat.K)) {
+        } else if (use_tc_prefill) {
             return launch_dense_prefill_i8_tc(
                 mat, w_words, xor_mask, eff_centre, n_blocks, M, mat.N,
                 mat.rot_out == 128u, accumulate, ws, d_y_out, stream, err);

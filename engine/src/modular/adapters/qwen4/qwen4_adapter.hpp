@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "tundra/core/cli_parser.hpp"
 #include "tundra/core/model_adapter.hpp"
 #include "../../../q4lite/q4_modular_hooks.hpp"
 
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -55,6 +57,10 @@ struct Qwen4Plan {
 // arguments verbatim. Model selection must not depend on the server's family tag.
 Qwen4Plan qwen4_plan(const core::ExecutionConfig&);
 std::vector<std::string> qwen4_native_args(const Qwen4Plan&, std::vector<std::string> args);
+bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
+                                const core::EnvLookup& env,
+                                std::vector<std::string>& out_args,
+                                std::vector<std::string>& errors);
 
 class Qwen4Adapter final : public core::IModelAdapter {
 public:

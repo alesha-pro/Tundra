@@ -49,6 +49,8 @@ bool NanoAdapter::probe_gguf(std::string_view arch, std::string_view path) const
 AdapterPlan NanoAdapter::plan(const core::RuntimeContext& ctx) const {
     auto p = detail::make_plan(ctx, capabilities());
     auto& c = p.config;
+    if (!c.lora_adapters.empty())
+        throw std::invalid_argument("NemoChonk-Nano does not support --lora");
     const bool gguf = fs::path(c.model_path).extension() == ".gguf";
     if ((c.specdec_kind == Kind::MTP && gguf) ||
         (c.specdec_kind != Kind::Off && !c.drafter_path.empty()))

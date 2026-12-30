@@ -439,7 +439,9 @@ void test_manifest_valid() {
         CHECK(tmpl != nullptr && tmpl->str_skipped && tmpl->str.empty() && !tmpl->is_string());
     }
     CHECK(std::string(module_kind_name(ModuleKind::ExpertPredictor)) == "expert_predictor");
+    CHECK(std::string(module_kind_name(ModuleKind::LoraAdapter)) == "lora_adapter");
     CHECK(module_kind_from_string("looped_adapter") == ModuleKind::LoopedAdapter);
+    CHECK(module_kind_from_string("lora_adapter") == ModuleKind::LoraAdapter);
     CHECK(module_kind_from_string("nonsense") == ModuleKind::Unknown);
     CHECK(std::string(manifest_error_name(ManifestError::Truncated)) == "truncated");
     CHECK(std::string(compat_code_name(CompatCode::VocabMismatch)) == "vocab_mismatch");
@@ -797,6 +799,142 @@ void test_compatibility() {
         CHECK(inspect(silent.build(), m).ok());
         const CompatReport report = check_module_compatibility(m, ModuleKind::SpecDrafter, base_model());
         CHECK(report.ok() && !report.notes.empty());
+    }
+    // LoRA adapters.
+    {
+        auto lora_gguf = [](std::string_view arch = "qwen4moe", float alpha = 16.0f) {
+            Gguf g;
+            g.str("general.type", "adapter").str("adapter.type", "lora").str("general.architecture", arch);
+            g.f32("adapter.lora.alpha", alpha);
+            g.tensor("blk.0.attn_q.weight.lora_a", {8, 4}, kTensorF16, Image(64, 0));
+            g.tensor("blk.0.attn_q.weight.lora_b", {4, 8}, kTensorBF16, Image(64, 0));
+            return g;
+        };
+        ModuleManifest m;
+        CHECK(inspect(lora_gguf().build(), m).ok());
+        CHECK(m.kind == ModuleKind::LoraAdapter && !m.kind_tagged);
+        CHECK(m.lora_alpha == 16.0 && m.lora_max_rank == 4 && m.base_architecture == "qwen4moe");
+        CHECK(check_module_compatibility(m, ModuleKind::LoraAdapter, base_model()).ok());
+
+        CHECK(compat(lora_gguf("glimmer"), ModuleKind::LoraAdapter) == CompatCode::ArchitectureMismatch);
+        CHECK(compat(cvec_gguf({{1, ramp(0, 1)}}), ModuleKind::LoraAdapter) == CompatCode::KindMismatch);
+
+        // Equivalent family names match the base geometry, while conflicting dual keys fail closed.
+        CHECK(compat(lora_gguf("qwen4exp"), ModuleKind::LoraAdapter) == CompatCode::Ok);
+        ModelGeometry glimmer_base = base_model();
+        glimmer_base.architecture = "glimmer";
+        glimmer_base.layer_count = 52;
+        CHECK(compat(lora_gguf("muse-glimmer"), ModuleKind::LoraAdapter, glimmer_base) == CompatCode::Ok);
+        CHECK(compat(lora_gguf("glimmer"), ModuleKind::LoraAdapter, glimmer_base) == CompatCode::Ok);
+        ModelGeometry hy41_base = base_model();
+        hy41_base.architecture = "hy41";
+        hy41_base.layer_count = 42;
+        CHECK(compat(lora_gguf("hy_v4_flash"), ModuleKind::LoraAdapter, hy41_base) == CompatCode::Ok);
+        CHECK(compat(lora_gguf("hy41"), ModuleKind::LoraAdapter, hy41_base) == CompatCode::Ok);
+
+        ModelGeometry fn_base = base_model();
+        fn_base.architecture = "flash_next";
+        fn_base.hidden_dim = 2560;
+        CHECK(compat(lora_gguf("qwen4exp"), ModuleKind::LoraAdapter, fn_base) == CompatCode::Ok);
+        CHECK(compat(lora_gguf("qwen4moe"), ModuleKind::LoraAdapter, fn_base) == CompatCode::ArchitectureMismatch);
+        CHECK(compat(lora_gguf("flash_next"), ModuleKind::LoraAdapter, base_model()) == CompatCode::ArchitectureMismatch);
+
+        for (const char* bad_general : {"qwen35moe", "flash_next", "glimmer", "tundra-module"}) {
+            Gguf conflict = lora_gguf(bad_general);
+            conflict.str("tundra.base.architecture", "qwen4moe");
+            CHECK(compat(conflict, ModuleKind::LoraAdapter) == CompatCode::ArchitectureMismatch);
+        }
+        Gguf aligned_both = lora_gguf("qwen4exp");
+        aligned_both.str("tundra.base.architecture", "qwen4moe");
+        CHECK(compat(aligned_both, ModuleKind::LoraAdapter) == CompatCode::Ok);
+
+        Gguf no_alpha;
+        no_alpha.str("general.type", "adapter").str("adapter.type", "lora").str("general.architecture", "qwen4moe");
+        no_alpha.tensor("blk.0.attn_q.weight.lora_a", {8, 4}, kTensorF16, Image(64, 0));
+        no_alpha.tensor("blk.0.attn_q.weight.lora_b", {4, 8}, kTensorF16, Image(64, 0));
+        CHECK(compat(no_alpha, ModuleKind::LoraAdapter) == CompatCode::MissingField);
+
+        Gguf bad_alpha;
+        bad_alpha.str("general.type", "adapter").str("adapter.type", "lora").f32("adapter.lora.alpha", -2.0f);
+        CHECK(error_of(bad_alpha.build()) == ManifestError::Malformed);
+
+        Gguf unpaired;
+        unpaired.str("general.type", "adapter").str("adapter.type", "lora").f32("adapter.lora.alpha", 8.0f);
+        unpaired.tensor("blk.0.attn_q.weight.lora_a", {8, 4}, kTensorF16, Image(64, 0));
+        CHECK(compat(unpaired, ModuleKind::LoraAdapter) == CompatCode::InvalidTensor);
+
+        Gguf rank_mismatch;
+        rank_mismatch.str("general.type", "adapter").str("adapter.type", "lora").f32("adapter.lora.alpha", 8.0f);
+        rank_mismatch.tensor("blk.0.attn_q.weight.lora_a", {8, 4}, kTensorF16, Image(64, 0));
+        rank_mismatch.tensor("blk.0.attn_q.weight.lora_b", {8, 8}, kTensorF16, Image(128, 0));
+        CHECK(compat(rank_mismatch, ModuleKind::LoraAdapter) == CompatCode::InvalidTensor);
+
+        Gguf moe_3d;
+        moe_3d.str("general.type", "adapter").str("adapter.type", "lora").f32("adapter.lora.alpha", 8.0f);
+        moe_3d.tensor("blk.0.ffn_gate_exps.weight.lora_a", {8, 4, 2}, kTensorF16, Image(128, 0));
+        moe_3d.tensor("blk.0.ffn_gate_exps.weight.lora_b", {4, 8, 2}, kTensorF16, Image(128, 0));
+        CHECK(compat(moe_3d, ModuleKind::LoraAdapter) == CompatCode::InvalidTensor);
+        auto two = base_model();
+        two.expert_count = 2;
+        two.expert_used_count = 1;
+        two.expert_ff = 9;
+        CHECK(compat(moe_3d, ModuleKind::LoraAdapter, two) == CompatCode::InvalidTensor);
+        two.expert_ff = 8;
+        moe_3d.f32("adapter.lora.alpha.blk.0.ffn_gate_exps.weight", 4.0f);
+        CHECK(compat(moe_3d, ModuleKind::LoraAdapter, two) == CompatCode::Ok);
+        ModelGeometry hy_base = two;
+        hy_base.architecture = "hy_v4_flash";
+        Gguf hy_moe_3d = moe_3d;
+        hy_moe_3d.str("general.architecture", "hy_v4_flash");
+        CHECK(compat(hy_moe_3d, ModuleKind::LoraAdapter, hy_base) == CompatCode::InvalidTensor);
+
+        // P2 regression: when base_.architecture is empty, 3D MoE tensors must still be
+        // rejected if the module itself targets a dense-2D-only family (hy_v4_flash,
+        // hy41, muse-glimmer, glimmer) via either general.architecture or
+        // tundra.base.architecture, while Qwen4 / Flash-Next remain accepted.
+        ModelGeometry untagged_base = two;
+        untagged_base.architecture.clear();
+        for (const char* key : {"general.architecture", "tundra.base.architecture"}) {
+            for (const char* forbidden : {"hy_v4_flash", "hy41", "muse-glimmer", "glimmer"}) {
+                Gguf bad_3d = moe_3d;
+                bad_3d.str(key, forbidden);
+                CHECK(compat(bad_3d, ModuleKind::LoraAdapter, untagged_base) == CompatCode::InvalidTensor);
+            }
+            for (const char* allowed : {"qwen4moe", "qwen4exp", "flash_next"}) {
+                Gguf ok_3d = moe_3d;
+                ok_3d.str(key, allowed);
+                CHECK(compat(ok_3d, ModuleKind::LoraAdapter, untagged_base) == CompatCode::Ok);
+            }
+        }
+        auto duplicate_scale = moe_3d;
+        duplicate_scale.f32("blk.0.ffn_gate_exps.weight.lora_alpha", 4.0f);
+        CHECK(compat(duplicate_scale, ModuleKind::LoraAdapter, two) == CompatCode::InvalidTensor);
+        CHECK(inspect(moe_3d.build(), m).ok() && m.lora_max_rank == 4);
+        moe_3d.tensor("blk.0.attn_q.weight.lora_a", {8, 4, 2}, kTensorF16, Image(128, 0));
+        moe_3d.tensor("blk.0.attn_q.weight.lora_b", {4, 8, 2}, kTensorF16, Image(128, 0));
+        CHECK(compat(moe_3d, ModuleKind::LoraAdapter, two) == CompatCode::InvalidTensor);
+
+        // P1-C: empty general.architecture key on a LoRA adapter is malformed.
+        Gguf empty_arch;
+        empty_arch.str("general.type", "adapter").str("adapter.type", "lora").str("general.architecture", "");
+        empty_arch.f32("adapter.lora.alpha", 8.0f);
+        empty_arch.tensor("blk.0.attn_q.weight.lora_a", {8, 4}, kTensorF16, Image(64, 0));
+        empty_arch.tensor("blk.0.attn_q.weight.lora_b", {4, 8}, kTensorF16, Image(64, 0));
+        CHECK(error_of(empty_arch.build()) == ManifestError::Malformed);
+
+        // P1-D: overlapping LoRA tensor payload ranges are rejected.
+        Bytes overlap;
+        overlap.header(3, 2, 3);
+        overlap.str("general.type").u32(kStr).str("adapter");
+        overlap.str("adapter.type").u32(kStr).str("lora");
+        overlap.str("adapter.lora.alpha").u32(kF32).f32(8.0f);
+        overlap.str("blk.0.attn_q.weight.lora_a").u32(2).u64(8).u64(4).u32(kTensorF16).u64(0);
+        overlap.str("blk.0.attn_q.weight.lora_b").u32(2).u64(4).u64(8).u32(kTensorF16).u64(0);
+        overlap.pad_to(32).raw(Image(128, 0));
+        ModuleManifest overlap_m;
+        CHECK(inspect(overlap.data, overlap_m).ok());
+        CHECK(check_module_compatibility(overlap_m, ModuleKind::LoraAdapter, base_model()).code ==
+              CompatCode::InvalidTensor);
     }
     // Trained router modules.
     {

@@ -8,6 +8,9 @@
 #include "strata/quant/fitq_codecs.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,9 +18,15 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace strata::quant::fitq;
@@ -26,6 +35,48 @@ using namespace strata::artifact::fitq;
 namespace {
 
 int g_failures = 0;
+
+struct UniqueTempDir {
+    fs::path path;
+
+    explicit UniqueTempDir(const char* prefix) {
+        const fs::path base = fs::temp_directory_path();
+        std::error_code ec;
+        fs::create_directories(base, ec);
+#ifdef _WIN32
+        const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+        const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+        static std::atomic<uint64_t> counter{0};
+        std::random_device rd;
+        std::mt19937_64 rng((static_cast<uint64_t>(rd()) << 32) ^
+                            static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                            (static_cast<uint64_t>(pid) << 16));
+        for (int attempt = 0; attempt < 256; ++attempt) {
+            const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t rnd = rng();
+            std::ostringstream name;
+            name << prefix << "_" << pid << "_" << seq << "_" << std::hex << rnd;
+            const fs::path cand = base / name.str();
+            ec.clear();
+            if (fs::create_directory(cand, ec) && !ec) {
+                path = cand;
+                return;
+            }
+        }
+    }
+
+    ~UniqueTempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    }
+
+    UniqueTempDir(const UniqueTempDir&) = delete;
+    UniqueTempDir& operator=(const UniqueTempDir&) = delete;
+};
 
 #define CHECK(cond, msg)                                                                  \
     do {                                                                                  \
@@ -113,7 +164,65 @@ void test_v2_all_15_codes_and_pad_bits() {
         const float eff_c = spec->needs_s8_bias ? (spec->centre() - 128.0f) : spec->centre();
         const float y_u = static_cast<float>(dot_u) - spec->centre() * static_cast<float>(sum_a);
         const float y_s = static_cast<float>(dot_s) - eff_c * static_cast<float>(sum_a);
-        CHECK(std::fabs(y_u - y_s) <= 1e-4f, "signed-i8 factored-centre dot equivalence");
+        CHECK(std::isfinite(y_u) && std::isfinite(y_s) && std::fabs(y_u - y_s) <= 1e-4f,
+              "signed-i8 factored-centre dot equivalence");
+    }
+
+    // Independent known-answer vectors (KATs) for every FITQ 2.0 trellis code.
+    // Derived independently from the FITQ 2.0 circular-ring bit-stream definition
+    // using fixed input words w[i] = 0x13579BDF ^ (i * 0x9E3779B9) (pad bits zeroed),
+    // verifying exact decoded bytes, full 256-byte tile SHA-256, and centered weighted
+    // sum sum_i (256*q[i] - centre256) * ((i % 7) - 3) so a wrong decode or wrong centre
+    // cannot pass by cancellation.
+    struct KatEntry {
+        FitqCode code;
+        std::array<uint8_t, 8> first8;
+        const char* tile_sha256;
+        int64_t centered_dot256;
+    };
+    static constexpr KatEntry kKats[] = {
+        {FitqCode::Fq0p5,  {  1,  3,  3,  0,  2,  2,  1,  0}, "9dbfc11db4a6ff581992a33894e2f99e1fa0406e7355e5269da01d8434dbe6c0",    3328LL},
+        {FitqCode::Fq0p75, {  2,  1,  0,  1,  2,  2,  1,  2}, "5466ea0280392f575663f6de42b92ea45d0f2111441462f3e945e2c0550e3b2f",    -512LL},
+        {FitqCode::Fq1,    {  9, 15,  4, 15, 10,  5,  6, 10}, "2149746b46c7acfa641130a5a29b5e029ea9fe1bf037a89d54347dbba538a868",  -45824LL},
+        {FitqCode::Fq1p25, { 14, 11, 16, 17,  5,  6, 18, 15}, "f62062fcefc39f8a82f53b2ea78b64f0d808f0f032e14686f86f82461ef74107",  -54272LL},
+        {FitqCode::Fq1p5,  { 25, 19, 16, 25, 23, 23, 17, 13}, "52a1a6b456fd17b59775f8b6fb66d53694129c330a1472d326e1c5ac218f0226",   39936LL},
+        {FitqCode::Fq1p75, { 17, 26, 12, 16, 20, 17, 11, 17}, "149077e42615378e7c79108f234954e76c5b2742c64ce95af2aa00ca42e5619c",    2816LL},
+        {FitqCode::Fq2,    { 30, 21, 15, 29, 18, 15, 24, 18}, "c200ae7107d8568b2dc14e209b1de8673acdc082f9877bbeaabd091967a47020",  -92416LL},
+        {FitqCode::Fq2p5,  { 19, 26, 23, 29, 28, 12, 15, 17}, "509f4cc2624a4359dd53a34b8394d3fff2c832bf9ce8ff25cbb33405036cda63",  -49408LL},
+        {FitqCode::Fq3,    { 27, 15,  7, 20, 25,  6, 13,  7}, "c007bcd5f56cc7e0bcf220fc0061e33f804b632c0bbfd9837f71abe53992f86f",  -75776LL},
+        {FitqCode::Fq3p5,  { 28, 21, 25, 21, 22, 20, 22, 13}, "b8e8e9ced0418d6bc4da192a50f77f20ba164e7990c7544943972ce523e23165",  -14080LL},
+        {FitqCode::Fq4,    { 42, 21, 15, 29, 30, 15, 24, 18}, "55262542e35d655a23ae4ac0db61aa99a5df1fef99f05fd01ee40ba6cd41ef4c",  -93440LL},
+        {FitqCode::Fq4p5,  { 31, 30, 31, 41, 36, 20, 15, 29}, "2ee50310c9b6144742792c2bf2b2bdfdf179d034eb44a50424b5d9e3ae8519ff",  -57600LL},
+        {FitqCode::Fq5,    {169, 84, 60,116, 79, 60,124,114}, "bb8926c0112490fde5b2feb81f797a0ecda6ce8cb236ae4c3223390d7cffdf0b", -419840LL},
+        {FitqCode::Fq5p5,  { 72,114,128, 90,103, 56,111, 61}, "9ae64a3c38e0a44a23ad495f1732503ccaa8073a55575bba7795fb7117a768cc",  503552LL},
+        {FitqCode::Fq6,    {165,105, 45, 90, 94, 75,113,120}, "d886c0e3e156077a216f5270e148bfaef39a6b58704952ffb366b9967d6744cb",  -29184LL},
+    };
+    for (const auto& kat : kKats) {
+        const FitqCodeSpec* spec = code_spec(kat.code);
+        CHECK(spec != nullptr, "KAT spec present");
+        if (!spec) continue;
+        const int n_steps = 256 / spec->V;
+        int wc = 0, wf = 0;
+        CHECK(ring_word_counts(*spec, n_steps, wc, wf), "KAT ring_word_counts");
+        std::vector<uint32_t> words(static_cast<size_t>(spec->W), 0u);
+        for (int i = 0; i < spec->W; ++i) {
+            words[static_cast<size_t>(i)] = 0x13579BDFu ^ (static_cast<uint32_t>(i) * 0x9E3779B9u);
+        }
+        const int cpad = 32 * wc - n_steps * spec->kS_c;
+        if (cpad > 0) words[static_cast<size_t>(wc - 1)] &= ~((1u << cpad) - 1u);
+        CHECK(check_ring_pad_bits(*spec, words.data(), 256) == 0, "KAT pad check");
+        uint8_t q[256]{};
+        CHECK(decode_ring_u8(*spec, words.data(), 256, q), "KAT decode_ring_u8");
+        for (size_t i = 0; i < 8; ++i) {
+            CHECK(q[i] == kat.first8[i], "KAT first-8 byte exact match");
+        }
+        CHECK(sha256_hex(q, 256) == kat.tile_sha256, "KAT full 256-byte tile SHA-256 exact match");
+        int64_t centered_dot256 = 0;
+        for (int i = 0; i < 256; ++i) {
+            centered_dot256 += (256LL * static_cast<int64_t>(q[i]) - static_cast<int64_t>(spec->centre256)) *
+                               static_cast<int64_t>((i % 7) - 3);
+        }
+        CHECK(centered_dot256 == kat.centered_dot256, "KAT centered weighted sum matches spec");
     }
 
     // Legacy v1 and unknown code names MUST be refused by parse_code_v2
@@ -267,10 +376,11 @@ BuiltShard write_aligned_safetensors(const fs::path& dir, const std::string& fil
 }
 
 void test_synthetic_v2_archive_rowtable_and_errors() {
-    const fs::path tmp_dir = fs::temp_directory_path() / "tundra_fitq2_self_test";
+    UniqueTempDir tmp_guard("tundra_fitq2_self_test");
+    CHECK(!tmp_guard.path.empty(), "create unique temp dir");
+    if (tmp_guard.path.empty()) return;
+    const fs::path& tmp_dir = tmp_guard.path;
     std::error_code ec;
-    fs::remove_all(tmp_dir, ec);
-    fs::create_directories(tmp_dir);
 
     // Prepare payload bytes for every FITQ 2.0 tensor kind:
     //   1. L0.in: signs [128] (4 u32)
@@ -431,11 +541,73 @@ void test_synthetic_v2_archive_rowtable_and_errors() {
         f.write(signed_mf.data(), static_cast<std::streamsize>(signed_mf.size()));
     }
 
-    // 1. Probe (both directory and explicit manifest file)
+    // 1. Probe (both directory and explicit manifest file, literal and \uXXXX escaped JSON strings)
     FitqProbeResult pr;
     CHECK(probe_fitq_path(tmp_dir.string(), pr), "probe_fitq_path directory");
     CHECK(pr.is_fitq && pr.version == 2u && pr.model_type == "fitq_unit_test", "probe v2 metadata");
     CHECK(probe_fitq_path(mf_path.string(), pr) && pr.version == 2u, "probe_fitq_path manifest file");
+
+    // 1b. Equivalent escaped JSON string spellings MUST decode identically in probe and full reader
+    {
+        UniqueTempDir esc_guard("tundra_fitq2_escape_test");
+        CHECK(!esc_guard.path.empty(), "create unique escape test temp dir");
+        if (!esc_guard.path.empty()) {
+            const fs::path esc_sh = esc_guard.path / sh.filename;
+            fs::copy_file(tmp_dir / sh.filename, esc_sh, ec);
+            // Replace literal "FITQ" -> "F\u0049TQ", "fitq_unit_test" -> "qwen4\u005fexp", and escape "format" key
+            std::string esc_mf = unsigned_mf;
+            auto replace_first = [](std::string& s, const std::string& from, const std::string& to) {
+                const size_t p = s.find(from);
+                if (p != std::string::npos) s.replace(p, from.size(), to);
+            };
+            replace_first(esc_mf, "\"format\":\"FITQ\"", "\"\\u0066ormat\":\"F\\u0049TQ\"");
+            replace_first(esc_mf, "\"model_type\":\"fitq_unit_test\"", "\"model_type\":\"qwen4\\u005fexp\"");
+            const fs::path esc_mf_path = esc_guard.path / "fitq_manifest.json";
+            {
+                std::ofstream ef(esc_mf_path, std::ios::binary);
+                ef.write(esc_mf.data(), static_cast<std::streamsize>(esc_mf.size()));
+            }
+            FitqProbeResult epr;
+            CHECK(probe_fitq_path(esc_guard.path.string(), epr), "probe accepts escaped F\\u0049TQ and \\u0066ormat");
+            CHECK(epr.is_fitq && epr.version == 2u && epr.model_type == "qwen4_exp",
+                  "probe decodes qwen4\\u005fexp to qwen4_exp");
+
+            FitqArchive ear;
+            FitqOpenOptions eopts;
+            eopts.verify_signature = false;
+            eopts.verify_weights_sha256 = true;
+            eopts.verify_alignment = true;
+            eopts.verify_all_tensors = false;
+            std::string eerr;
+            CHECK(ear.open(esc_guard.path.string(), eerr, eopts), "full reader opens escaped manifest");
+            CHECK(ear.model().model_type == epr.model_type && ear.model().model_type == "qwen4_exp",
+                  "probe and full reader agree on escaped model_type");
+
+            // Invalid \u escape in format/model_type must fail both probe and full reader
+            std::string bad_esc = unsigned_mf;
+            replace_first(bad_esc, "\"fitq_unit_test\"", "\"qwen4\\u00ZZexp\"");
+            {
+                std::ofstream bf(esc_mf_path, std::ios::binary | std::ios::trunc);
+                bf.write(bad_esc.data(), static_cast<std::streamsize>(bad_esc.size()));
+            }
+            FitqProbeResult bpr;
+            FitqArchive bar;
+            CHECK(!probe_fitq_path(esc_guard.path.string(), bpr) || bpr.model_type.empty(),
+                  "probe rejects invalid \\u escape in model_type");
+            CHECK(!bar.open(esc_guard.path.string(), eerr, eopts), "full reader rejects invalid \\u escape");
+
+            // Direct shared decoder check: surrogate pair + literal vs escaped equivalence
+            std::string dec_a, dec_b;
+            size_t pa = 0, pb = 0;
+            CHECK(decode_json_string("\"F\\u0049TQ:qwen4\\u005fexp\"", pa, &dec_a) && dec_a == "FITQ:qwen4_exp",
+                  "decode_json_string decodes \\u0049 and \\u005f");
+            CHECK(decode_json_string("\"\\uD83D\\uDE00\"", pb, &dec_b) && dec_b == "\xF0\x9F\x98\x80",
+                  "decode_json_string decodes UTF-16 surrogate pair");
+            size_t pbad = 0;
+            CHECK(!decode_json_string("\"\\uD800\"", pbad, &dec_a),
+                  "decode_json_string refuses unpaired surrogate");
+        }
+    }
 
     // 2. Open with full integrity checks (signature + weights_sha256 + alignment + all tensors)
     FitqArchive ar;
@@ -448,7 +620,6 @@ void test_synthetic_v2_archive_rowtable_and_errors() {
     if (!ar.open(tmp_dir.string(), err, opts)) {
         std::fprintf(stderr, "FAIL synthetic open: %s\n", err.c_str());
         ++g_failures;
-        fs::remove_all(tmp_dir, ec);
         return;
     }
     CHECK(ar.version() == 2u && ar.a8_block_size() == 128u && ar.tensors().size() == 6u, "archive opened");
@@ -477,11 +648,14 @@ void test_synthetic_v2_archive_rowtable_and_errors() {
             double acc = 0.0;
             for (size_t c = 0; c < K_p; ++c) acc += static_cast<double>(w_proj[r * K_p + c]) * X[m * K_p + c];
             Y_dense[m * N_p + r] = static_cast<float>(acc);
+            CHECK(std::isfinite(Y_ref[m * N_p + r]) && std::isfinite(Y_dense[m * N_p + r]),
+                  "linear_forward_ref_f32 outputs finite");
             max_y = std::max(max_y, std::fabs(Y_dense[m * N_p + r]));
             max_diff = std::max(max_diff, std::fabs(Y_ref[m * N_p + r] - Y_dense[m * N_p + r]));
         }
     }
-    CHECK(max_diff < 0.05f * max_y + 1e-3f, "linear_forward_ref_f32 matches unrotated FP32 matmul within A8 tolerance");
+    CHECK(std::isfinite(max_diff) && max_diff < 0.05f * max_y + 1e-3f,
+          "linear_forward_ref_f32 matches unrotated FP32 matmul within A8 tolerance");
 
     // 4. FitqRowTable in both Mmap and Direct modes on int8row and packedrow
     for (FitqTableIoMode mode : {FitqTableIoMode::Mmap, FitqTableIoMode::Direct}) {
@@ -594,8 +768,6 @@ void test_synthetic_v2_archive_rowtable_and_errors() {
         FitqArchive missing;
         CHECK(!missing.open((tmp_dir / "does_not_exist").string(), err, opts), "non-existent path refused");
     }
-
-    fs::remove_all(tmp_dir, ec);
 }
 
 void test_external_vectors_v2(const std::string& vec_dir) {
@@ -652,23 +824,25 @@ void test_external_vectors_v2(const std::string& vec_dir) {
     CHECK(a_sharded.open((base / "sharded").string(), err), "reopen sharded");
     CHECK(a_single.weights_sha256() == a_sharded.weights_sha256(), "layout-invariant v2 weights_sha256");
 
-    const fs::path bad_dir = fs::temp_directory_path() / "tundra_fitq_fault_test";
-    fs::remove_all(bad_dir);
-    fs::copy(base / "single", bad_dir, fs::copy_options::recursive);
-    {
-        std::fstream mf(bad_dir / "fitq_manifest.json", std::ios::in | std::ios::out | std::ios::binary);
-        std::string txt((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
-        const size_t pos = txt.find("\"fq0p5\"");
-        CHECK(pos != std::string::npos, "found fq0p5 in copied manifest");
-        if (pos != std::string::npos) {
-            txt[pos + 5] = '6';
-            mf.seekp(0);
-            mf.write(txt.data(), static_cast<std::streamsize>(txt.size()));
+    UniqueTempDir fault_guard("tundra_fitq_fault_test");
+    CHECK(!fault_guard.path.empty(), "create unique fault test temp dir");
+    if (!fault_guard.path.empty()) {
+        const fs::path& bad_dir = fault_guard.path;
+        fs::copy(base / "single", bad_dir, fs::copy_options::recursive);
+        {
+            std::fstream mf(bad_dir / "fitq_manifest.json", std::ios::in | std::ios::out | std::ios::binary);
+            std::string txt((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+            const size_t pos = txt.find("\"fq0p5\"");
+            CHECK(pos != std::string::npos, "found fq0p5 in copied manifest");
+            if (pos != std::string::npos) {
+                txt[pos + 5] = '6';
+                mf.seekp(0);
+                mf.write(txt.data(), static_cast<std::streamsize>(txt.size()));
+            }
         }
+        FitqArchive bad_ar;
+        CHECK(!bad_ar.open(bad_dir.string(), err), "planted manifest corruption MUST be refused");
     }
-    FitqArchive bad_ar;
-    CHECK(!bad_ar.open(bad_dir.string(), err), "planted manifest corruption MUST be refused");
-    fs::remove_all(bad_dir);
 
     const fs::path e2e_dir = base / "e2e_256x512";
     if (fs::exists(e2e_dir / "fitq_manifest.json")) {

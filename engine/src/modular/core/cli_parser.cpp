@@ -6,6 +6,7 @@
 
 #include "tundra/core/capabilities.hpp"
 #include "tundra/core/cli_parser.hpp"
+#include "tundra/core/lora.hpp"
 #include "text.hpp"
 
 namespace tundra::core {
@@ -105,6 +106,14 @@ struct Setter {
         return true;
     }
 
+    bool lora_spec(std::string_view origin, std::string_view text) {
+        LoraSpec spec;
+        std::string error;
+        if (!parse_lora_spec(text, spec, error)) return fail(origin, error), false;
+        config.lora_adapters.push_back(std::move(spec));
+        return true;
+    }
+
     // "FIRST:LAST" of a control vector's layers. LAST -1 is the model's last layer.
     static bool layer_range(std::string_view text, int& first, int& last) {
         const std::size_t colon = text.find(':');
@@ -195,6 +204,15 @@ bool parse_control_vec(std::string_view text, ControlVecSpec& out, std::string& 
     return true;
 }
 
+bool parse_lora_spec(std::string_view text, LoraSpec& out, std::string& error) {
+    LoraSpec spec;
+    if (!parse_lora_arg(text, spec.path, spec.scale, spec.scale_explicit, error)) {
+        return false;
+    }
+    out = std::move(spec);
+    return true;
+}
+
 EnvLookup process_environment() {
     return [](std::string_view name) -> std::optional<std::string> {
         const char* value = std::getenv(std::string(name).c_str());
@@ -210,6 +228,7 @@ ParseResult parse_cli(std::span<const std::string_view> args, const EnvLookup& e
 
     bool have_mode = false, have_tp = false, have_ep = false, have_offload = false, have_predictor = false;
     bool have_cvec = false, have_cvec_start = false, have_cvec_gate = false, have_cvec_deadline = false;
+    bool have_lora = false;
     bool have_specdec = false, have_router = false, have_looped = false, have_context = false;
     bool no_vision = false, no_prompt_cache = false, no_tools = false, no_thinking = false;
     std::string profile_save;
@@ -282,6 +301,11 @@ ParseResult parse_cli(std::span<const std::string_view> args, const EnvLookup& e
             if (value(text)) {
                 have_cvec = true;                   // the command line replaces TUNDRA_CVEC, even when wrong
                 set.control_vec("--cvec", text);
+            }
+        } else if (flag == "--lora") {
+            if (value(text)) {
+                have_lora = true;                   // the command line replaces TUNDRA_LORA, even when wrong
+                set.lora_spec("--lora", text);
             }
         } else if (flag == "--cvec-scale") {
             if (!value(text)) continue;
@@ -437,7 +461,8 @@ ParseResult parse_cli(std::span<const std::string_view> args, const EnvLookup& e
                             const std::size_t cut = sf.find(';');
                             const std::string_view item = trim(sf.substr(0, cut));
                             if (item == "1") config.control_vectors[idx].scale_explicit = true;
-                            else if (item == "0") config.control_vectors[idx].scale_explicit = false;
+                            else if (item == "0" && config.control_vectors[idx].scale == 1.0f)
+                                config.control_vectors[idx].scale_explicit = false;
                             ++idx;
                             sf = cut == std::string_view::npos ? std::string_view{} : sf.substr(cut + 1);
                         }
@@ -447,6 +472,41 @@ ParseResult parse_cli(std::span<const std::string_view> args, const EnvLookup& e
                 }
             } else if (const auto layers = read_env(env, "CVEC_LAYERS")) {
                 set.fail(layers->name, "it names layers of TUNDRA_CVEC, which is not set");
+            }
+        }
+        if (!have_lora) {
+            if (const auto v = read_env(env, "LORA")) {
+                const std::size_t first_lora = config.lora_adapters.size();
+                bool every_entry_read = true;
+                std::string_view rest = v->value;
+                while (!rest.empty()) {
+                    const std::size_t cut = rest.find(';');
+                    const std::string_view item = trim(rest.substr(0, cut));
+                    if (!item.empty()) every_entry_read = set.lora_spec(v->name, item) && every_entry_read;
+                    rest = cut == std::string_view::npos ? std::string_view{} : rest.substr(cut + 1);
+                }
+                const auto scale_flags = read_env(env, "LORA_SCALE_FLAG");
+                if (every_entry_read) {
+                    if (!scale_flags) {
+                        for (std::size_t idx = first_lora; idx < config.lora_adapters.size(); ++idx) {
+                            if (config.lora_adapters[idx].scale == 1.0f) {
+                                config.lora_adapters[idx].scale_explicit = false;
+                            }
+                        }
+                    } else {
+                        std::string_view sf = scale_flags->value;
+                        std::size_t idx = first_lora;
+                        while (!sf.empty() && idx < config.lora_adapters.size()) {
+                            const std::size_t cut = sf.find(';');
+                            const std::string_view item = trim(sf.substr(0, cut));
+                            if (item == "1") config.lora_adapters[idx].scale_explicit = true;
+                            else if (item == "0" && config.lora_adapters[idx].scale == 1.0f)
+                                config.lora_adapters[idx].scale_explicit = false;
+                            ++idx;
+                            sf = cut == std::string_view::npos ? std::string_view{} : sf.substr(cut + 1);
+                        }
+                    }
+                }
             }
         }
         if (!have_cvec_start) {
@@ -527,7 +587,9 @@ std::vector<std::string> to_argv(const ExecutionConfig& config) {
     if (config.offload_tier != OffloadTier::VRAM) add("--offload", std::string(to_string(config.offload_tier)));
     if (!config.expert_predictor_path.empty()) add("--expert-predictor", config.expert_predictor_path);
     for (const ControlVecSpec& vec : config.control_vectors) {
-        add("--cvec", vec.scale_explicit ? (vec.path + ":" + detail::format_float(vec.scale)) : vec.path);
+        add("--cvec", (vec.scale_explicit || vec.scale != 1.0f)
+                          ? (vec.path + ":" + detail::format_float(vec.scale))
+                          : vec.path);
         if (vec.layer_begin != 0 || vec.layer_end != -1)
             add("--cvec-layers", std::to_string(vec.layer_begin) + ":" + std::to_string(vec.layer_end));
     }
@@ -537,6 +599,11 @@ std::vector<std::string> to_argv(const ExecutionConfig& config) {
         add("--cvec-gate", config.cvec_gate);
     if (config.cvec_deadline_explicit || config.cvec_deadline != 0)
         add("--cvec-deadline", std::to_string(config.cvec_deadline));
+    for (const LoraSpec& item : config.lora_adapters) {
+        add("--lora", (item.scale_explicit || item.scale != 1.0f)
+                          ? (item.path + ":" + detail::format_float(item.scale))
+                          : item.path);
+    }
     if (config.specdec_kind != SpecDecKind::Auto) add("--specdec", std::string(to_string(config.specdec_kind)));
     if (!config.router_plugin_spec.empty()) add("--router-plugin", config.router_plugin_spec);
     if (!config.looped_adapter_path.empty()) add("--looped-adapter", config.looped_adapter_path);
@@ -583,6 +650,18 @@ std::vector<std::pair<std::string, std::string>> to_environment(const ExecutionC
         add("CVEC_GATE", config.cvec_gate);
     if (config.cvec_deadline_explicit || config.cvec_deadline != 0)
         add("CVEC_DEADLINE", std::to_string(config.cvec_deadline));
+    if (!config.lora_adapters.empty()) {
+        std::string joined, scale_flags;
+        bool emit_scale_flags = false;
+        for (const LoraSpec& item : config.lora_adapters) {
+            if (!joined.empty()) joined += ';', scale_flags += ';';
+            joined += item.path + ":" + detail::format_float(item.scale);
+            scale_flags += item.scale_explicit ? '1' : '0';
+            if (item.scale_explicit && item.scale == 1.0f) emit_scale_flags = true;
+        }
+        add("LORA", std::move(joined));
+        if (emit_scale_flags) add("LORA_SCALE_FLAG", std::move(scale_flags));
+    }
     if (config.specdec_kind != SpecDecKind::Auto) add("SPECDEC", std::string(to_string(config.specdec_kind)));
     if (!config.router_plugin_spec.empty()) add("ROUTER_PLUGIN", config.router_plugin_spec);
     if (!config.looped_adapter_path.empty()) add("LOOPED_ADAPTER", config.looped_adapter_path);
@@ -616,6 +695,7 @@ std::string_view unified_flags_help() noexcept {
            "  --cvec-start N               reasoning token offset to activate additive --cvec (TUNDRA_CVEC_START, default 1024)\n"
            "  --cvec-gate think|always     conditional reasoning gate for additive --cvec (TUNDRA_CVEC_GATE, default think)\n"
            "  --cvec-deadline N            hardened deadline exit threshold in remaining tokens (TUNDRA_CVEC_DEADLINE, default 0)\n"
+           "  --lora FILE.gguf[:SCALE]     a GGUF LoRA adapter, repeatable (TUNDRA_LORA, ';' between entries)\n"
            "  --specdec auto|dflash2|dfly|dspark|mtp|off\n"
            "                               speculative decoding (TUNDRA_SPECDEC, default auto)\n"
            "  --router-plugin NAME[:ARG]   a custom expert router hook (TUNDRA_ROUTER_PLUGIN)\n"

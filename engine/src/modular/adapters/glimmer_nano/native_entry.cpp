@@ -105,7 +105,11 @@ struct Options {
 void translate(Options& o, ExecutionConfig& c, bool spec, [[maybe_unused]] bool offload, [[maybe_unused]] bool tp) {
     auto* adapter = AdapterRegistry::instance().find_by_family(family);
     require(adapter != nullptr, "missing model adapter");
-    const auto caps = adapter->capabilities();
+    auto caps = adapter->capabilities();
+#ifdef SM_RUN_dsv41
+    // This executable loads DSpark directly. It has no DFly executor.
+    caps.native_specdec = Kind::DSpark;
+#endif
     if (const auto errors = capability_errors(c, caps); !errors.empty()) throw std::invalid_argument(errors.front());
     require(c.router_plugin_spec.empty(), "--router-plugin requires a pluggable native router");
     require(c.expert_predictor_path.empty(), "--expert-predictor requires a connected in-process expert store");
@@ -268,10 +272,17 @@ void translate(Options& o, ExecutionConfig& c, bool spec, [[maybe_unused]] bool 
     }
     if (!c.expert_profile_path.empty()) o.drop("--expert-profile");
 #else
-    require(k != Kind::DFly && c.drafter_path.empty(), "DFly2 B6 weight executor unavailable; native DSpark is not DFly");
-    if (spec) o.set("--dspark", k == Kind::Off ? "none" : "auto");
+    require(k != Kind::DFly, "DFly2 B6 weight executor unavailable; native DSpark is not DFly");
+    if (!c.drafter_path.empty()) {
+        require(!o.has("--dspark") && !o.has("--dspark-gguf"), "select only one DSpark file");
+        o.set("--dspark", c.drafter_path);
+    } else if (spec && (k == Kind::Off || (!o.has("--dspark") && !o.has("--dspark-gguf"))))
+        o.set("--dspark", k == Kind::Off ? "none" : k == Kind::DSpark ? "on" : "auto");
     if (tp) o.set("--tp", std::to_string(c.tp_degree));
-    o.ranks(std::max(c.tp_degree, c.ep_degree), true);
+    // An explicit card count can describe multiple native groups (e.g.
+    // two TP2 pairs). Do not replace it by a list of just the first pair.
+    if (c.tp_degree == 3 && !o.has("--cards")) o.set("--cards", "3");
+    if (!o.has("--cards") || c.ep_degree > 1) o.ranks(std::max(c.tp_degree, c.ep_degree), true);
     if (c.ep_degree > 1) o.set("--gpu-mode", "peer");
     if (offload) {
         o.set("--mmap-experts", nvme ? "on" : "off");
@@ -310,10 +321,30 @@ void translate(Options& o, ExecutionConfig& c, bool spec, [[maybe_unused]] bool 
         throw std::invalid_argument("--cvec is unavailable on this native runner");
 #endif
     }
+    if (!c.lora_adapters.empty()) {
+#if defined(SM_RUN_glimmer)
+        for (const auto& item : c.lora_adapters) {
+            require(fs::is_regular_file(item.path), "--lora not found: " + item.path);
+            if (item.scale != 0.0f) {
+                require(c.tp_degree == 1,
+                        "--lora is not supported with multi-GPU tensor parallelism on Glimmer in Phase 2A");
+            }
+            o.args.push_back("--lora");
+            o.args.push_back((item.scale_explicit || item.scale != 1.0f)
+                                 ? (item.path + ":" + strength(item.scale))
+                                 : item.path);
+        }
+#else
+        throw std::invalid_argument("--lora is unavailable on this native runner");
+#endif
+    }
 }
 } // namespace
 
-int main(int argc, char** argv) try {
+#ifndef TUNDRA_NATIVE_ENTRY_MAIN
+#define TUNDRA_NATIVE_ENTRY_MAIN main
+#endif
+int TUNDRA_NATIVE_ENTRY_MAIN(int argc, char** argv) try {
     std::vector<std::string_view> args;
     std::string drafter;
     auto env = [](const char* name) {
@@ -323,9 +354,25 @@ int main(int argc, char** argv) try {
     bool spec = env("TUNDRA_SPECDEC") || env("STRATA_SPECDEC");
     bool offload = env("TUNDRA_OFFLOAD") || env("STRATA_OFFLOAD");
     bool tp = env("TUNDRA_TP") || env("STRATA_TP");
+#ifdef SM_RUN_dsv41
+    bool tp3 = false, cli_tp = false;
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string_view token(argv[i]);
         const auto flag = token.substr(0, token.find('='));
+#ifdef SM_RUN_dsv41
+        // Three-way FFN sharding is native to this runner, not a degree
+        // offered by the shared collective backend or other families.
+        if (flag == "--tp") {
+            require(!cli_tp, "specify --tp once");
+            cli_tp = true;
+            if (token == "--tp=3" || (token == flag && i + 1 < argc && std::string_view(argv[i+1]) == "3")) {
+                if (token == flag) ++i;
+                tp3 = tp = true;
+                continue;
+            }
+        }
+#endif
         if (flag == "--drafter") {
             if (token == flag) {
                 require(++i < argc && !std::string_view(argv[i]).starts_with("--"), "--drafter needs a path");
@@ -345,6 +392,13 @@ int main(int argc, char** argv) try {
     auto parsed = parse_cli(args, process_environment(), {.check_files=false});
     if (!parsed.ok()) throw std::invalid_argument(parsed.errors.front());
     auto& c = parsed.config;
+#ifdef SM_RUN_dsv41
+    if (tp3) {
+        require(c.ep_degree == 1, "--tp 3 cannot be combined with expert parallelism");
+        c.tp_degree = 3;
+        c.parallel_mode = ParallelMode::TP;
+    }
+#endif
     c.drafter_path = std::move(drafter);
     Options o{std::move(parsed.passthrough)};
     translate(o, c, spec, offload, tp);

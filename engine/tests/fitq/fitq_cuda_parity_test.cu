@@ -58,6 +58,32 @@ std::vector<float> rand_f32(size_t count, uint32_t seed, float scale = 0.5f) {
     return v;
 }
 
+// Strict parity helper: fails immediately on any non-finite (NaN / Inf) element in ref or got.
+bool check_parity_f32(const float* ref, const float* got, size_t count,
+                      double rel_tol, double abs_tol, const char* label) {
+    double max_diff = 0.0;
+    double max_ref = 1e-6;
+    for (size_t i = 0; i < count; ++i) {
+        if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+            std::fprintf(stderr, "FAIL %s: non-finite element at index %zu (ref=%g got=%g)\n",
+                         label, i, static_cast<double>(ref[i]), static_cast<double>(got[i]));
+            ++g_failures;
+            return false;
+        }
+        const double d = std::fabs(static_cast<double>(ref[i]) - static_cast<double>(got[i]));
+        const double ar = std::fabs(static_cast<double>(ref[i]));
+        if (d > max_diff) max_diff = d;
+        if (ar > max_ref) max_ref = ar;
+    }
+    if (max_diff > rel_tol * max_ref + abs_tol) {
+        std::fprintf(stderr, "FAIL %s: max_diff=%g max_ref=%g (limit=%g)\n",
+                     label, max_diff, max_ref, rel_tol * max_ref + abs_tol);
+        ++g_failures;
+        return false;
+    }
+    return true;
+}
+
 void test_code_parity(FitqCode code, TileOrder order, uint32_t N, uint32_t K,
                       uint32_t rot_in, uint32_t rot_out, uint32_t a8_blk,
                       FitqWorkspace& ws, cudaStream_t stream) {
@@ -131,15 +157,9 @@ void test_code_parity(FitqCode code, TileOrder order, uint32_t N, uint32_t K,
         CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync deq");
         cudaFree(d_deq);
 
-        float max_diff = 0.0f;
-        for (size_t i = 0; i < cpu_w.size(); ++i) {
-            max_diff = std::max(max_diff, std::fabs(cpu_w[i] - gpu_w[i]));
-        }
-        if (max_diff > 2e-4f) {
-            std::fprintf(stderr, "FAIL dequant %s (rot_in=%u rot_out=%u): max_diff=%g\n",
-                         spec->name, rot_in, rot_out, static_cast<double>(max_diff));
-            ++g_failures;
-        }
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "dequant %s (rot_in=%u rot_out=%u)", spec->name, rot_in, rot_out);
+        check_parity_f32(cpu_w.data(), gpu_w.data(), cpu_w.size(), 0.0, 2e-4, lbl);
     }
 
     // 2. Verify GPU linear forward across decode (M=1, M=4) and prefill (M=64)
@@ -169,17 +189,10 @@ void test_code_parity(FitqCode code, TileOrder order, uint32_t N, uint32_t K,
         cudaFree(d_x);
         cudaFree(d_y);
 
-        float max_diff = 0.0f;
-        float max_ref = 1e-6f;
-        for (size_t i = 0; i < cpu_y.size(); ++i) {
-            max_diff = std::max(max_diff, std::fabs(cpu_y[i] - gpu_y[i]));
-            max_ref = std::max(max_ref, std::fabs(cpu_y[i]));
-        }
-        if (max_diff > 1e-3f * max_ref + 5e-4f) {
-            std::fprintf(stderr, "FAIL linear %s M=%u (rot_in=%u rot_out=%u a8=%u): max_diff=%g max_ref=%g\n",
-                         spec->name, M, rot_in, rot_out, a8_blk, static_cast<double>(max_diff), static_cast<double>(max_ref));
-            ++g_failures;
-        }
+        char lbl[160];
+        std::snprintf(lbl, sizeof(lbl), "linear %s M=%u (rot_in=%u rot_out=%u a8=%u)",
+                      spec->name, M, rot_in, rot_out, a8_blk);
+        check_parity_f32(cpu_y.data(), gpu_y.data(), cpu_y.size(), 1e-3, 5e-4, lbl);
     }
 
     cudaFree(d_mat_buf);
@@ -382,17 +395,9 @@ void test_mixed_code_moe_parity(FitqWorkspace& ws, cudaStream_t stream) {
         CHECK(cudaMemcpyAsync(gpu_y.data(), d_y, gpu_y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "copy y");
         CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync moe");
 
-        float max_diff = 0.0f;
-        float max_ref = 1e-6f;
-        for (size_t i = 0; i < cpu_y.size(); ++i) {
-            max_diff = std::max(max_diff, std::fabs(cpu_y[i] - gpu_y[i]));
-            max_ref = std::max(max_ref, std::fabs(cpu_y[i]));
-        }
-        if (max_diff > 2e-3f * max_ref + 5e-4f) {
-            std::fprintf(stderr, "FAIL mixed-code MoE parity (M=%u, acc=%d): max_diff=%g max_ref=%g\n",
-                         test_m, do_acc ? 1 : 0, static_cast<double>(max_diff), static_cast<double>(max_ref));
-            ++g_failures;
-        }
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "mixed-code MoE parity (M=%u, acc=%d)", test_m, do_acc ? 1 : 0);
+        check_parity_f32(cpu_y.data(), gpu_y.data(), cpu_y.size(), 2e-3, 5e-4, lbl);
 
         cudaFree(d_x);
         cudaFree(d_y);
@@ -542,16 +547,9 @@ void test_sc0_interleaved_moe_parity(FitqWorkspace& ws, cudaStream_t stream) {
             std::vector<float> gpu_y(cpu_y.size());
             CHECK(cudaMemcpyAsync(gpu_y.data(), dy, gpu_y.size() * 4u, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "copy dy");
             CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync sc0 moe");
-            float max_d = 0.0f, max_r = 1e-6f;
-            for (size_t i = 0; i < cpu_y.size(); ++i) {
-                max_d = std::max(max_d, std::fabs(cpu_y[i] - gpu_y[i]));
-                max_r = std::max(max_r, std::fabs(cpu_y[i]));
-            }
-            if (max_d > 5e-3f * max_r + 1e-3f) {
-                std::fprintf(stderr, "FAIL sc0 MoE parity (a8=%u, M=%u): max_diff=%g max_ref=%g\n",
-                             a8_blk, M, static_cast<double>(max_d), static_cast<double>(max_r));
-                ++g_failures;
-            }
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "sc0 MoE parity (a8=%u, M=%u)", a8_blk, M);
+            check_parity_f32(cpu_y.data(), gpu_y.data(), cpu_y.size(), 5e-3, 1e-3, lbl);
             cudaFree(dx); cudaFree(dy); cudaFree(dw); cudaFree(dids);
             if (dsh) cudaFree(dsh);
             if (dsg) cudaFree(dsg);
@@ -706,20 +704,16 @@ void test_dense_prefill_tc_f16_bf16_parity(FitqWorkspace& ws, cudaStream_t strea
                     CHECK(cudaMemcpyAsync(y_gpu.data(), d_y, y_gpu.size() * 4u, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d_y d2h");
                     CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "dense tc sync");
 
-                    double max_err = 0.0, max_ref = 1e-6;
+                    std::vector<float> y_gpu_compact(static_cast<size_t>(M) * N);
                     for (uint32_t m = 0; m < M; ++m) {
-                        for (uint32_t r = 0; r < N; ++r) {
-                            const double rv = static_cast<double>(y_ref[static_cast<size_t>(m) * N + r]);
-                            const double e = std::fabs(static_cast<double>(y_gpu[static_cast<size_t>(m) * use_ldy + r]) - rv);
-                            if (e > max_err) max_err = e;
-                            if (std::fabs(rv) > max_ref) max_ref = std::fabs(rv);
-                        }
+                        std::memcpy(y_gpu_compact.data() + static_cast<size_t>(m) * N,
+                                    y_gpu.data() + static_cast<size_t>(m) * use_ldy,
+                                    N * sizeof(float));
                     }
-                    if (max_err > 2e-3 * max_ref + 5e-3) {
-                        std::fprintf(stderr, "FAIL dense_prefill_tc code=%u rot_out=%u M=%u bf16=%d max_err=%g max_ref=%g\n",
-                                     static_cast<unsigned>(code), rot_out, M, is_bf16, max_err, max_ref);
-                        ++g_failures;
-                    }
+                    char lbl[160];
+                    std::snprintf(lbl, sizeof(lbl), "dense_prefill_tc code=%u rot_out=%u M=%u bf16=%d",
+                                  static_cast<unsigned>(code), rot_out, M, is_bf16);
+                    check_parity_f32(y_ref.data(), y_gpu_compact.data(), y_ref.size(), 2e-3, 5e-3, lbl);
                     cudaFree(d_x16);
                     cudaFree(d_y);
                 }
@@ -729,9 +723,180 @@ void test_dense_prefill_tc_f16_bf16_parity(FitqWorkspace& ws, cudaStream_t strea
     }
 }
 
+void test_linear_accumulate_regression(FitqWorkspace& ws, cudaStream_t stream) {
+    // Regression for accumulate=true with rot_out=128 and a8_blk=64 (non-TC cuBLAS prefill fallback)
+    // as well as decode (M=1, M=4) and TC prefill (M=64, a8_blk=128).
+    for (uint32_t a8_blk : {64u, 128u}) {
+        for (uint32_t rot_out : {128u, 1u}) {
+            const FitqCode code = FitqCode::Fq2;
+            const FitqCodeSpec* spec = code_spec(code);
+            CHECK(spec != nullptr, "acc reg code_spec");
+            if (!spec) return;
+
+            const uint32_t N = 128u, K = 256u, rot_in = 128u;
+            const size_t w_bytes = static_cast<size_t>(N / 16u) * (K / 16u) * static_cast<size_t>(spec->W) * 4u;
+            std::vector<uint8_t> h_w(w_bytes);
+            uint32_t seed = 0xACC0001u ^ a8_blk ^ (rot_out << 8);
+            for (auto& b : h_w) b = static_cast<uint8_t>(xorshift32(seed) & 0xFFu);
+            std::vector<float> h_srow(N, 0.1f);
+            auto h_sin = rand_words(K / 32u, seed ^ 1u);
+            auto h_sout = rand_words(N / 32u, seed ^ 2u);
+
+            FitqUploadMatrixDesc ud{};
+            ud.code = code; ud.src_order = TileOrder::InputMajor;
+            ud.N = N; ud.K = K; ud.rot_in = rot_in; ud.rot_out = rot_out;
+            ud.a8_block_size = a8_blk; ud.unit = 0.125f;
+            ud.h_weights = h_w.data(); ud.weight_bytes = h_w.size();
+            ud.h_srow_fp32 = h_srow.data();
+            ud.h_sign_in = h_sin.data();
+            ud.h_sign_out = (rot_out > 1u) ? h_sout.data() : nullptr;
+
+            const size_t dev_bytes = fitq_matrix_device_bytes(ud);
+            void* d_buf = nullptr;
+            CHECK(cudaMalloc(&d_buf, dev_bytes) == cudaSuccess, "acc reg malloc mat");
+            FitqDeviceMatrix dmat{};
+            std::string err;
+            CHECK(fitq_upload_matrix(ud, d_buf, dev_bytes, dmat, stream, err), "acc reg upload");
+
+            for (uint32_t M : {1u, 4u, 64u}) {
+                // Case A: zero input, pre-populated 1.0 output -> must remain exactly 1.0 (never unrotated in-place!)
+                {
+                    std::vector<float> h_x(static_cast<size_t>(M) * K, 0.0f);
+                    std::vector<float> h_y_init(static_cast<size_t>(M) * N, 1.0f);
+                    float *d_x = nullptr, *d_y = nullptr;
+                    CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess, "acc zero d_x");
+                    CHECK(cudaMalloc(&d_y, h_y_init.size() * sizeof(float)) == cudaSuccess, "acc zero d_y");
+                    CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "acc zero copy x");
+                    CHECK(cudaMemcpyAsync(d_y, h_y_init.data(), h_y_init.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "acc zero copy y");
+                    CHECK(fitq_linear_forward_f32(dmat, ws, d_x, d_y, M, false, true, stream, err), "acc zero forward");
+                    std::vector<float> gpu_y(h_y_init.size());
+                    CHECK(cudaMemcpyAsync(gpu_y.data(), d_y, gpu_y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "acc zero d2h");
+                    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "acc zero sync");
+                    cudaFree(d_x);
+                    cudaFree(d_y);
+                    char lbl[160];
+                    std::snprintf(lbl, sizeof(lbl), "linear accumulate zero-in M=%u a8=%u rot_out=%u", M, a8_blk, rot_out);
+                    check_parity_f32(h_y_init.data(), gpu_y.data(), h_y_init.size(), 0.0, 1e-5, lbl);
+                }
+
+                // Case B: non-zero input + non-uniform pre-populated output -> must equal init + linear_forward_ref_f32
+                {
+                    auto h_x = rand_f32(static_cast<size_t>(M) * K, seed ^ (M * 17u));
+                    auto h_init = rand_f32(static_cast<size_t>(M) * N, seed ^ (M * 29u), 1.5f);
+                    std::vector<float> cpu_y(static_cast<size_t>(M) * N);
+                    CHECK(linear_forward_ref_f32(*spec, h_w.data(), h_srow.data(), ud.unit, TileOrder::InputMajor,
+                                                 M, N, K, rot_in, h_sin.data(), rot_out, ud.h_sign_out, a8_blk,
+                                                 h_x.data(), cpu_y.data()),
+                          "acc non-zero cpu ref");
+                    for (size_t i = 0; i < cpu_y.size(); ++i) cpu_y[i] += h_init[i];
+
+                    float *d_x = nullptr, *d_y = nullptr;
+                    CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess, "acc nz d_x");
+                    CHECK(cudaMalloc(&d_y, h_init.size() * sizeof(float)) == cudaSuccess, "acc nz d_y");
+                    CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "acc nz copy x");
+                    CHECK(cudaMemcpyAsync(d_y, h_init.data(), h_init.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "acc nz copy y");
+                    CHECK(fitq_linear_forward_f32(dmat, ws, d_x, d_y, M, false, true, stream, err), "acc nz forward");
+                    std::vector<float> gpu_y(cpu_y.size());
+                    CHECK(cudaMemcpyAsync(gpu_y.data(), d_y, gpu_y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "acc nz d2h");
+                    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "acc nz sync");
+                    cudaFree(d_x);
+                    cudaFree(d_y);
+                    char lbl[160];
+                    std::snprintf(lbl, sizeof(lbl), "linear accumulate non-zero M=%u a8=%u rot_out=%u", M, a8_blk, rot_out);
+                    check_parity_f32(cpu_y.data(), gpu_y.data(), cpu_y.size(), 1e-3, 5e-4, lbl);
+                }
+            }
+            cudaFree(d_buf);
+        }
+    }
+}
+
+void bench_dense_decode_m1(FitqWorkspace& ws, cudaStream_t stream) {
+    const uint32_t N = 3072u, K = 12288u, M = 1u;
+    const FitqCode kBenchCodes[] = {FitqCode::Fq2, FitqCode::Fq3, FitqCode::Fq3p5, FitqCode::Fq4, FitqCode::Fq5, FitqCode::Fq6};
+    auto h_x = rand_f32(K, 0xBEEF0001u, 0.5f);
+    float* d_x = nullptr;
+    float* d_y = nullptr;
+    CHECK(cudaMalloc(&d_x, K * sizeof(float)) == cudaSuccess, "bench d_x");
+    CHECK(cudaMalloc(&d_y, N * sizeof(float)) == cudaSuccess, "bench d_y");
+    CHECK(cudaMemcpyAsync(d_x, h_x.data(), K * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "bench copy x");
+    std::vector<float> h_srow(N, 0.05f);
+    auto h_sin = rand_words(K / 32u, 0xBEEF0002u);
+
+    std::printf("Dense M=1 prequantized decode benchmark (N=%u, K=%u, rot_in=128, rot_out=1, a8_blk=128):\n", N, K);
+    for (FitqCode code : kBenchCodes) {
+        const FitqCodeSpec* spec = code_spec(code);
+        const size_t w_bytes = static_cast<size_t>(N / 16u) * (K / 16u) * static_cast<size_t>(spec->W) * 4u;
+        std::vector<uint8_t> h_w(w_bytes);
+        uint32_t s = 0x10000u + static_cast<uint32_t>(code) * 97u;
+        for (size_t i = 0; i < w_bytes; ++i) h_w[i] = static_cast<uint8_t>(xorshift32(s) & 0xFFu);
+
+        FitqUploadMatrixDesc ud{};
+        ud.code = code; ud.src_order = TileOrder::OutputMajor;
+        ud.N = N; ud.K = K; ud.rot_in = 128u; ud.rot_out = 1u;
+        ud.a8_block_size = 128u; ud.unit = 0.125f;
+        ud.h_weights = h_w.data(); ud.weight_bytes = h_w.size();
+        ud.h_srow_fp32 = h_srow.data(); ud.h_sign_in = h_sin.data();
+
+        const size_t dbytes = fitq_matrix_device_bytes(ud);
+        void* d_buf = nullptr;
+        CHECK(cudaMalloc(&d_buf, dbytes) == cudaSuccess, "bench mat malloc");
+        FitqDeviceMatrix dmat{};
+        std::string err;
+        CHECK(fitq_upload_matrix(ud, d_buf, dbytes, dmat, stream, err), "bench mat upload");
+
+        // Pre-quantize input once + verify parity against CPU reference on first run
+        CHECK(fitq_linear_forward_f32(dmat, ws, d_x, d_y, M, false, false, stream, err), "bench prequant");
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "bench sync 0");
+
+        if (code == FitqCode::Fq2 || code == FitqCode::Fq4) {
+            std::vector<float> cpu_y(N);
+            CHECK(linear_forward_ref_f32(*spec, h_w.data(), h_srow.data(), ud.unit, TileOrder::OutputMajor,
+                                         M, N, K, 128u, h_sin.data(), 1u, nullptr, 128u, h_x.data(), cpu_y.data()),
+                  "bench large parity cpu");
+            std::vector<float> gpu_y(N);
+            CHECK(cudaMemcpy(gpu_y.data(), d_y, N * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "bench d2h");
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "large M=1 parity %s (N=%u K=%u)", spec->name, N, K);
+            check_parity_f32(cpu_y.data(), gpu_y.data(), N, 1e-3, 1e-3, lbl);
+        }
+
+        // Warmup + timed prequantized runs
+        for (int i = 0; i < 20; ++i) {
+            CHECK(fitq_linear_forward_f32(dmat, ws, nullptr, d_y, M, true, false, stream, err), "bench warm");
+        }
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        constexpr int kIters = 200;
+        cudaEventRecord(ev0, stream);
+        for (int i = 0; i < kIters; ++i) {
+            fitq_linear_forward_f32(dmat, ws, nullptr, d_y, M, true, false, stream, err);
+        }
+        cudaEventRecord(ev1, stream);
+        cudaEventSynchronize(ev1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev0, ev1);
+        const double us = (static_cast<double>(ms) * 1000.0) / kIters;
+        const double gbps = (static_cast<double>(w_bytes) / 1e9) / (us * 1e-6);
+        std::printf("  %-6s : %6.2f us  (%.1f GB/s effective over %.2f MB)\n",
+                    spec->name, us, gbps, static_cast<double>(w_bytes) / 1e6);
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+        cudaFree(d_buf);
+    }
+    cudaFree(d_x);
+    cudaFree(d_y);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool run_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench-dense-decode") == 0) run_bench = true;
+    }
+
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
         std::printf("fitq_cuda_parity_test: SKIP (no CUDA device)\n");
@@ -741,6 +906,13 @@ int main() {
     cudaStream_t stream = nullptr;
     CHECK(cudaStreamCreate(&stream) == cudaSuccess, "cudaStreamCreate");
     FitqWorkspace ws;
+
+    if (run_bench) {
+        bench_dense_decode_m1(ws, stream);
+        ws.release();
+        cudaStreamDestroy(stream);
+        return (g_failures > 0) ? 1 : 0;
+    }
 
     // 1. All 15 FITQ 2.0 codes + plain8 (rotated with rot_in=128, rot_out=128, block-128 A8)
     static constexpr FitqCode kV2Codes[] = {
@@ -760,6 +932,9 @@ int main() {
     // 3. Whole-token A8 + large rot_in=512
     test_code_parity(FitqCode::Fq6, TileOrder::InputMajor, 128, 512, 512, 1, 0, ws, stream);
 
+    // 3b. accumulate=true regression across a8_blk={64,128}, rot_out={128,1}, M={1,4,64}
+    test_linear_accumulate_regression(ws, stream);
+
     // 4. Mixed-code grouped MoE forward pass (general + SC0 interleaved + fused gated shared + whole-token A8)
     test_mixed_code_moe_parity(ws, stream);
     test_sc0_interleaved_moe_parity(ws, stream);
@@ -774,6 +949,6 @@ int main() {
         std::fprintf(stderr, "fitq_cuda_parity_test: %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("fitq_cuda_parity_test: PASS (all 15 FITQ 2.0 codes + plain8 + mixed MoE + dense TC)\n");
+    std::printf("fitq_cuda_parity_test: PASS (all 15 FITQ 2.0 codes + plain8 + accumulate + mixed MoE + dense TC)\n");
     return 0;
 }

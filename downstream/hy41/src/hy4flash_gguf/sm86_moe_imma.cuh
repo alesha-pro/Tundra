@@ -55,7 +55,7 @@ union Storage {
     struct {
         Stage8 stage[2];
         Plane a;
-        float d[4][Rows], offset[2][Rows];
+        float d[4][Rows], offset[4][Rows];
     } s;
     float result[Rows][Rows];
 };
@@ -198,7 +198,9 @@ __global__ __launch_bounds__(256,2) void project8(ExpertGroup w, const Tile* til
         else code = read16<T>(a,k+sector*16);
         *buf.s.a.at(row,sector) = make_int4(code.q[0],code.q[1],code.q[2],code.q[3]);
         buf.s.d[sector][row] = code.d;
-        if constexpr (T==12 || T==13)
+        if constexpr (T==10)
+            buf.s.offset[sector][row] = code.bias;
+        else if constexpr (T==12 || T==13)
             if (!(sector&1)) buf.s.offset[sector/2][row] = code.bias;
 #if __CUDA_ARCH__ >= 800
         if (k+64<width) asm volatile("cp.async.wait_group 1;" ::: "memory");
@@ -209,17 +211,25 @@ __global__ __launch_bounds__(256,2) void project8(ExpertGroup w, const Tile* til
         #pragma unroll
         for (int h=0;h<2;h++) {
             const int4 wa = load_a(buf.s.a.at(r0+l%16,2*h+l/16));
-            // Q3_K, IQ2_S, Q6_K and NVFP4 change scale halfway through
+            // Q2_K, Q3_K, IQ2_XS, IQ2_S, Q6_K and NVFP4 change scale halfway through
             // a dot product. Keep the two integer sums independent.
-            constexpr bool split = T==11 || T==22 || T==14 || T==40;
+            constexpr bool split = T==10 || T==11 || T==17 || T==22 || T==14 || T==40;
             #pragma unroll
             for (int n=0;n<4;n++) {
                 const int2 xb = load_b(x.b.at(c0+8*n+l%8,2*h+(l/8)%2));
                 const int4 z = dot(wa,xb);
                 int4 lo{};
                 if constexpr (split) lo = dot(wa,make_int2(xb.x,0));
+                int4 s_lo{}, s_hi{};
+                if constexpr (T==10) {
+                    const int4 ones = make_int4(0x01010101,0x01010101,0x01010101,0x01010101);
+                    s_lo = dot(ones,make_int2(xb.x,0));
+                    s_hi = dot(ones,make_int2(0,xb.y));
+                }
                 int all[4] = {z.x,z.y,z.z,z.w};
                 int low[4] = {lo.x,lo.y,lo.z,lo.w};
+                int slo[4] = {s_lo.x,s_lo.y,s_lo.z,s_lo.w};
+                int shi[4] = {s_hi.x,s_hi.y,s_hi.z,s_hi.w};
                 #pragma unroll
                 for (int i=0;i<4;i++) {
                     int rr = r0+l/4+8*(i/2), cc = c0+8*n+2*(l%4)+i%2;
@@ -229,7 +239,10 @@ __global__ __launch_bounds__(256,2) void project8(ExpertGroup w, const Tile* til
                     if constexpr (split)
                         v = fmaf(float(low[i]),scale,float(all[i]-low[i])*buf.s.d[2*h+1][rr]);
                     else v = float(all[i])*scale;
-                    if constexpr (T==12 || T==13)
+                    if constexpr (T==10) {
+                        v = fmaf(float(slo[i]),buf.s.offset[2*h][rr],v);
+                        v = fmaf(float(shi[i]),buf.s.offset[2*h+1][rr],v);
+                    } else if constexpr (T==12 || T==13)
                         acc[n][i] = fmaf(buf.s.offset[h][rr],ds.y,acc[n][i]);
                     acc[n][i] = fmaf(v,ds.x,acc[n][i]);
                 }

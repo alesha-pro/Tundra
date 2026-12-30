@@ -29,6 +29,12 @@ struct ControlVecSpec {
     bool scale_explicit = false;
 };
 
+struct LoraSpec {
+    std::string path;
+    float scale = 1.0f;
+    bool scale_explicit = false;
+};
+
 struct CapabilityDefaults {
     bool vision = true;
     bool prompt_cache = true;
@@ -64,6 +70,7 @@ struct ExecutionConfig {
     bool cvec_start_explicit = false;
     bool cvec_gate_explicit = false;
     bool cvec_deadline_explicit = false;
+    std::vector<LoraSpec> lora_adapters;
 };
 
 struct ModelCapabilities {

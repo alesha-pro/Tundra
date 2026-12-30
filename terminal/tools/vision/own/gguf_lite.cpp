@@ -1,5 +1,13 @@
 // tools/vision/own/gguf_lite.cpp - see gguf_lite.h
 #include "gguf_lite.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 #include <cmath>
 #include <cstdlib>
@@ -102,9 +110,49 @@ uint64_t tensor_nbytes(uint32_t type, int64_t nelem, int64_t row) {
 
 }  // namespace
 
-Gguf::~Gguf() = default;
+Gguf::~Gguf() {
+    if (pinned_) {
+#ifdef _WIN32
+        VirtualUnlock(pinned_, file_size_);
+#else
+        munlock(pinned_, file_size_);
+#endif
+        delete[] pinned_;
+    }
+}
+
+// Lock pages without opening a CUDA context on a text-only turn. Keep a
+// private immutable copy: replacing the projector on disk cannot change it.
+bool Gguf::pin(std::string& err) {
+    if (pinned_) return true;
+    if (!file_size_ || file_size_ > SIZE_MAX) { err = "invalid projector length"; return false; }
+    auto data = new (std::nothrow) uint8_t[file_size_];
+    if (!data) { err = "cannot allocate the projector in RAM"; return false; }
+#ifdef _WIN32
+    const bool ok = VirtualLock(data, file_size_) != 0;
+#else
+    const bool ok = mlock(data, file_size_) == 0;
+#endif
+    if (!ok) {
+        delete[] data;
+        err = "cannot pin the projector in RAM; check the locked-memory limit";
+        return false;
+    }
+    if (!read_at(0, data, file_size_, err)) {
+#ifdef _WIN32
+        VirtualUnlock(data, file_size_);
+#else
+        munlock(data, file_size_);
+#endif
+        delete[] data;
+        return false;
+    }
+    pinned_ = data;
+    return true;
+}
 
 bool Gguf::open(const std::string& path, std::string& err) {
+    if (pinned_) { err = "cannot replace a pinned projector"; return false; }
     kv_.clear(); tensors_.clear(); by_name_.clear();
     path_ = path;
     File file(path);
@@ -234,6 +282,11 @@ const GgufTensorInfo* Gguf::tensor(const std::string& name) const {
 }
 
 bool Gguf::read_at(uint64_t pos, void* dst, uint64_t n, std::string& err) const {
+    if (pinned_) {
+        if (pos > file_size_ || n > file_size_ - pos) { err = "projector tensor out of range"; return false; }
+        std::memcpy(dst, pinned_ + pos, n);
+        return true;
+    }
     File file(path_);
     if (!file.f) { err = "cannot open " + path_; return false; }
     if (STRATA_FSEEK(file.f, (long long) pos, SEEK_SET) != 0) { err = "cannot seek in " + path_; return false; }
