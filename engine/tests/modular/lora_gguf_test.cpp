@@ -6,6 +6,7 @@
 #include "tundra/core/lora.hpp"
 #include "../../src/nemochonk/sm86/nc_lora_tx.hpp"
 #include "../../src/nemochonk/sm86/nc_safetensors.hpp"
+#include "tundra/gpu_plugins/routed_activation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1787,9 +1788,28 @@ void test_nano_lora_scales_tx_fault_injection() {
     }
 }
 
+void test_routed_activation() {
+    using namespace tundra::gpu_plugins;
+    CHECK(routed_blocks(8, 32) == 1);
+    CHECK(routed_blocks(9, 32) == 2);
+    CHECK(routed_blocks(67108863, 32) == 1024); // only the rounding addition would overflow
+    auto span = [](int rows, int ff, int64_t expected) {
+        const int64_t end = routed_offset(rows, ff);
+        const int64_t stride = int64_t(routed_blocks(rows, ff)) * 256;
+        CHECK(end == expected);
+        CHECK(stride == 1024 * 256);
+        CHECK(routed_offset(rows - 1, ff) == expected - ff);
+        CHECK(end - 1 + stride > end);
+    };
+    span(2048 * 64, 16384, 2147483648LL);
+    span(107550, 19968, 2147558400LL);
+    span(2048 * 64, 19968, 2617245696LL);
+}
+
 } // namespace
 
 int main() {
+    test_routed_activation();
     const TempDir tmp;
     test_ieee_helpers();
     test_valid_dtypes_and_file_io(tmp);
