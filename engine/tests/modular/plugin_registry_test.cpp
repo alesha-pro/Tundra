@@ -729,6 +729,25 @@ void test_compatibility() {
         CHECK_MSG(contains(message, "layer 40"), message);
         CHECK(compat(cvec_gguf({}), ModuleKind::ControlVector) == CompatCode::MissingField);
 
+        auto additive = [](std::string_view name, std::uint32_t type, std::vector<std::uint64_t> shape) {
+            Gguf g(3);
+            g.str("general.architecture", "tundra.controlvector.add").str("tundra.cvec.mode", "add");
+            g.f32("tundra.cvec.scale", 1.0f).tensor(name, shape, type, Image(type == kTensorF32 ? 32 : 16, 1));
+            return compat(g, ModuleKind::ControlVector);
+        };
+        CHECK(additive("direction_bf16.1", kTensorBF16, {8}) == CompatCode::Ok);
+        CHECK(additive("direction.1", kTensorBF16, {8}) == CompatCode::Ok);
+        CHECK(additive("direction.39", kTensorF32, {8}) == CompatCode::Ok);
+        CHECK(additive("direction_bf16.1", kTensorF32, {8}) == CompatCode::InvalidTensor);
+        CHECK(additive("direction.1", kTensorF32, {8, 1}) == CompatCode::InvalidTensor);
+        CHECK(additive("direction.40", kTensorF32, {8}) == CompatCode::LayerCountMismatch);
+        for (auto name : {"direction.0", "direction.01", "direction.1234567890", "direction_bf16.+1"}) {
+            CHECK(additive(name, kTensorF32, {8}) != CompatCode::Ok);
+            Gguf bad = cvec_gguf({{2, ramp(0, 1)}});
+            bad.f32_tensor(name, {8}, ramp(0, 1));
+            CHECK(compat(bad, ModuleKind::ControlVector) == CompatCode::InvalidTensor);
+        }
+
         Gguf half;  // an F16 direction
         half.str("general.architecture", "controlvector").tensor("direction.1", {8}, kTensorF16, Image(16, 0));
         CHECK(compat(half, ModuleKind::ControlVector) == CompatCode::InvalidTensor);
@@ -1955,6 +1974,21 @@ void test_plugin_host(const TempDir& dir) {
     const std::string formal_path = dir.write("formal.gguf", cvec_gguf({{9, formal9}, {3, formal3}}).build());
     const std::string looped_path = dir.write("looped.gguf", looped_gguf().build());
     const std::string drafter_path = dir.write("drafter.gguf", drafter_gguf().build());
+
+    for (bool paired : {false, true}) {
+        Gguf g(3);
+        g.str("general.architecture", "tundra.controlvector.add").str("tundra.cvec.mode", "add");
+        g.f32("tundra.cvec.scale", 2.0f).tensor("direction_bf16.1", {8}, kTensorBF16, Image(16, 0x3f));
+        if (paired) g.f32_tensor("direction.1", {8}, calm3);
+        const auto path = dir.write(paired ? "paired.gguf" : "alias.gguf", g.build());
+        ModuleManifest manifest;
+        ControlVector loaded;
+        CHECK(inspect_gguf_file(path, manifest).ok());
+        CHECK(check_module_compatibility(manifest, ModuleKind::ControlVector, model).ok());
+        CHECK(load_control_vector(path, manifest, loaded, nullptr));
+        CHECK(loaded.layers.size() == 1 && loaded.layers[0] == 1);
+        CHECK(loaded.rows.size() == 8 && loaded.rows[0] == (paired ? calm3[0] : 0.74609375f));
+    }
 
     ModuleRequests everything;
     everything.expert_predictor_path = predictor_path;

@@ -5,6 +5,7 @@
 // public file format: little-endian scalars decoded byte by byte, every length
 // checked against the bytes that remain before it is used.
 
+#include "tundra/core/cvec_schema.hpp"
 #include "tundra/plugins/gguf_module_manifest.hpp"
 #include "tundra/core/lora.hpp"
 
@@ -375,8 +376,7 @@ private:
             return fail(ManifestError::LimitExceeded, "too many tensors: " + std::to_string(out_.tensor_count));
         // The smallest metadata entry is 14 bytes, the smallest tensor record 25.
         const std::uint64_t left = source_.remaining();
-        if (out_.kv_count > left / 14 || out_.tensor_count > left / 25 ||
-            out_.kv_count * 14 + out_.tensor_count * 25 > left)
+        if (out_.kv_count > left / 14 || out_.tensor_count > (left - 14 * out_.kv_count) / 25)
             return fail(ManifestError::Truncated, "the header declares more entries than the file can hold");
         return true;
     }
@@ -509,24 +509,26 @@ private:
                     out_.hidden_dim = static_cast<std::int64_t>(tensor.dims[0]);
                 continue;
             }
-            if (name.size() <= kPrefix.size() || name.size() > kPrefix.size() + 9 ||
-                name.substr(0, kPrefix.size()) != kPrefix)
-                continue;
             std::int32_t layer = 0;
-            bool digits = true;
-            for (char c : name.substr(kPrefix.size())) {
-                if (c < '0' || c > '9') {
-                    digits = false;
-                    break;
-                }
-                layer = layer * 10 + (c - '0');
+            if (out_.cvec_mode == "add") {
+                bool alias;
+                layer = core::detail::additive_layer(name, alias);
+                if (layer < 1) continue;
+            } else {
+                if (!name.starts_with(kPrefix)) continue;
+                const auto suffix = name.substr(kPrefix.size());
+                if (suffix.empty() || suffix.size() > 9 || suffix.front() == '-') continue;
+                const auto end = suffix.data() + suffix.size();
+                const auto r = std::from_chars(suffix.data(), end, layer);
+                if (r.ec != std::errc{} || r.ptr != end) continue;
             }
-            if (!digits) continue;
             out_.cvec_layers.push_back(layer);
             if (out_.hidden_dim < 0 && tensor.dims[0] <= static_cast<std::uint64_t>(kIntFieldMax))
                 out_.hidden_dim = static_cast<std::int64_t>(tensor.dims[0]);
         }
-        std::sort(out_.cvec_layers.begin(), out_.cvec_layers.end());
+        auto& layers = out_.cvec_layers;
+        std::sort(layers.begin(), layers.end());
+        layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
     }
 
     bool derive() {
@@ -609,7 +611,6 @@ private:
         }
 
         if (out_.kind == ModuleKind::ControlVector || is_cvec_file) {
-            collect_directions();
             if (const ManifestValue* v = out_.find("controlvector.model_hint"); v != nullptr && v->is_string())
                 out_.cvec_model_hint = v->str;
             const auto* layers = out_.find("controlvector.layers");
@@ -632,10 +633,12 @@ private:
                 const bool nht = out_.cvec_model_hint == "qwen4exp" && layers && layers->is_integer() &&
                     out_.name.find("refusal") == std::string::npos && !out_.find("maya.ablate.scope") &&
                     std::all_of(out_.tensors.begin(), out_.tensors.end(), [](const ManifestTensor& t) {
-                        return t.name.rfind("direction.",0) == 0 && t.n_dims == 1;
+                        return (t.name.starts_with("direction.") || t.name.starts_with("direction_bf16.")) &&
+                               t.n_dims == 1;
                     });
                 out_.cvec_mode = is_cvec_file && !nht ? "ablate" : "add";
             }
+            collect_directions();
         }
 
         if (out_.kind == ModuleKind::BaseModel) {
@@ -1022,12 +1025,14 @@ private:
         }
         for (const ManifestTensor& tensor : module_.tensors) {
             const bool packed = tensor.name == "directions";
-            if (!packed && tensor.name.rfind("direction.", 0) != 0) continue;
-            const bool ok_type = tensor.type == kTensorF32 ||
-                                 (module_.cvec_mode == "add" && tensor.type == kTensorBF16);
-            if (!ok_type || (packed ? tensor.n_dims != 3 || tensor.dims[2] > 256 :
-                                      tensor.n_dims < 1 || tensor.n_dims > 2) ||
-                (module_.cvec_mode == "ablate" && tensor.dims[1] > 64) ||
+            const bool add = module_.cvec_mode == "add" && !packed;
+            if (!add && !packed && !tensor.name.starts_with("direction.")) continue;
+            bool alias = false;
+            const bool valid_name = !add || core::detail::additive_layer(tensor.name, alias) > 0;
+            const bool ok_type = (!alias && tensor.type == kTensorF32) || (add && tensor.type == kTensorBF16);
+            const bool ok_shape = packed ? tensor.n_dims == 3 && tensor.dims[2] <= 256 && module_.tensors.size() == 1 :
+                                  add ? tensor.n_dims == 1 : tensor.n_dims >= 1 && tensor.n_dims <= 2;
+            if (!valid_name || !ok_type || !ok_shape || (module_.cvec_mode == "ablate" && tensor.dims[1] > 64) ||
                 tensor.dims[0] != static_cast<std::uint64_t>(base_.hidden_dim)) {
                 fail(CompatCode::InvalidTensor, "tensor '" + tensor.name + "' must be F32/BF16 with " +
                                                     number(base_.hidden_dim) + " values per row");

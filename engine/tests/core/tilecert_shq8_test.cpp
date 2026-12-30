@@ -49,7 +49,10 @@ float bfloat(uint32_t u) {
 uint32_t tf32_hi_host(float x) {
     uint32_t u = fbits(x);
     const uint32_t exp = u & 0x7f800000u;
-    if (exp == 0x7f800000u) return u & 0xffffe000u;
+    if (exp == 0x7f800000u) {
+        if (u & 0x007fffffu) u |= 0x00400000u;
+        return u & 0xffffe000u;
+    }
     const uint32_t low = u & 0x1fffu;
     u &= 0xffffe000u;
     if (low >= 0x1000u) u += 0x2000u;
@@ -431,6 +434,12 @@ void test_block_scores_tc_v2_bit_exact() {
 }  // namespace
 
 int main() {
+    for (uint32_t sign : {0u, 0x80000000u}) {
+        const uint32_t inf = sign | 0x7f800000u;
+        check(tf32_hi_host(bfloat(inf)) == inf, "TF32 infinity");
+        for (uint32_t payload = 1; payload < 0x2000u; ++payload)
+            check(tf32_hi_host(bfloat(inf | payload)) == (inf | 0x00400000u), "TF32 quiet NaN");
+    }
     test_sh_q8_reuse();
     test_tilecert_qsa_banks_and_alignment();
     test_block_scores_tc_v2_bit_exact();
