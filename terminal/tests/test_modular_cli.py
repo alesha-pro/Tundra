@@ -44,6 +44,41 @@ def errors_of(words, env=None, **kw):
 
 
 class GrammarTests(unittest.TestCase):
+    def test_glimmer_sm86_launcher_tail(self):
+        from strata_cli import cli
+
+        base = ["--model-dir", str(WORK), "--kv-type", "kvarn4"]
+        for tail in (["--kv-tail", "64"], ["--kv-tail=64"]):
+            words = base + tail
+            cli._validate_glimmer_sm86_args(words, kv="kvarn4")
+            self.assertEqual(words, base + ["--kv-tail", "64"])
+        asym = ["--model-dir", str(WORK), "--k", "kvarn6", "--v=kvarn4", "--kv-tail", "64"]
+        cli._validate_glimmer_sm86_args(asym, kv_words=("kvarn4", "kvarn6"))
+        self.assertEqual(asym, ["--model-dir", str(WORK), "--k-type", "kvarn6", "--v-type", "kvarn4", "--kv-tail", "64"])
+        for bad in (["--kv-tail"], ["--kv-pt", "64"], ["--kv-tail=-1"], ["--kv-tail", "1.5"], ["--kv-tail", "0", "--kv-tail=1"]):
+            with self.assertRaises(cli.ProfileError):
+                cli._validate_glimmer_sm86_args(base + bad, kv="kvarn4")
+
+    def test_tail_source_and_validation(self):
+        env = {"STRATA_KV_TAIL": "16", "TUNDRA_KV_TAIL": "32"}
+        self.assertEqual(parse([], env)[0].kv_tail, 32)
+        self.assertEqual(parse([], {"STRATA_KV_TAIL": "16"})[0].kv_tail, 16)
+        config, rest = parse(["--kv-tail", "8", "--kv-tail=0"], env)
+        self.assertEqual(rest, [])
+        self.assertEqual(config.to_argv(), ["--kv-tail", "0"])
+        self.assertEqual(parse([], config.to_env())[0], config)
+        asym, rest = parse(["--k", "kvarn6", "--v=kvarn4", "--kv-tail", "128"], {})
+        self.assertEqual(rest, [])
+        self.assertEqual((asym.k_type, asym.v_type, asym.kv_tail), ("kvarn6", "kvarn4", 128))
+        self.assertEqual(parse([], asym.to_env())[0], asym)
+        self.assertEqual(parse(["--kv-pt", "64"], {})[1], ["--kv-pt", "64"])
+        for bad in ("-1", "1.5", "+1", "five", str(2**63)):
+            for words, variables in ((["--kv-tail", bad, "--kv-tail", "0"], {}), ([], {"STRATA_KV_TAIL": bad})):
+                with self.assertRaises(mf.ModularFlagError) as exc:
+                    parse(words, variables)
+                self.assertEqual(exc.exception.exit_code, 2)
+
+
     def assertRefused(self, words, part, env=None, **kw):
         errors = errors_of(words, env, **kw)
         self.assertTrue(any(part in line for line in errors), f"{words} {env}: {errors!r} lacks {part!r}")

@@ -125,7 +125,7 @@ class Runner:
         if getattr(args, "no_prompt_cache", False):
             cmd.append("--no-prompt-cache")
         for flag in ("cvec", "cvec_scale", "cvec_layers", "cvec_start", "cvec_gate", "cvec_deadline",
-                     "gguf", "draft_gguf", "draft_tree", "kv_type", "vram_budget", "ubatch"):
+                     "gguf", "draft_gguf", "draft_tree", "kv_type", "k_type", "v_type", "kv_tail", "vram_budget", "ubatch"):
             value = getattr(args, flag, None)
             if value is not None:
                 cmd.extend(["--" + flag.replace("_", "-"), str(value)])
@@ -386,6 +386,16 @@ def default_runner():
     return roots[1] / "tundra-glimmer-sm86"
 
 
+def kv_format(text):
+    return text.strip().lower()
+
+
+def tail_tokens(text):
+    if not re.fullmatch("[0-9]+", text) or int(text) >= 2**31:
+        raise argparse.ArgumentTypeError("expected a non-negative 32-bit token count")
+    return int(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("chat", "serve"))
@@ -398,12 +408,30 @@ def main():
                         help="DFlash-2 speculative draft policy: pastree (pair-scored tree, default) or chain (linear)")
     parser.add_argument("--no-draft", action="store_true", help="GGUF target alone, saves about 2.2 GiB")
     parser.add_argument("--kv-type", "--kv", dest="kv_type",
-                        type=lambda s: s.strip().lower(),
+                        type=kv_format,
                         choices=("auto", "fp16", "f16", "bf16",
                                  "fp8", "fp8_e4m3", "e4m3", "fp8_e4m3fn",
                                  "q8", "int8", "q8_0", "i8",
-                                 "q4", "int4", "q4_0", "q4_1", "i4"),
+                                 "q4", "int4", "q4_0", "q4_1", "i4",
+                                 "kvarn2", "kvarn3", "kvarn4", "kvarn5", "kvarn6", "kvarn7", "kvarn8"),
                         help="Global KV cache format (default: auto -> q8 for GGUF, q4 for packed INT4)")
+    parser.add_argument("--k-type", "--k", dest="k_type",
+                        type=kv_format,
+                        choices=("fp16", "f16", "bf16",
+                                 "fp8", "fp8_e4m3", "e4m3", "fp8_e4m3fn",
+                                 "q8", "int8", "q8_0", "i8",
+                                 "q4", "int4", "q4_0", "q4_1", "i4",
+                                 "kvarn2", "kvarn3", "kvarn4", "kvarn5", "kvarn6", "kvarn7", "kvarn8"),
+                        help="Key KV cache format for asymmetric KVarN pairs")
+    parser.add_argument("--v-type", "--v", dest="v_type",
+                        type=kv_format,
+                        choices=("fp16", "f16", "bf16",
+                                 "fp8", "fp8_e4m3", "e4m3", "fp8_e4m3fn",
+                                 "q8", "int8", "q8_0", "i8",
+                                 "q4", "int4", "q4_0", "q4_1", "i4",
+                                 "kvarn2", "kvarn3", "kvarn4", "kvarn5", "kvarn6", "kvarn7", "kvarn8"),
+                        help="Value KV cache format for asymmetric KVarN pairs")
+    parser.add_argument("--kv-tail", type=tail_tokens, metavar="N")
     parser.add_argument("--vram-budget", help="Fit the KV type and prefill width, for example 12G")
     parser.add_argument("--ubatch", type=int, choices=(16, 64, 128, 256, 512),
                         help="Prefill micro-batch width (use 128 for tight VRAM)")
@@ -435,6 +463,8 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18000)
     args = parser.parse_args()
+    if args.kv_tail and args.kv_type in ("fp16", "f16", "bf16") and not (args.k_type or args.v_type):
+        parser.error("--kv-tail requires a compressed KV format")
     args.no_prompt_cache = args.no_prompt_cache or not args.prompt_cache
     args.agent, args.agent_effort = None, args.reasoning_effort
     if args.reasoning_effort in ("chat", "brainstorm") and args.agent_template == "off":

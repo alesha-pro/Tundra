@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.prometheus import BUCKETS, Latencies, render, wants_prometheus  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,6 +41,23 @@ def parse(text):
 
 
 class Units(unittest.TestCase):
+    def test_kv_gauges(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "hello", max_context=4096)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.kv = {"effective": "kvarn6/kvarn4", "tail_tokens": 64}
+        self.assertNotIn("tundra:kv_committed_tiles", render(svc.metrics(), svc.latencies.snapshot()))
+        engine.info = {"kv_committed_tiles": 3}
+        StrataEngine._parse_stat(engine, "STAT kv_ring_occupancy=75")
+        facts = svc.metrics()["engine"]
+        got = parse(render(svc.metrics(), svc.latencies.snapshot()))
+        lab = f'model_name="{facts["model"]}"'
+        self.assertEqual(got[("tundra:kv_format", lab + ',kv_format="kvarn6/kvarn4"')], 1)
+        for key, value in (("kv_bits", 5.375), ("kv_tail_tokens", 64), ("kv_committed_tiles", 3), ("kv_ring_occupancy", 75)):
+            self.assertEqual(facts[key], value)
+            self.assertEqual(got[("tundra:" + key, lab)], value)
+
+
     def test_who_gets_the_text(self):
         self.assertTrue(wants_prometheus("text/plain;version=0.0.4", ""))
         self.assertTrue(wants_prometheus("application/openmetrics-text;version=1.0.0", ""))

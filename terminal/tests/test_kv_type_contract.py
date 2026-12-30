@@ -45,12 +45,14 @@ HAVE_SERVER = all(importlib.util.find_spec(name) is not None for name in SERVER_
 WORK = Path(os.path.abspath(os.sep)) / "work"
 
 FORMATS = ("auto", "fp16", "bf16", "fp8", "q8", "q4")
-LISTED = "auto, fp16, bf16, fp8, q8, q4"
+LISTED = "auto, fp16, bf16, fp8, q8, q4, kvarn2..kvarn8"
+KVARNS = {b: f"kvarn{b}" for b in range(2, 9)}
+KVARNS_BITS = {word: b + 0.375 for b, word in KVARNS.items()}
 BITS = {"auto": None, "fp16": 16, "bf16": 16, "fp8": 8, "q8": 8, "q4": 4}
 ALIASES = {"f16": "fp16", "fp8_e4m3": "fp8", "e4m3": "fp8", "int8": "q8", "q8_0": "q8", "i8": "q8",
            "int4": "q4", "q4_0": "q4", "q4_1": "q4", "i4": "q4"}
-#: Not one of the six: words of single engines (k8v8, k8v4, q5_0, nvfp4, f32) and plain mistakes.
-WRONG = ("q5", "fp32", "f32", "k8v8", "k8v4", "q5_0", "nvfp4", "int16", "16", "none", "off")
+#: Not one of the six: words of single engines (k8v4, q5_0, nvfp4, f32) and plain mistakes.
+WRONG = ("q5", "fp32", "f32", "k9v8", "k8v4", "k6v4", "k4v4", "k1v2", "kvarn9", "kvarn_k6v4", "kvarn_k2v1", "q5_0", "nvfp4", "int16", "16", "none", "off")
 KV_FLAGS = ("--kv", "--kv-type", "--kv-dtype")
 VARIABLES = ("TUNDRA_KV_TYPE", "STRATA_KV_TYPE")
 
@@ -203,10 +205,10 @@ class Words(unittest.TestCase):
     """The grammar: six words, their other spellings, any case. Anything else is refused with the list."""
 
     def test_the_six_formats_and_their_bits(self):
-        self.assertEqual(mf.KV_TYPES, FORMATS)
+        self.assertEqual(mf.KV_TYPES, (*FORMATS, *KVARNS.values()))
         self.assertEqual(mf.kv_expected(), LISTED)
         self.assertEqual(mf.KV_KEY, "kv_type")
-        self.assertEqual(mf.KV_BITS, {word: bits for word, bits in BITS.items() if bits})
+        self.assertEqual(mf.KV_BITS, {word: bits for word, bits in BITS.items() if bits} | KVARNS_BITS)
         for word in FORMATS:
             self.assertEqual(mf.kv_type(word), word)
             self.assertEqual(modular_env.kv_bits(word), BITS[word], word)
@@ -215,6 +217,12 @@ class Words(unittest.TestCase):
 
     def test_other_spellings_and_any_case(self):
         self.assertEqual(mf.KV_ALIASES, ALIASES)
+        for word in KVARNS.values():
+            self.assertEqual(parse(["--kv-type", word.upper()]).kv_type, word)
+            self.assertEqual(modular_env.kv_bits(word), KVARNS_BITS[word])
+        asym = parse(["--k", "KVARN6", "--v=kvarn4"])
+        self.assertEqual((asym.k_type, asym.v_type), ("kvarn6", "kvarn4"))
+        self.assertEqual(modular_env.kv_bits("kvarn6/kvarn4"), 5.375)
         for text, word in {**ALIASES, **{name: name for name in FORMATS}}.items():
             for spelled in (text, text.upper(), text.capitalize(), f" {text}\t"):
                 self.assertEqual(mf.kv_type(spelled), word, spelled)
@@ -573,7 +581,7 @@ class Precedence(Programs):
         the source that decides nothing is read: a flag stands over a wrong key, a key over a wrong variable."""
         for name, cfg in self.configs("new").items():
             block = dict(cfg.get("env") or {})
-            for value in ("q5", "", "k8v8", 8, True, ["q4"], {"type": "q4"}):
+            for value in ("q5", "", "k9v8", 8, True, ["q4"], {"type": "q4"}):
                 wrong = {**cfg, "kv_type": value}
                 for variables in ({}, {"TUNDRA_KV_TYPE": "q4"}, {"TUNDRA_KV_TYPE": "q5"}):         # the key decides: it is the one refused
                     self.assertEqual(self.refused(wrong, env=variables),
@@ -831,7 +839,7 @@ class GlimmerPair(Programs):
         cfg, frontend = self.configs("new")[self.NAME], folder / "glimmer_serve.py"
         with mock.patch.object(modular_env, "glimmer_frontend", return_value=frontend):
             self.assertEqual(modular_env.glimmer_frontend_words(), ())
-            self.assertEqual(modular_env.kv_sm86_words(cfg), (*FORMATS, *ALIASES))
+            self.assertEqual(modular_env.kv_sm86_words(cfg), (*mf.KV_TYPES, *mf.KV_ALIASES))
         for word in FORMATS[1:]:
             self.assertEqual(kv_words(self.start_pair(cfg, frontend, word)["args"]), [["--kv-type", word]], word)
         (folder / "glimmer_serve.py").write_text("import argparse\nparser = argparse.ArgumentParser()\n", encoding="utf-8")
@@ -1474,6 +1482,11 @@ class Server(Programs):
         engine's environment after the person's own was scrubbed. An engine that reads the variable (the Glimmer SM86
         runner does) then took a format the start had settled otherwise."""
         from serve import server
+        with mock.patch.dict(os.environ, {"TUNDRA_KV_TAIL": "32"}), mock.patch.object(server, "rttime_limit_note", side_effect=Parsed):
+            with self.assertRaises(Parsed):
+                server._main(["--engine", "strata", "--config", str(self.root / "run.json"), "--kv-tail=0"])
+            settled = modular_env.settled(os.environ)
+            self.assertEqual((settled.kv_tail, settled.kv_tail_flag), (0, True))
         names = [prefix + name for prefix in ("TUNDRA_", "STRATA_") for name in ("KV_TYPE", "KV_TYPE_FLAG")]
         person = {"TUNDRA_KV_TYPE": "q4", "STRATA_KV_TYPE": "q4", "TUNDRA_KV_TYPE_FLAG": "1", "STRATA_KV_TYPE_FLAG": "1"}
         for name, cfg in self.configs("new").items():
@@ -1583,6 +1596,10 @@ class Prepare(Programs):
                 mock.patch.object(modular_env, "glimmer_frontend", return_value=frontend):
             for name in self.NAMES:
                 plain = prepare.prepare(name, root / "build")
+                self.assertNotIn("kv_tail", plain)
+                self.assertEqual(json.dumps(prepare.prepare(name, root / "build", "auto", kv_tail=0)), json.dumps(plain))
+                self.assertEqual(prepare.prepare(name, root / "build", "auto", kv_tail=128, k_type="kvarn6", v_type="kvarn4"),
+                                 {**plain, "k_type": "kvarn6", "v_type": "kvarn4", "kv_tail": 128})
                 self.assertNotIn("kv_type", plain, name)                           # the default: the run config of before
                 for word in ("auto", "AUTO", " Auto ", None):                      # auto in any case, and no word at all
                     self.assertEqual(prepare.prepare(name, root / "build", word), plain, (name, word))
@@ -1595,7 +1612,7 @@ class Prepare(Programs):
                 self.assertEqual(out[modular_env.MARK]["kv"], mark_of("q4", "run_config", "kv_type", expect[name]), name)
                 self.assertEqual(out["args"], without_kv(plain["args"]) + expect[name], name)
                 self.assertEqual(kv_words(out["args"]), [expect[name]], name)
-            for wrong in ("q5", "k8v8", "", 8, True, ["q4"]):                      # a word that is no format is not written
+            for wrong in ("q5", "k9v8", "", 8, True, ["q4"]):                      # a word that is no format is not written
                 with self.assertRaises(ValueError) as refused:
                     prepare.prepare("qwen4", root / "build", wrong)
                 self.assertTrue(str(refused.exception).startswith(f"kv: one of {LISTED} is expected, got "), refused.exception)
@@ -1842,11 +1859,11 @@ class Launch(Programs):
         for text, word in {**ALIASES, **{name: name for name in FORMATS}}.items():
             self.assertEqual(cmd._kv_type(text.upper()), word, text)
             self.assertEqual(S.kv_type_word(f" {text} "), word, text)
-        self.assertEqual(S.kv_type_words(), (*FORMATS, *ALIASES))
+        self.assertEqual(S.kv_type_words(), (*mf.KV_TYPES, *mf.KV_ALIASES))
         for text in WRONG:
             with self.assertRaises(argparse.ArgumentTypeError) as refused:
                 cmd._kv_type(text)
-            self.assertEqual(str(refused.exception), f"'{text}' is not a KV format. Choose one of: {LISTED}.")
+            self.assertEqual(str(refused.exception), f"'{text}' is not a KV format. Choose one of: {', '.join(FORMATS)}.")
         self.assertEqual((cmd._kv_word("Q4"), cmd._kv_word("K8V4"), cmd._kv_word("int8")), ("q4", "k8v4", "int8"))
         with self.assertRaises(argparse.ArgumentTypeError):
             cmd._kv_word("nope")
@@ -1947,12 +1964,15 @@ class Launch(Programs):
         code, plan, said = self.launch_plan(*qwen, "--kv", "q4_0", "--kv-type", "q4")
         self.assertEqual((code, plan), (2, None), said)
         self.assertIn("--kv and --kv-type name the same setting: use one of them.", said)
-        for words, message in ((("--kv-type", "q5"), f"argument --kv-type: 'q5' is not a KV format. Choose one of: {LISTED}."),
+        for words, message in ((("--kv-type", "q5"), f"argument --kv-type: 'q5' is not a KV format. Choose one of: {', '.join(FORMATS)}."),
                                (("--kv", "nope"), "argument --kv: 'nope' is not a memory format. Choose one of: ")):
             code, plan, said = self.launch_plan(*qwen, *words)
             self.assertEqual((code, plan), (2, None), said)
             self.assertIn(message, said)
-        for word in ("k8v4", "k8v8", "q5_0", "nvfp4"):                              # another family's word: Nano has no such format, and the launch says so
+        code, plan, said = self.launch_plan("--family", "nemochonk", "--model", "Ultra", "--kv", "k8v8")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(plan["settings"]["kv_type"], "kvarn8")
+        for word in ("k8v4", "q5_0", "nvfp4"):                              # another family's word: Nano has no such format, and the launch says so
             code, plan, said = self.launch_plan("--family", "nemochonk", "--model", "Ultra", "--kv", word)
             self.assertEqual((code, plan), (2, None), (word, said))
             self.assertIn(f"--kv {word}: NemoChonk-Nano-95B-A7B does not store its KV cache as {word}. Its formats: --kv bf16, q8_0 or q4_0, "
@@ -2410,7 +2430,7 @@ class Estimators(Programs):
         from strata_control import inkling_fit as fit
         gib = 2 ** 30
         self.assertEqual(fit.KV_WORD_FORMAT, {**{word: word for word in FORMATS[1:]}, **ALIASES})
-        self.assertEqual(fit.KV_FORMAT_BITS, mf.KV_BITS)
+        self.assertEqual(fit.KV_FORMAT_BITS, {word: bits for word, bits in mf.KV_BITS.items() if word not in KVARNS_BITS})
         for text, word in {**ALIASES, **{name: name for name in FORMATS[1:]}}.items():
             for spelled in (text, text.upper(), f" {text} "):
                 self.assertEqual((fit.kv_format(spelled), fit.kv_bits(spelled)), (word, BITS[word]), spelled)
@@ -2478,7 +2498,7 @@ class Estimators(Programs):
             self.assertEqual(setup.kv_type_word(text.upper()), word, text)
         with self.assertRaises(argparse.ArgumentTypeError) as refused:
             setup.kv_type_word("q5")
-        self.assertEqual(str(refused.exception), f"'q5' is not a KV format. Choose one of: {LISTED}.")
+        self.assertEqual(str(refused.exception), f"'q5' is not a KV format. Choose one of: {', '.join(FORMATS)}.")
         from strata_control import vram_fit
         self.assertEqual(vram_fit.KV_BYTES, setup.UD_FIT_KV_BYTES)                   # one table in two files, with the same words
 

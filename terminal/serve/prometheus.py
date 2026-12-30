@@ -136,6 +136,14 @@ def strata(m: dict, out: list, lab: str):
                                    ("generating", ("generating", "decoding"))):
             metric("live_slots", "gauge", "The batch slots in each state (live.slots).",
                    sum(1 for x in slots if isinstance(x, dict) and x.get("state") in slot_states), f',state="{state}"')
+    codec = eng.get("kv_format")
+    if codec:
+        label = str(codec).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        metric("kv_format", "gauge", "Active KV cache format.", 1, f',kv_format="{label}"')
+    metric("kv_bits", "gauge", "Effective bits per stored KV value.", eng.get("kv_bits"))
+    metric("kv_tail_tokens", "gauge", "Configured exact KV tail in tokens.", eng.get("kv_tail_tokens"))
+    metric("kv_committed_tiles", "gauge", "Committed KVarN tiles.", eng.get("kv_committed_tiles"))
+    metric("kv_ring_occupancy", "gauge", "Exact KV ring occupancy in tokens.", eng.get("kv_ring_occupancy"))
     metric("engine_max_context", "gauge", "The engine's context (engine.max_context).", eng.get("max_context"))
     metric("totals_prompt_seconds_total", "counter", "Time spent reading prompts (totals.prompt_ms).",
            round((totals.get("prompt_ms") or 0) / 1000, 3))

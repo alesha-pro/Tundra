@@ -69,6 +69,37 @@ def refused(cfg: dict, *words) -> list:
 
 
 class Families(unittest.TestCase):
+    def test_extended_kv(self):
+        for cfg in (QWEN4, GLIMMER, NANO, dict(GLIMMER, exe="tundra-glimmer-sm86"),
+                    dict(NANO, exe="tundra-nemochonk-sm86")):
+            out = modular_env.apply(dict(cfg, k_type="kvarn6", v_type="kvarn4", kv_tail=33), {"TUNDRA_KV_TAIL": "8"})
+            self.assertEqual(out["args"][-6:], ["--k-type", "kvarn6", "--v-type", "kvarn4", "--kv-tail", "33"])
+            report = modular_env.kv_report(out)
+            self.assertEqual((report["effective"], report["bits"], report["tail_tokens"]), ("kvarn6/kvarn4", 5.375, 33))
+            zero = modular_env.apply(dict(cfg, kv_tail=33), asked("--kv-tail=0"))
+            self.assertEqual(zero["args"][-2:], ["--kv-tail", "0"])
+            for codec in ("fp16", "bf16"):
+                self.assertTrue(refused(cfg, "--kv-type", codec, "--kv-tail=1"))
+        sym = modular_env.apply(dict(QWEN4, args=["--kv=kvarn8", "--kv-tail=3"]), {})
+        self.assertEqual(sym["args"], ["--kv-type", "kvarn8", "--kv-tail", "3"])
+        self.assertEqual(modular_env.kv_report(sym)["bits"], 8.375)
+        q4_hybrid = modular_env.apply(dict(QWEN4), asked("--k", "q8", "--v", "q4"))
+        self.assertEqual(q4_hybrid["args"][-4:], ["--k-type", "q8", "--v-type", "q4"])
+        self.assertEqual(modular_env.kv_report(q4_hybrid)["bits"], 6.0)
+        self.assertTrue(refused(GLIMMER, "--k", "q8", "--v", "q4"))
+        self.assertTrue(refused(QWEN4, "--kv-type", "kvarn_k6v4"))
+        native = dict(INKLING, args=["--kv", "k8v8"])
+        self.assertIs(modular_env.apply(native, {}), native)
+        for value in (-1, 1.5, True, "4"):
+            self.assertTrue(refused(dict(QWEN4, kv_tail=value)))
+        self.assertTrue(set(mf.KVARN_BITS).issubset(modular_env.glimmer_frontend_words()))
+        for cfg in (HY41, INKLING, DSV41, {"exe": "unknown", "args": []}):
+            for words in (("--kv", "kvarn8"), ("--kv-type=kvarn2",), ("--k", "kvarn6", "--v", "kvarn4"), ("--kv-tail", "4")):
+                self.assertTrue(refused(cfg, *words))
+            for extra in ({"kv_type": "kvarn4"}, {"k_type": "kvarn6", "v_type": "kvarn4"}, {"kv_tail": 8}, {"env": {"STRATA_KV_TAIL": "7"}}):
+                self.assertTrue(refused(dict(cfg, **extra)))
+
+
     def test_hy41_gguf_without_direct_flag(self):
         for arch in ("hy4-flash", "hy4flash"):
             self.assertEqual(modular_env.family_of({"arch": arch}), "hy41")

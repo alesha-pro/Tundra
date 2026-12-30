@@ -88,18 +88,41 @@ def _find_dflash(root, required=False):
     return None
 
 
-def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=False, corpus_draft=False):
+
+
+def tail_tokens(text):
+    if str(TERMINAL) not in sys.path:
+        sys.path.insert(0, str(TERMINAL))
+    import modular_flags
+
+    return modular_flags.kv_tail(text)
+
+
+def prepare(name, build=None, kv="auto", drafting="auto", kv_tail: int = 0, k_type=None, v_type=None, *, adaptive_draft=False, corpus_draft=False):
     """The run config of one model. `kv` other than auto is written as "kv_type": the start puts it into the
     engine's arguments in place of the --kv below (terminal/serve/modular_env.py), or refuses it. Any spelling and
     any case is read (INT8 is q8, AUTO and None are auto); a word that is no format is a ValueError.
     `drafting`: "auto" (default, discovers dflash*.pack / dflash*.gguf / MTP/dflash*.gguf for qwen4/ud) or "off" (opt-out)."""
     try:
         kv = kv_type("auto" if kv is None else kv if isinstance(kv, str) else repr(kv))
+        kt = kv_type(k_type) if k_type is not None else ""
+        vt = kv_type(v_type) if v_type is not None else ""
     except argparse.ArgumentTypeError as exc:
         raise ValueError(f"kv: {exc}") from None
     drafting = "auto" if drafting is None else str(drafting).strip().lower()
     if drafting not in ("auto", "off"):
         raise ValueError(f"drafting: expected 'auto' or 'off', got '{drafting}'")
+    if kt or vt:
+        if str(TERMINAL) not in sys.path:
+            sys.path.insert(0, str(TERMINAL))
+        import modular_flags
+        modular_flags.resolve_kv_pair(kv, kt, vt)
+    if type(kv_tail) is not int:
+        raise ValueError("kv_tail must be an integer")
+    if kv_tail:
+        tail_tokens(kv_tail)
+        if kv in ("fp16", "bf16") and not (kt or vt):
+            raise ValueError("--kv-tail requires a compressed KV format")
     build = build.resolve(strict=True) if build else build_root()
 
     def binary(name):
@@ -198,6 +221,12 @@ def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=Fals
                 "--mmproj", one(root, "mmproj*.gguf"), "--max-context", DEFAULT_CONTEXT]
     if kv != "auto":
         extra["kv_type"] = kv
+    if kt:
+        extra["k_type"] = kt
+    if vt:
+        extra["v_type"] = vt
+    if kv_tail:
+        extra["kv_tail"] = kv_tail
     return dict(exe=binary(exe), cwd=str(ROOT), tokenizer=str(tok), backend="cuda", model_name=name,
                 port=8080, args=args, **extra)
 
@@ -212,10 +241,16 @@ if __name__ == "__main__":
                         help="drafter discovery policy: auto (default) or off (explicit opt-out)")
     parser.add_argument("--adaptive-draft", action="store_true", help="choose how many DFlash2 drafts to verify")
     parser.add_argument("--corpus-draft", action="store_true", help="use recent replies for drafts in a single-user process")
+    parser.add_argument("--k-type", "--k", dest="k_type", type=kv_type, default=None, metavar="FORMAT",
+                        help="key KV cache format for asymmetric pairs")
+    parser.add_argument("--v-type", "--v", dest="v_type", type=kv_type, default=None, metavar="FORMAT",
+                        help="value KV cache format for asymmetric pairs")
+    parser.add_argument("--kv-tail", type=tail_tokens, default=0, metavar="N")
     args = parser.parse_args()
     name = args.name
     try:
         cfg = prepare(name, args.build, args.kv_type, drafting=args.drafting,
+                      kv_tail=args.kv_tail, k_type=args.k_type, v_type=args.v_type,
                       adaptive_draft=args.adaptive_draft, corpus_draft=args.corpus_draft)
         (ROOT / f"{name}.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     except (ValueError, OSError) as exc:
