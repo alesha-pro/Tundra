@@ -28,7 +28,7 @@ WRITTEN_KEY = "args_written"
 #: (the control vector options of the experimental speed projection and the person's own vectors, #3216)
 USER_KEPT_FLAGS = frozenset({"--control-vector", "--control-vector-scaled", "--control-vector-layer-range", "--cvec-mode",
                              "--cvec-dir", "--cvec", "--cvec-scale", "--cvec-layers", "--cvec-start", "--cvec-gate",
-                             "--cvec-deadline", "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-cd-omega",
+                             "--cvec-deadline", "--lora", "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-cd-omega",
                              "--loop-cd-thinking", "--loop-cd-think-ids"})
 
 

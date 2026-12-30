@@ -120,12 +120,13 @@ struct Weights {
 
         auto tensor = [&](const std::string& name, std::vector<uint64_t> dims, bool matrix = false) {
             auto t = file.find(name);
-            if (!t || t->shape != dims || (t->type != 0 && !(matrix && (t->type == 1 || t->type == 30))))
+            const bool valid_type = t && (t->type == 0 || (matrix && (t->type == 1 || t->type == 8 || t->type == 30)));
+            if (!t || t->shape != dims || !valid_type)
                 throw std::runtime_error("missing or incompatible mmproj tensor: " + name);
             int n = static_cast<int>(t->elements());
-            size_t bytes = size_t(n) * (t->type == 0 ? 4 : 2);
+            size_t bytes = static_cast<size_t>(tensor_payload_bytes(*t));
             auto start = file.data_start(), size = file.file_size();
-            if (start > size || t->offset > size - start || bytes > size - start - t->offset)
+            if (bytes == 0 || start > size || t->offset > size - start || bytes > size - start - t->offset)
                 throw std::runtime_error("truncated mmproj tensor: " + name);
             if (!load)
                 return;
@@ -143,6 +144,8 @@ struct Weights {
                     raw.upload(src, bytes);
                     if (t->type == 0)
                         as_half<<<blocks(n), threads>>>(reinterpret_cast<const float*>(raw.ptr), dst->ptr, n);
+                    else if (t->type == 8)
+                        q8_0_to_half<<<blocks(n), threads>>>(raw.ptr, dst->ptr, n);
                     else
                         bf16_u16_to_half<<<blocks(n), threads>>>(reinterpret_cast<const uint16_t*>(raw.ptr), dst->ptr,
                                                                  n);

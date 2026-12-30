@@ -48,6 +48,9 @@ AdapterPlan detail::make_plan(const core::RuntimeContext& ctx, core::ModelCapabi
         if (v.path.empty() || !std::isfinite(v.scale) || v.layer_begin < 0 ||
             (v.layer_end != -1 && v.layer_end < v.layer_begin))
             throw std::invalid_argument("invalid control vector");
+    for (const auto& l : c.lora_adapters)
+        if (l.path.empty() || !std::isfinite(l.scale))
+            throw std::invalid_argument("invalid LoRA adapter");
 #ifdef SM_GN_PARALLEL
     parallel::Topology requested(c);
     const auto& topology = ctx.parallel ? ctx.parallel->topology() : requested;
@@ -119,6 +122,12 @@ AdapterPlan GlimmerAdapter::plan(const core::RuntimeContext& ctx) const {
 #endif
     if (!c.expert_predictor_path.empty() || !c.expert_profile_path.empty())
         throw std::invalid_argument("Glimmer has a dense FFN, not routed experts");
+    if (c.tp_degree > 1) {
+        for (const auto& l : c.lora_adapters) {
+            if (l.scale != 0.0f)
+                throw std::invalid_argument("Muse-Glimmer --lora does not support --tp > 1 in Phase 2A");
+        }
+    }
     if (c.specdec_kind != Kind::Off && detail::hooked_draft(ctx, Kind::DFlash2)) {
         c.specdec_kind = Kind::DFlash2;
         return p;
@@ -174,8 +183,13 @@ public:
             control.load(v.path, std::to_string(v.scale), std::to_string(std::max(1, v.layer_begin)) +
                          ":" + std::to_string(v.layer_end < 0 ? 51 : v.layer_end));
         }
+        std::vector<core::LoraArgSpec> lora_specs;
+        lora_specs.reserve(c.lora_adapters.size());
+        for (const auto& l : c.lora_adapters) {
+            lora_specs.push_back({l.path, l.scale, l.scale_explicit});
+        }
         engine_ = glimmer::open_stream(c.model_path, external ? "" : c.drafter_path, c.device_ids,
-            c.tp_degree, control, &steering_, steering_.active() ? residual : nullptr, cap);
+            c.tp_degree, control, &steering_, steering_.active() ? residual : nullptr, cap, lora_specs);
     }
     int start(const std::vector<int>& ids) override { return engine_->start(ids, cache_); }
     bool round(std::vector<int>& ids) override { return engine_->next(ids); }

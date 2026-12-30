@@ -1,0 +1,69 @@
+{
+ "os": {
+  "name": "Linux",
+  "detail": "Ubuntu 22.04.5 LTS"
+ },
+ "gpus": [
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "total_mib": 24576,
+   "used_mib": 5,
+   "display": false,
+   "compute_cap": "8.6"
+  },
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "total_mib": 24576,
+   "used_mib": 5,
+   "display": false,
+   "compute_cap": "8.6"
+  },
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "total_mib": 24576,
+   "used_mib": 5,
+   "display": false,
+   "compute_cap": "8.6"
+  },
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "total_mib": 24576,
+   "used_mib": 5,
+   "display": false,
+   "compute_cap": "8.6"
+  }
+ ],
+ "driver": "610.43.02",
+ "cuda_driver": "13.3",
+ "ram": {
+  "total_gib": 503.5,
+  "available_gib": 470.0
+ },
+ "cpu": {
+  "name": "AMD EPYC 7642 48-Core Processor",
+  "threads": 96,
+  "isa": [
+   "AVX2"
+  ]
+ },
+ "disk": {
+  "type": "nvme",
+  "free_gib": 800.0,
+  "path": "models"
+ },
+ "cuda_runtime": {
+  "cudart": true,
+  "cublas": true
+ },
+ "p2p": {
+  "status": "yes",
+  "pairs": {
+   "0-1": true,
+   "0-2": true,
+   "0-3": true,
+   "1-2": true,
+   "1-3": true,
+   "2-3": true
+  }
+ }
+}

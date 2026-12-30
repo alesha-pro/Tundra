@@ -33,6 +33,11 @@ PROGRAMS = (
 WIN = os.name == "nt"
 PLATFORM = ("windows" if WIN else "linux") + "-x86_64"
 SUFFIX = ".exe" if WIN else ""
+CUDA = "cuda12.8"
+#: The file `tundra update` reads to learn what a release folder is and which top-level paths it may replace.
+INSTALL_META = "install-meta.json"
+CHANNELS = ("stable", "nightly")
+GEOMETRIES = ("q4_lite", "flash_next")
 
 
 def programs(build):
@@ -55,6 +60,37 @@ def build_archs(build, arch=None):
             raise ValueError("Expected an Ampere CUDA build")
         arch = {"AMPERE_FIRST": "86", "AMPERE_80": "80", "AMPERE_PAIR": "pair"}[profile[1]]
     return ["sm_86", "sm_80"] if arch == "pair" else ["sm_" + arch]
+
+
+def build_geometry(build):
+    """The model shape the build was compiled for (STRATA_GEOMETRY in its CMake cache). The Ampere presets set q4_lite."""
+    cache = Path(build) / "CMakeCache.txt"
+    if not cache.is_file():
+        return "q4_lite"
+    found = re.search(r"^STRATA_GEOMETRY:\w+=(\w+)$", cache.read_text(encoding="utf-8"), re.MULTILINE)
+    geometry = found[1] if found else "q4_lite"
+    if geometry not in GEOMETRIES:
+        raise ValueError(f"unexpected build geometry {geometry}")
+    return geometry
+
+
+def install_meta(folder, version, revision, channel, geometry):
+    """What the release folder is, and the top-level paths it owns. Everything else in an install is the user's."""
+    if channel not in CHANNELS:
+        raise ValueError(f"unknown release channel {channel}")
+    owned = {p.name for p in folder.iterdir()} | {INSTALL_META, ec.MANIFEST}
+    return {
+        "schema_version": 1,
+        "product": "tundra",
+        "version": version,
+        "commit": revision,
+        "channel": channel,
+        "platform": "windows" if WIN else "linux",
+        "arch": "x86_64",
+        "cuda": CUDA,
+        "geometry": geometry,
+        "managed_paths": sorted(owned),
+    }
 
 
 def check_images(build, expected):
@@ -162,6 +198,9 @@ def stage_guides(folder, revision):
             text = text.replace(f"]({local}/)", f"]({src}/tree/{revision}/{profile})")
         (folder / docs / name).write_text(text, encoding="utf-8")
 
+    (folder / "docs").mkdir(exist_ok=True)
+    shutil.copy2(ROOT / "docs/UPDATING.md", folder / "docs/UPDATING.md")
+
     for theme in ("light", "dark"):
         path = Path(f"downstream/brand/assets/tundra-wordmark-{theme}.svg")
         (folder / path.parent).mkdir(parents=True, exist_ok=True)
@@ -197,7 +236,7 @@ def stage_windows_runtime(folder):
     shutil.copy2(omp, folder / "VCOMP140.DLL")
 
 
-def stage(build, folder, version, archs):
+def stage(build, folder, version, archs, channel="stable", geometry=None):
     folder.mkdir()
     for program in programs(build):
         shutil.copy2(program, folder / program.name)
@@ -222,6 +261,9 @@ def stage(build, folder, version, archs):
     stage_guides(folder, revision)
     (folder / "configs").mkdir(exist_ok=True)
     patterns = ["prepare.py", "launch.py", "[124]gpu.json"]
+    # The setup wizard: its three programs, the model catalog and the one-command starter.
+    patterns += ["wizard.py", "hardware_probe.py", "recommend.py", "catalog.json"]
+    shutil.copy2(ROOT / ("start.ps1" if WIN else "start.sh"), folder)
     if not WIN:
         patterns.append("hy41-*gpu-256k*.sh")
     for pattern in patterns:
@@ -243,6 +285,8 @@ def stage(build, folder, version, archs):
         "engine/third_party/libstrix/NOTICE.md",
         "engine/sycl/include/dpct/LICENSE.TXT",
         "notices/DFLASH2-TJM8874-MIT.txt",
+        "notices/QENGINE-BPX03-MIT.txt",
+        "notices/ODS-OSMANTIC-APACHE-2.0.txt",
         "notices/INKLING-2-MINI-DFLASH2-APACHE-2.0.txt",
         "notices/QWEN4-35B-A3B-APACHE-2.0.txt",
         "docs/media/models/LICENSE",
@@ -265,7 +309,7 @@ def stage(build, folder, version, archs):
     if (folder / "tundra-glimmer-sm86").is_file():
         for name in ("glimmer_protocol.py", "glimmer_serve.py", "glimmer_vision.py"):
             shutil.copy2(ROOT / "engine/src/glimmer/sm86" / name, folder)
-    for sub in ("strata_control", "strata_cli", "serve", "data"):
+    for sub in ("strata_control", "strata_cli", "serve", "data", "bench/prompts/standard-v1"):
         shutil.copytree(
             ROOT / "terminal" / sub,
             folder / "terminal" / sub,
@@ -274,6 +318,7 @@ def stage(build, folder, version, archs):
     if build_version() == "unknown":
         raise ValueError("No engine build number")
     (folder / "terminal/VERSION").write_text(build_version() + "\n", encoding="utf-8")
+    (folder / "terminal/COMMIT").write_text(revision + "\n", encoding="utf-8")
     tools = folder / "terminal/tools"
     tools.mkdir()
     entries = tuple(Path(item).stem for item in terminal.TOOLS_SUBSET) + (
@@ -295,6 +340,8 @@ def stage(build, folder, version, archs):
             '#!/bin/sh\nexec python3 "$(dirname "$0")/../terminal/strata.py" "$@"\n'
         )
         launcher.chmod(0o755)
+    write_json(folder / INSTALL_META,
+               install_meta(folder, version, revision, channel, geometry or build_geometry(build)))
     files = [
         {
             "path": p.relative_to(folder).as_posix(),
@@ -325,15 +372,15 @@ def stage(build, folder, version, archs):
     return manifest
 
 
-def package(build, out, version, archs, forbid=()):
+def package(build, out, version, archs, forbid=(), channel="stable"):
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2,3}", version):
         raise ValueError("expected a numeric release version")
     check_images(build, archs)
     if out.exists():
         raise FileExistsError(out)
     with tempfile.TemporaryDirectory() as tmp:
-        folder = Path(tmp) / f"{version}-{PLATFORM}-cuda12.8"
-        manifest = stage(build, folder, version, archs)
+        folder = Path(tmp) / f"{version}-{PLATFORM}-{CUDA}"
+        manifest = stage(build, folder, version, archs, channel, build_geometry(build))
         if not WIN:
             # Stop before an archive that names this machine is written.
             check_paths(folder, build_paths(build, forbid))
@@ -379,6 +426,8 @@ if __name__ == "__main__":
     p.add_argument("--arch", choices=["pair", "86", "80"], default=None)
     p.add_argument("--forbid-path", action="append", default=[], metavar="PATH",
                    help="one more build-machine path the package must not name")
+    p.add_argument("--channel", choices=CHANNELS, default=os.environ.get("TUNDRA_RELEASE_CHANNEL") or "stable",
+                   help="the release channel written to install-meta.json (default stable, or $TUNDRA_RELEASE_CHANNEL)")
     p.add_argument("--scan", action="store_true",
                    help="only search a finished archive for build-machine paths")
     a = p.parse_args()
@@ -390,4 +439,4 @@ if __name__ == "__main__":
         sys.exit(0)
     if not a.version:
         p.error("--version is required")
-    package(a.build, a.out, a.version, build_archs(a.build, a.arch), a.forbid_path)
+    package(a.build, a.out, a.version, build_archs(a.build, a.arch), a.forbid_path, a.channel)

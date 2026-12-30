@@ -34,13 +34,14 @@ bool split_attention(const AttentionTile& x, cudaStream_t main) {
         x.ring || x.window || !x.linear || x.slots || !x.qb || !x.latent || !x.pos ||
         m<1 || m>kGemmT || m>window || h!=32 || x.block<0 || x.block>=mirror_layers ||
         (x.sel && x.n_sel<=0) ||
-        !own::mmvq_grouped_supported(x.kt,1) || !own::mmvq_grouped_supported(x.vt,1))
+        !(own::mmvq_grouped_supported(x.kt,1) || x.kt==30) ||
+        !(own::mmvq_grouped_supported(x.vt,1) || x.vt==30))
         return false;
     const bool tree=x.pq && x.pq->tree_mask;
     const int cap=(x.stride+R-1)/R;
     const size_t allocated=size_t(cap)+8;
     const size_t qb=own::mmvq_weight_bytes(x.qt,1024,h*256);
-    const size_t kb=own::mmvq_weight_bytes(x.kt,192,512)*h;
+    const size_t kb=(x.kt==30 ? size_t(192)*512*2 : own::mmvq_weight_bytes(x.kt,192,512))*h;
     const size_t latent=own::act_size(1024,m);
     const size_t packet=q*514;
     const size_t absorb=(mla_absorb_scratch_bytes(192,m,h)+15)/16*4;

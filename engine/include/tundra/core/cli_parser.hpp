@@ -7,6 +7,7 @@
 //   --offload <vram|ram|nvme>             TUNDRA_OFFLOAD
 //   --expert-predictor <path.gguf>        TUNDRA_EXPERT_PREDICTOR
 //   --cvec <path.gguf[:scale]>            TUNDRA_CVEC           (repeatable; ';' between entries)
+//   --lora <path.gguf[:scale]>            TUNDRA_LORA           (repeatable; ';' between entries)
 //   --specdec <auto|dflash2|dfly|dspark|mtp|off>   TUNDRA_SPECDEC
 //   --router-plugin <name[:arg]>          TUNDRA_ROUTER_PLUGIN
 //   --looped-adapter <path.gguf>          TUNDRA_LOOPED_ADAPTER
@@ -52,6 +53,10 @@ constexpr bool is_valid_parallel_degree(int degree) noexcept { return degree == 
 // steers away from the direction.
 // A Windows drive letter ("C:\vec.gguf") is part of the path.
 bool parse_control_vec(std::string_view text, ControlVecSpec& out, std::string& error);
+
+// "path.gguf" or "path.gguf:scale". Any finite float32 scale; 0 disables runtime apply.
+// A Windows drive letter ("C:\adapter.gguf") is part of the path.
+bool parse_lora_spec(std::string_view text, LoraSpec& out, std::string& error);
 
 // How the parser reads a variable. Empty optional: the variable is not set.
 using EnvLookup = std::function<std::optional<std::string>(std::string_view name)>;

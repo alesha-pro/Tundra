@@ -1165,6 +1165,9 @@ private:
     float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
     float *cd_omega_ = nullptr;                                          // Looped adapter per-token LoopCD omega [T]
 #endif
+#ifdef TUNDRA_WITH_LORA
+    float *lora_ab_alpha_ = nullptr, *lora_ab_beta_ = nullptr;           // Runtime GGUF LoRA GDN a/b scratch
+#endif
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns

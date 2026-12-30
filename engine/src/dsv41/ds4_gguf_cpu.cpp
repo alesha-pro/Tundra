@@ -2,6 +2,7 @@
 // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
 // src/ds4/ds4_gguf_cpu.cpp - a GGUF's MXFP4 experts on the CPU lane (see ds4_gguf_cpu.hpp).
 #include "ds4_gguf_cpu.hpp"
+#include "ds4_lane.hpp"
 
 #include "strata/dsv41/exl3_cpu.hpp"
 
@@ -266,6 +267,16 @@ const Cpu& cpu() {
 std::string g_tier_report;
 int measure_tier(const std::vector<int>& cand);
 int pick_tier() {
+    if (std::getenv("TUNDRA_DSV4_CPU_ISA")) {
+        const auto lane = cpu_lane();
+        const int t = lane == Lane::avx512 ? kMxAvx512Vnni : lane == Lane::skx ? kMxAvx512 :
+                      lane == Lane::avx2 ? kMxAvx2 : kMxScalar;
+        if (mx_tier_ok(t)) {
+            g_tier_report = mx_tier_name(t);
+            return t;
+        }
+        return kMxScalar;
+    }
     if (const char* f = std::getenv("DS4_MX_TIER"))
         for (int t = 0; t < kMxTiers; ++t)
             if (std::string(f) == mx_tier_name(t) && mx_tier_ok(t)) {

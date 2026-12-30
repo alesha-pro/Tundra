@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/core/conversation_segment_pool.hpp"
+#include "tundra/kv_archive/slab.hpp"
 #include "strata/core/progress.hpp"
 
 #include <algorithm>
@@ -20,11 +21,13 @@ namespace conversation_buffer_detail {
 // when one is installed and has a free run for it, else ::operator new as always.  The pool decides by pointer on the way
 // back, so allocate and deallocate always agree.
 inline void* segment_alloc(size_t bytes) {
+    if (auto* capture = tundra::kv_archive::Capture::current) return capture->take(bytes);
     if (SegmentPool* pool = segment_pool())
         if (void* p = pool->allocate(bytes)) return p;
     return ::operator new(bytes);
 }
 inline void segment_free(void* p, size_t bytes) noexcept {
+    if (tundra::kv_archive::owner(p, true)) return;
     if (SegmentPool* pool = segment_pool())
         if (pool->deallocate(p, bytes)) return;
     ::operator delete(p);

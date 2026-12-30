@@ -48,6 +48,17 @@ NETWORK_ALLOWED = {
     ("strata_control/tune_session.py", "urlopen"): "the loopback engine (127.0.0.1) the auto-tuner a user started measures",
     ("strata_control/loopback.py", "urlopen"): "the one opener for this computer's own servers (no proxy); any other address is passed on unchanged",
     ("strata_control/components.py", "urlopen"): "the component fetcher: only `strata install`/UPDATE call it",
+    ("strata_control/loopback.py", "build_opener"): "the same loopback opener, built once without a proxy",
+    ("strata_control/netpolicy.py", "build_opener"): "the bounded opener the downloaders below are built from",
+    ("strata_control/transfer.py", "build_opener"): "the component downloader: only `strata install`/UPDATE call it",
+    ("strata_cli/bench.py", "build_opener"): "`bench` sends its requests to the server the user points it at",
+    ("strata_cli/client.py", "build_opener"): "the CLI client of the Tundra server the user runs or names",
+    ("strata_cli/updater.py", "build_opener"): "`tundra update`, and the daily release check that --offline, the offline "
+                                               "variables and --no-update-check turn off",
+}
+#: (file, argv word) -> why that program may be started there. Explicit commands only, never a start or a serve.
+SUBPROCESS_ALLOWED = {
+    ("strata_cli/updater.py", "git"): "`tundra update --apply-git` in a source checkout: git pull --ff-only on a clean tree",
 }
 #: Modules that import the installer on purpose, with the explicit command that reaches them.
 INSTALLER_IMPORT_ALLOWED = {
@@ -119,8 +130,9 @@ class ImportGraphTests(unittest.TestCase):
                     continue
                 fn = node.func
                 name = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ""
-                if name in ("urlopen", "urlretrieve") and (rel, name) not in NETWORK_ALLOWED \
-                        and (rel, "urlopen") not in NETWORK_ALLOWED:
+                # build_opener(...).open(...) reaches the network without a call named urlopen.
+                if name in ("urlopen", "urlretrieve", "build_opener") and (rel, name) not in NETWORK_ALLOWED \
+                        and (name == "build_opener" or (rel, "urlopen") not in NETWORK_ALLOWED):
                     bad.append(f"{rel}:{node.lineno} {name}")
                 if name in ("run", "call", "Popen", "check_call", "check_output") and node.args:
                     argv = node.args[0]
@@ -130,10 +142,11 @@ class ImportGraphTests(unittest.TestCase):
                     elif isinstance(argv, ast.Constant) and isinstance(argv.value, str):
                         words = argv.value.split()
                     hit = INSTALL_WORDS & {Path(w).stem if w.endswith(".exe") else w for w in words}
+                    hit = {w for w in hit if (rel, w) not in SUBPROCESS_ALLOWED}
                     if hit:
                         bad.append(f"{rel}:{node.lineno} subprocess {sorted(hit)}")
         self.assertEqual(bad, [])
-        for key, why in NETWORK_ALLOWED.items():
+        for key, why in (*NETWORK_ALLOWED.items(), *SUBPROCESS_ALLOWED.items()):
             self.assertTrue(why)
 
 

@@ -1136,10 +1136,20 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     return true;
 }
 
-bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+namespace {
+void copy_raw_rows(const uint8_t*, uint64_t, size_t, const uint32_t*, size_t, uint8_t*);
+}
+bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out, bool parallel) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    // The generic copy zero-fills invalid rows. IQ4_NL needs the original
+    // 0x88 padding below, so only send complete, in-range batches to it.
+    if (parallel && n >= 2048 && *std::max_element(rows, rows + n) < impl_->n_rows) {
+        copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES, rows, n, out);
+        impl_->bytes_read += (uint64_t)n * PLE_ROW_BYTES;
+        return true;
+    }
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
         if (rows[i] >= impl_->n_rows) {

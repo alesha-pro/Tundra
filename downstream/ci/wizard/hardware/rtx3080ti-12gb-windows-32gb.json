@@ -1,0 +1,34 @@
+{
+ "os": {
+  "name": "Windows",
+  "detail": "Windows 11"
+ },
+ "gpus": [
+  {
+   "name": "NVIDIA GeForce RTX 3080 Ti",
+   "total_mib": 12288,
+   "used_mib": 1350,
+   "display": true,
+   "compute_cap": "8.6"
+  }
+ ],
+ "driver": "610.43.02",
+ "cuda_driver": "13.3",
+ "ram": {
+  "total_gib": 31.9,
+  "available_gib": 22.4
+ },
+ "cpu": {
+  "name": "Intel64 Family 6 Model 151 Stepping 2, GenuineIntel",
+  "threads": 20,
+  "isa": [
+   "AVX2"
+  ],
+  "isa_checked": "partial"
+ },
+ "disk": {
+  "type": "nvme",
+  "free_gib": 512.0,
+  "path": "models"
+ }
+}

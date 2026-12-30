@@ -103,6 +103,10 @@ void mat_f32(const float* w, const float* x, float* y, int n_in, int n_out, int 
 bool mat_decode_equivalent();
 void mat_set_decode_equivalent(bool enabled);
 
+/// Gate and output projections using the same Q8 image on local and peer streams.
+bool mat_window_supported(int type);
+void mat_decode(int type, const void* w, const void* q8, float* y, int n_in, int n_out, int tokens, void* stream);
+
 /// Project the router inputs using the FP32 weight matrix.
 bool mat_router_f32(MatCtx* mc, const float* w, const float* x, float* y, std::int64_t n_in,
                     std::int64_t n_out, int T, void* stream);

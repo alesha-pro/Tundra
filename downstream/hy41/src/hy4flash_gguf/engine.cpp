@@ -28,6 +28,10 @@
 #include "strata/hy41/own_decode.hpp"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
+#include "tundra/core/lora.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -640,19 +644,46 @@ int run_impl(int argc, char** argv, SessionPort* port) {
         argc = int(cli->args.size());
         argv = cli->argv.data();
     }
-    for (const auto& [key, value] : port ? port->settings : cli->settings) {
+    const auto& plan = port ? port->settings : cli->settings;
+    const auto ep = plan.find("STRATA_HY4_FLASH_EP");
+    const bool native_tp = ep != plan.end() && ep->second == "0" && plan.contains("STRATA_HY4_FLASH_EP_HEADS");
+    for (const auto& [key, value] : plan) {
         // Preserve native tuning overrides, but not settings explicitly
         // selected by a unified request or a read-only profile.
         const bool selected = port || key == "STRATA_TP" || key == "STRATA_KV_TYPE" || key == "STRATA_HY4_FLASH_EP" ||
             key == "STRATA_HY4_FLASH_NO_REUSE" || key.ends_with("_PROFILE") ||
             (key == "STRATA_HY4_FLASH_SUFFIX" && value == "0");
-        const auto* override_value = selected ? nullptr : launch_env(key.c_str() + 7);
+        // The packaged profiles carry EP tuning even for an explicit TP request.
+        // Use the native TP placement and keep partially resident shards fixed
+        // so speculative rows cannot promote a CPU expert onto a different path.
+        const bool topology = native_tp && (key == "STRATA_HY4_FLASH_EP_HEADS" ||
+            key == "STRATA_HY4_FLASH_EP_DMA" || key == "STRATA_HY4_FLASH_EP_CANONICAL" ||
+            key == "STRATA_HY4_FLASH_EP_LIVE_SLOTS" || key == "STRATA_HY4_FLASH_EP_ROOT" ||
+            key == "STRATA_HY4_FLASH_EP_SLOTS" ||
+            key == "STRATA_HY4_EP_SEQ_PAR" || key == "STRATA_HY41_DFLY_FAST_HEAD" ||
+            key == "STRATA_HY4_FLASH_HEAD_SCREEN");
+        const auto* override_value = selected || topology ? nullptr : launch_env(key.c_str() + 7);
+        if (key == "STRATA_HY4_FLASH_PREFILL_BORROW") {
+            // An explicit opt-out also wins over the one-card profile.
+            const char* borrow = std::getenv(key.c_str());
+            if (borrow && std::strcmp(borrow, "0") == 0) override_value = "0";
+        }
         settings.set(key, override_value ? override_value : value);
         // The low-level cache also accepts the branded variable. Scope
         // both names to the resolved request, including explicit "auto".
         if (key == "STRATA_KV_TYPE") settings.set("TUNDRA_KV_TYPE", value);
     }
     strata::tp::configure(argc, argv);
+    const char* path = model_path(argc, argv);
+    if (native_tp && path && strata::tp::world_size() == 4) {
+        // Use the same text projection and KV schedule with a loaded vision
+        // companion. Image inputs still use the full local attention path.
+        const auto text = tp_defaults(4, path, false);
+        for (const auto* key : {"STRATA_HY4_FLASH_EP_HEADS", "STRATA_HY4_FLASH_EP_DMA",
+                               "STRATA_HY41_HC_TRANSITION", "STRATA_HY41_DFLY_LOCAL_KV",
+                               "STRATA_HY41_ROUTER_TILE"})
+            settings.set(key, text.at(key));
+    }
     // Values 0, 1 and 2 already select EP projection modes.
     if (const auto* ranks = std::getenv("STRATA_HY4_FLASH_TP"); ranks && std::strcmp(ranks, "4") == 0)
         strata::tp::set_model_default(ranks);
@@ -661,12 +692,35 @@ int run_impl(int argc, char** argv, SessionPort* port) {
         ~TeacherScope() { teacher_fp32 = false; }
     } teacher_scope;
 #endif
-    const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");
         return 2;
     }
-    for (const auto& [key, value] : engram_files(path)) settings.set(key, value);
+    if (has_flag(argc, argv, "--engram-shard")) {
+        const char* engram_shard = flag_value(argc, argv, "--engram-shard");
+        if (!engram_shard || !*engram_shard || engram_shard[0] == '-') {
+            std::fprintf(stderr, "hy4_flash: --engram-shard needs a path\n");
+            return 2;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(engram_shard, ec)) {
+            std::fprintf(stderr, "hy4_flash: --engram-shard is not a regular file: %s\n", engram_shard);
+            return 2;
+        }
+        settings.set("STRATA_HY41_ENGRAM_SHARD", engram_shard);
+        settings.set("TUNDRA_HY41_ENGRAM_SHARD", engram_shard);
+    }
+    for (const auto& [key, value] : engram_files(path)) {
+        if (key == "STRATA_HY41_ENGRAM_SHARD" && has_flag(argc, argv, "--engram-shard")) continue;
+        if (key == "STRATA_HY41_ENGRAM_SHARD") {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(value, ec)) {
+                std::fprintf(stderr, "hy4_flash: HY41_ENGRAM_SHARD is not a regular file: %s\n", value.c_str());
+                return 2;
+            }
+        }
+        settings.set(key, value);
+    }
 
     // --hy4-device N / STRATA_HY4_FLASH_DEVICE: run on that CUDA device (the guard makes it current for the whole call and puts the old one back).
     // Not given: no cudaSetDevice at all, the engine runs on the process default exactly as before. --hy4-peer-device N /
@@ -860,6 +914,128 @@ int run_impl(int argc, char** argv, SessionPort* port) {
 
     } // The validated loader weights are not consumed by forward_prefill.
 
+    std::vector<tundra::core::LoraSpec> lora_specs;
+    if (cli) {
+        lora_specs = cli->loras;
+    } else {
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view word(argv[i]);
+            if (word == "--") break;
+            std::string_view raw_spec;
+            if (word == "--lora") {
+                if (i + 1 >= argc || std::strncmp(argv[i + 1], "--", 2) == 0) {
+                    if (port) throw std::invalid_argument("--lora needs FILE.gguf[:SCALE]");
+                    std::fprintf(stderr, "hy4_flash: --lora needs FILE.gguf[:SCALE]\n");
+                    return 2;
+                }
+                raw_spec = argv[++i];
+            } else if (word.starts_with("--lora=")) {
+                raw_spec = word.substr(7);
+            } else {
+                continue;
+            }
+            tundra::core::LoraSpec sp;
+            std::string lerr;
+            if (!tundra::core::parse_lora_arg(raw_spec, sp.path, sp.scale, sp.scale_explicit, lerr)) {
+                if (port) throw std::invalid_argument("--lora: " + lerr);
+                std::fprintf(stderr, "hy4_flash: --lora: %s\n", lerr.c_str());
+                return 2;
+            }
+            lora_specs.push_back(std::move(sp));
+        }
+        if (lora_specs.empty() && !port) {
+            const char* env_val = std::getenv("TUNDRA_LORA");
+            const char* env_name = "TUNDRA_LORA";
+            if (!env_val) {
+                env_val = std::getenv("STRATA_LORA");
+                env_name = "STRATA_LORA";
+            }
+            if (env_val) {
+                std::vector<tundra::core::LoraArgSpec> env_specs;
+                std::string lerr;
+                if (!tundra::core::parse_lora_env_list(env_val, env_specs, lerr)) {
+                    std::fprintf(stderr, "hy4_flash: %s: %s\n", env_name, lerr.c_str());
+                    return 2;
+                }
+                for (auto& es : env_specs) {
+                    lora_specs.push_back(tundra::core::LoraSpec{std::move(es.path), es.scale, es.scale_explicit});
+                }
+            }
+        }
+    }
+#ifdef TUNDRA_WITH_LORA
+    tundra::gpu_plugins::LoraBankGPU lora_bank;
+#endif
+    if (!lora_specs.empty()) {
+#ifndef TUNDRA_WITH_LORA
+        if (port) throw std::invalid_argument("hy4_flash: --lora requires TUNDRA_WITH_LORA enabled");
+        std::fprintf(stderr, "hy4_flash: --lora requires a build with TUNDRA_WITH_LORA enabled\n");
+        return 2;
+#else
+        if (!direct) {
+            if (port) throw std::invalid_argument("hy4_flash: --lora requires --hy41-direct GGUF mode");
+            std::fprintf(stderr, "hy4_flash: --lora requires --hy41-direct GGUF mode (legacy --pack is not supported)\n");
+            return 2;
+        }
+        std::vector<int32_t> layer_heads(static_cast<std::size_t>(g.trunk_blocks));
+        std::vector<uint8_t> layer_has_indexer(static_cast<std::size_t>(g.trunk_blocks));
+        std::vector<uint8_t> layer_has_engram(static_cast<std::size_t>(g.trunk_blocks));
+        for (int32_t b = 0; b < g.trunk_blocks; ++b) {
+            const LayerSpec& ls = g.layers[static_cast<std::size_t>(b)];
+            layer_heads[static_cast<std::size_t>(b)] = ls.n_heads;
+            layer_has_indexer[static_cast<std::size_t>(b)] = ls.has_indexer ? 1u : 0u;
+            layer_has_engram[static_cast<std::size_t>(b)] = (ls.engram_table >= 0) ? 1u : 0u;
+        }
+        const tundra::core::LoraModelSchema schema = tundra::core::make_hy41_lora_schema(
+            g.trunk_blocks, g.n_mtp_blocks, g.hidden_dim, g.hc_mult, g.vocab_size,
+            g.dense_ff, g.n_experts, g.expert_dim, g.expert_ff, g.n_shared_experts,
+            g.q_lora_rank, g.kv_a_width, g.qk_head_dim, g.v_head_dim,
+            g.idx_heads, g.idx_key_dim, g.engram_heads, g.engram_head_dim,
+            g.dense_blocks, &layer_heads, &layer_has_indexer, &layer_has_engram);
+        std::vector<tundra::core::LoraAdapterData> loaded_loras;
+        loaded_loras.reserve(lora_specs.size());
+        bool any_nonzero_scale = false;
+        for (const auto& sp : lora_specs) {
+            if (sp.scale != 0.0f) any_nonzero_scale = true;
+            tundra::core::LoraAdapterData ad;
+            std::string lerr;
+            if (!tundra::core::load_lora_gguf_file(sp.path, sp.scale, schema, ad, lerr)) {
+                if (port) throw std::invalid_argument("--lora " + sp.path + ": " + lerr);
+                std::fprintf(stderr, "hy4_flash: --lora %s: %s\n", sp.path.c_str(), lerr.c_str());
+                return 2;
+            }
+            loaded_loras.push_back(std::move(ad));
+        }
+        const char* ep_env = std::getenv("STRATA_HY4_FLASH_EP");
+        const int ep_ranks = ep_env ? std::atoi(ep_env) : 0;
+        const bool has_peer = has_flag(argc, argv, "--hy4-peer-device") ||
+                              (std::getenv("STRATA_HY4_FLASH_PEER_DEVICE") &&
+                               *std::getenv("STRATA_HY4_FLASH_PEER_DEVICE") != '\0');
+        if (any_nonzero_scale && (strata::tp::world_size() > 1 || ep_ranks > 1 || has_peer)) {
+            if (port) {
+                throw std::invalid_argument(
+                    "hy4_flash: multi-GPU TP/EP does not support active --lora yet (Phase 2C)");
+            }
+            std::fprintf(stderr, "hy4_flash: multi-GPU TP/EP does not support active --lora yet (Phase 2C)\n");
+            return 2;
+        }
+        std::string lerr;
+        if (!lora_bank.init(loaded_loras, g.trunk_blocks, lerr)) {
+            if (port) throw std::runtime_error("LoRA GPU init failed: " + lerr);
+            std::fprintf(stderr, "hy4_flash: LoRA GPU init failed: %s\n", lerr.c_str());
+            return 2;
+        }
+        if (lora_bank.active()) {
+            fo.lora = &lora_bank;
+            fo.lora_digest = lora_bank.digest();
+            std::printf("  lora           %zu active adapter(s), %zu pairs, rank <= %d, %.1f MiB VRAM (digest %016llx)\n",
+                        lora_bank.num_adapters(), lora_bank.active_pair_count(), lora_bank.max_rank(),
+                        static_cast<double>(lora_bank.vram_bytes()) / (1024.0 * 1024.0),
+                        static_cast<unsigned long long>(lora_bank.digest()));
+        }
+#endif
+    }
+
     // Run a forward pass when input tokens are supplied.
     const bool serving = has_flag(argc, argv, "--serve");
     if (has_flag(argc, argv, "--mtp") && !serving) {
@@ -1004,6 +1180,7 @@ int run_impl(int argc, char** argv, SessionPort* port) {
     Hooks hooks = port ? port->hooks : Hooks{};
     if (port) fo.hooks = &hooks;
     DenseResidency dense;
+    dense.lora = fo.lora;
     auto setting = [&](const char* flag, const char* env) -> const char* {
         if (!has_flag(argc, argv, flag)) return std::getenv(env);
         auto* v = flag_value(argc, argv, flag);

@@ -128,7 +128,11 @@ void moe_combine_multi(const float* parts, const float* weights, const float* sh
 bool dequant_f32(int type, const void* blocks, std::int64_t row0, std::int64_t rows, std::int64_t cols, float* out,
                  void* stream);
 
-/// y[c][o] = sum_i x[c][i] * bf16(w[o][i]) in fp32 (one fma chain a lane, fixed tree), c < ncols. n_in even.
+/// BF16 weights [heads, n_out, n_in], FP32 input/output [heads, tokens, channels].
+/// Returns false without launching if the shape or device cannot use the prompt kernel.
+bool bf16_prompt(const float* x, const void* w, float* y, int n_in, int n_out, int heads, int tokens, void* stream);
+
+/// y[c][o] = sum_i x[c][i] * bf16(w[o][i]) in fp32. Decode uses a fixed FMA tree.
 void bf16_gemv(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, void* stream);
 void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, int ncols,
                     void* stream);

@@ -2,6 +2,7 @@
 // engine/src/glimmer/glimmer_engine.hpp - Cleanroom Muse-Glimmer 1.5 GGUF + DFlash-2 + C1-C64 + Hybrid CPU/GPU engine
 
 #include "glimmer_model.hpp"
+#include "tundra/core/lora.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -111,6 +112,7 @@ struct GlimmerEngineOptions {
     bool cvec_gate_explicit = false;
     int cvec_deadline = 0;                  // 0 = disabled; >0 = 6-token hardened deadline exit
     bool cvec_deadline_explicit = false;
+    std::vector<tundra::core::LoraArgSpec> lora_adapters;
 };
 
 struct BatchSlotStep {

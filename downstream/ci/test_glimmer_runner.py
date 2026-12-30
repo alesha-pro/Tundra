@@ -52,3 +52,8 @@ def test_prepare_from_source_build(tmp_path, monkeypatch):
             assert prepare.prepare("glimmer") == cfg
     with pytest.raises(ValueError, match="Multiple Ampere"):
         prepare.prepare("glimmer")
+
+    (root / "Muse-IQ2_S.gguf").touch()
+    with pytest.raises(ValueError) as exc:
+        prepare.prepare("glimmer", build)
+    assert str(exc.value).endswith("found 2: Muse-IQ2_S.gguf, Muse-IQ3_XXS.gguf")

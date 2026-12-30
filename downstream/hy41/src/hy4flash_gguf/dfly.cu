@@ -16,6 +16,7 @@
 #include "strata/hy41/own.hpp"
 #include "strata/hy41/own_decode.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/quant/fp16.hpp"
 
 #include <cuda_runtime.h>
 #ifdef STRATA_HY41_SM86_MOE
@@ -37,8 +38,36 @@ namespace strata::hy41_flash {
 namespace {
 #include "dfly_tree.cuh"
 
-constexpr int kF32 = 0, kQ8_0 = 8;
+constexpr int kF32 = 0, kQ8_0 = 8, kBF16 = 30;
 constexpr int kThreads = 256;
+
+void quantize_bf16_to_q8_0(const void* src, uint64_t elements, std::vector<char>& out) {
+    const uint64_t blocks = elements / 32;
+    out.resize(static_cast<std::size_t>(blocks * 34));
+    const auto* in = static_cast<const uint16_t*>(src);
+    auto* dst = reinterpret_cast<uint8_t*>(out.data());
+    for (uint64_t b = 0; b < blocks; ++b) {
+        float vals[32];
+        float amax = 0.f;
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t bits = static_cast<uint32_t>(in[b * 32 + i]) << 16;
+            std::memcpy(&vals[i], &bits, sizeof(float));
+            amax = std::fmax(amax, std::fabs(vals[i]));
+        }
+        const float d = amax / 127.f;
+        const float id = amax > 0.f ? 127.f / amax : 0.f;
+        const uint16_t dh = strata::quant::fp32_to_fp16(d);
+        uint8_t* p = dst + b * 34;
+        p[0] = static_cast<uint8_t>(dh & 0xffu);
+        p[1] = static_cast<uint8_t>(dh >> 8);
+        for (int i = 0; i < 32; ++i) {
+            int q = static_cast<int>(std::lround(vals[i] * id));
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            p[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+        }
+    }
+}
 #ifdef STRATA_HY41_SM86_MOE
 // Load-time group-32 quantization for DFly2.1 hidden projections only.
 // Fold in the original signed Q8 scale. Try both orientations of [-8,7] and
@@ -259,7 +288,15 @@ const char* kGlobalNames21[] = {
     "dfly_confidence.weight", "dfly_confidence.bias", "dfly_fusion_gate1.weight", "dfly_fusion_gate2.weight",
     "dfly_logit_correction_out.weight", "dfly_logit_correction_slot_scale.weight",
 };
+const char* kGlobalNames21Alt[] = {
+    "output_norm.weight", "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight",
+    "dfly_fusion_gate.weight", "dfly_correction_hnorm.weight", "dfly_correction_enorm.weight",
+    "dfly_correction_gate.weight", "dfly_correction_up.weight", "dfly_correction_down.weight",
+    "dfly_confidence.weight", "dfly_confidence.bias", "dfly_fusion_gate1.weight", "dfly_fusion_gate2.weight",
+    "dfly_correction_out.weight", "dfly_correction_scale.weight",
+};
 static_assert(sizeof(kGlobalNames21) / sizeof(*kGlobalNames21) == G_COUNT);
+static_assert(sizeof(kGlobalNames21Alt) / sizeof(*kGlobalNames21Alt) == G_COUNT);
 static_assert(sizeof(kGlobalNames) / sizeof(*kGlobalNames) == G_GATE1);
 
 __global__ void scale_rank_k(float* rank, const float* scale, int slot) {
@@ -485,12 +522,25 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         const auto arr = [&](const std::string& k) -> std::vector<uint64_t> {
             const strata::MetaValue* v = key(k);
             std::vector<uint64_t> r;
-            if (v == nullptr || v->type != MetaType::ARRAY || v->elem != MetaType::U32 || v->count != v->items.size()) {
-                bad.push_back("missing or non-u32-array key " + k);
+            if (v == nullptr || v->type != MetaType::ARRAY ||
+                (v->elem != MetaType::U32 && v->elem != MetaType::I32) || v->count != v->items.size()) {
+                bad.push_back("missing or non-u32/i32-array key " + k);
                 return r;
             }
-            for (const auto& it : v->items) r.push_back(it.u);
+            for (const auto& it : v->items) {
+                if (v->elem == MetaType::I32 && static_cast<int32_t>(it.u) < 0) {
+                    bad.push_back("negative entry in key " + k);
+                    return {};
+                }
+                r.push_back(static_cast<uint32_t>(it.u));
+            }
             return r;
+        };
+        const auto opt_u = [&](const std::string& k, uint64_t fallback, MetaType want = MetaType::U32) -> uint64_t {
+            const strata::MetaValue* v = key(k);
+            if (v == nullptr) return fallback;
+            if (v->type != want) { bad.push_back("key " + k + " has the wrong type"); return fallback; }
+            return v->u;
         };
         {
             const strata::MetaValue* arch = key("general.architecture");
@@ -506,8 +556,23 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                        kv_lora = u(A + "attention.kv_lora_rank"), key_len = u(A + "attention.key_length"),
                        val_len = u(A + "attention.value_length"), k_mla = u(A + "attention.key_length_mla"),
                        v_mla = u(A + "attention.value_length_mla"), n_rot = u(A + "rope.dimension_count"),
-                       top_k = u(A + "target_index_top_k"), n_corr = u(A + (schema == 2 ? "logit_correction_length" : "hidden_correction_length")),
-                       mask = u("tokenizer.ggml.mask_token_id");
+                       top_k = u(A + "target_index_top_k");
+        const uint64_t n_corr = schema == 2
+            ? opt_u(A + "logit_correction_length", 3072)
+            : u(A + "hidden_correction_length");
+        uint64_t mask = 0;
+        if (const strata::MetaValue* mv = key("tokenizer.ggml.mask_token_id")) {
+            if (mv->type != MetaType::U32 && mv->type != MetaType::I32)
+                bad.push_back("key tokenizer.ggml.mask_token_id has the wrong type");
+            else if (mv->type == MetaType::I32 && static_cast<int32_t>(mv->u) < 0)
+                bad.push_back("negative tokenizer.ggml.mask_token_id");
+            else
+                mask = static_cast<uint32_t>(mv->u);
+        } else if (g.vocab_size == 120832) {
+            mask = 120009;
+        } else {
+            bad.push_back("missing key tokenizer.ggml.mask_token_id");
+        }
         const bool causal = u(A + "attention.causal", MetaType::BOOL) != 0;
         const bool has_conf = u(A + "has_confidence_head", MetaType::BOOL) != 0;
         const float rope_base = fl(A + "rope.freq_base"), eps = fl(A + "attention.layer_norm_rms_epsilon");
@@ -522,11 +587,15 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         need(schema == 1 || schema == 2, "unsupported schema_version " + std::to_string(schema));
         m.v21 = schema == 2;
         if (m.v21) {
-            need(str(A + "dfly_version") == "2.1" && block_size == 8 && u(A + "max_draft_tokens") == 7,
+            const bool ver_ok = !key(A + "dfly_version") || str(A + "dfly_version") == "2.1";
+            need(ver_ok && block_size == 8 && opt_u(A + "max_draft_tokens", block_size - 1) == 7,
                  "expected DFly2.1 with seven proposals");
-            need(u(A + "sample_from_anchor", MetaType::BOOL) && u(A + "has_logit_correction", MetaType::BOOL) &&
-                 !u(A + "has_hidden_correction", MetaType::BOOL) && u(A + "confidence_head_with_lc", MetaType::BOOL) &&
-                 u(A + "logit_correction_rank") == kRank && u(A + "logit_correction_num_slots") == 7 &&
+            need(opt_u(A + "sample_from_anchor", 1, MetaType::BOOL) &&
+                 opt_u(A + "has_logit_correction", 1, MetaType::BOOL) &&
+                 !opt_u(A + "has_hidden_correction", 0, MetaType::BOOL) &&
+                 opt_u(A + "confidence_head_with_lc", 1, MetaType::BOOL) &&
+                 u(A + "logit_correction_rank") == kRank &&
+                 opt_u(A + "logit_correction_num_slots", 7) == 7 &&
                  n_corr == 3072 && n_ff == 9216 && q_lora == 1024 && k_mla == 256 && v_mla == 256,
                  "unsupported DFly2.1 projection or correction geometry");
         }
@@ -558,7 +627,10 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         need(toks != nullptr && toks->type == MetaType::ARRAY && toks->count == (uint64_t) g.vocab_size,
              "tokenizer.ggml.tokens count differs from the target vocab");
         for (uint64_t l : kv_layers) {
-            if ((int) l >= n_trunk) { need(false, "target layer " + std::to_string(l) + " is not a trunk block"); continue; }
+            if (n_trunk <= 0 || l >= static_cast<uint64_t>(n_trunk)) {
+                need(false, "target layer " + std::to_string(l) + " is not a trunk block");
+                continue;
+            }
             const LayerSpec& ls = g.layers[(std::size_t) l];
             need(ls.attention == Attention::Sparse && ls.has_indexer,
                  "target layer " + std::to_string(l) + " is not a full-attention layer with an indexer");
@@ -618,7 +690,9 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             };
             want.insert(want.end(), l.begin(), l.end());
         }
-        const auto names = m.v21 ? kGlobalNames21 : kGlobalNames;
+        const bool use_alt_names = m.v21 && f.find(kGlobalNames21[G_LC_OUT]) == nullptr &&
+                                   f.find(kGlobalNames21Alt[G_LC_OUT]) != nullptr;
+        const auto names = m.v21 ? (use_alt_names ? kGlobalNames21Alt : kGlobalNames21) : kGlobalNames;
         std::vector<Expect> gl = {
             {names[G_OUT_NORM], kF32, {E}},
             {names[G_F_ENORM], kF32, {E}},
@@ -661,21 +735,27 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             const strata::TensorInfo* t = f.find(x.name);
             if (t == nullptr) { err = P + "missing tensor " + x.name; return false; }
             std::vector<uint64_t> shape = t->shape;
-            if (x.name == kGlobalNames[G_CONF_W] && shape.size() == 2 && shape[1] == 1) shape.pop_back();
-            if ((int) t->type != x.type) {
-                err = P + x.name + " has type " + t->type_name() + ", expected " + (x.type == kF32 ? "F32" : "Q8_0");
+            if (x.name == names[G_CONF_W] && shape.size() == 2 && shape[1] == 1) shape.pop_back();
+            const bool bf16_matrix = x.type == kQ8_0 && (int) t->type == kBF16;
+            if ((int) t->type != x.type && !bf16_matrix) {
+                err = P + x.name + " has type " + t->type_name() + ", expected " + (x.type == kF32 ? "F32" : "Q8_0 or BF16");
                 return false;
             }
             if (shape != x.shape) {
                 err = P + x.name + " has shape " + shape_str(t->shape) + ", expected " + shape_str(x.shape);
                 return false;
             }
-            const uint64_t bytes = tensor_payload_bytes(*t);
+            const uint64_t file_bytes = tensor_payload_bytes(*t);
             const uint64_t payload = f.file_size() - f.data_start();
-            if (bytes == 0 || t->offset > payload || bytes > payload - t->offset) {
+            if (file_bytes == 0 || t->offset > payload || file_bytes > payload - t->offset) {
                 err = P + x.name + " lies outside the file";
                 return false;
             }
+            if (bf16_matrix && t->elements() % 32 != 0) {
+                err = P + x.name + " BF16 element count is not a multiple of 32";
+                return false;
+            }
+            const uint64_t bytes = bf16_matrix ? (t->elements() / 32) * 34 : file_bytes;
             offset[x.name] = total;
             std::size_t stored = bytes;
 #ifdef STRATA_HY41_SM86_MOE
@@ -697,22 +777,29 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         Q4Upload upload;
         std::vector<char> packed;
 #endif
+        std::vector<char> q8_buf;
         for (const Expect& x : want) {
             const strata::TensorInfo* t = f.find(x.name);
             char* dst = (char*) m.arena + offset[x.name];
             const void* src = f.tensor_data(*t);
+            std::size_t src_bytes = static_cast<std::size_t>(tensor_payload_bytes(*t));
+            if (x.type == kQ8_0 && (int) t->type == kBF16) {
+                quantize_bf16_to_q8_0(src, t->elements(), q8_buf);
+                src = q8_buf.data();
+                src_bytes = q8_buf.size();
+            }
 #ifdef STRATA_HY41_SM86_MOE
             // Head-local K/V are 3-D, consumed by the regular grouped kernel.
             if (compress(x)) {
-                upload.upload(dst, src, tensor_payload_bytes(*t));
+                upload.upload(dst, src, src_bytes);
                 continue;
             }
-            if (m.packed && t->type == kQ8_0 && t->shape.size() == 2) {
-                sm86::draft::pack(packed, src, tensor_payload_bytes(*t));
+            if (m.packed && x.type == kQ8_0 && t->shape.size() == 2) {
+                sm86::draft::pack(packed, src, src_bytes);
                 src = packed.data();
             }
 #endif
-            if (cudaMemcpy(dst, src, (std::size_t) tensor_payload_bytes(*t), cudaMemcpyHostToDevice) !=
+            if (cudaMemcpy(dst, src, src_bytes, cudaMemcpyHostToDevice) !=
                 cudaSuccess) {
                 cudaGetLastError();
                 err = P + "upload of " + x.name + " failed";
@@ -725,10 +812,13 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         for (int i = 0; i < 5; ++i)
             for (int l = 0; l < L_COUNT; ++l) {
                 const std::string n = "blk." + std::to_string(i) + "." + kLayerNames[l] + ".weight";
-                m.layer[i][l] = {(char*) m.arena + offset[n], (int) f.find(n)->type};
+                const int stored_type = (int) f.find(n)->type == kBF16 ? kQ8_0 : (int) f.find(n)->type;
+                m.layer[i][l] = {(char*) m.arena + offset[n], stored_type};
             }
-        for (int gi = 0; gi < (int) gl.size(); ++gi)
-            m.glob[gi] = {(char*) m.arena + offset[names[gi]], (int) f.find(names[gi])->type};
+        for (int gi = 0; gi < (int) gl.size(); ++gi) {
+            const int stored_type = (int) f.find(names[gi])->type == kBF16 ? kQ8_0 : (int) f.find(names[gi])->type;
+            m.glob[gi] = {(char*) m.arena + offset[names[gi]], stored_type};
+        }
     } catch (const std::exception& e) {
         err = P + e.what();
         return false;

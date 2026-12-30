@@ -33,6 +33,8 @@ TEMPLATES = ("tundra-ci.yml", "tundra-release.yml")
 # A subsystem may include its own headers and those of the subsystems listed.
 LAYERS = {
     "core": (),
+    "comm": (),
+    "kv_archive": (),
     "plugins": ("core",),
     "parallel": ("core",),
     "experts": ("core",),

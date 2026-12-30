@@ -57,6 +57,7 @@ size_t row_bytes(int type, size_t cols) {
         case 22: size = 82; break;
         case 23: size = 136; break;
         case 40: block = 64; size = 36; break;
+        case 41: block = 128; size = 18; break;
         default: throw std::invalid_argument("unsupported TP tensor type");
     }
     if (cols%block) throw std::invalid_argument("TP slice splits a quantization block");

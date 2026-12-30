@@ -1,4 +1,7 @@
 #include "strata/hy41/ihc.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy41/own.hpp"
@@ -215,7 +218,8 @@ void hc_post(const float* y, const float* residual, const float* post, int hidde
 
 void hc_pre(const float* x, const void* fn, const float* scale, const float* base, int hidden, int hc,
             int n_tok, int n_out, float rms_eps, float hc_eps, float magnitude, void* scratch, float* mixes,
-            float* pre, float* post, float* reduced, void* stream, MatCtx* mc, int fn_type) {
+            float* pre, float* post, float* reduced, void* stream, MatCtx* mc, int fn_type,
+            const tundra::gpu_plugins::LoraBankGPU* lora, int lora_layer, int lora_target) {
     if (x == nullptr || fn == nullptr || scratch == nullptr || mixes == nullptr || reduced == nullptr ||
         hidden <= 0 || hc <= 0 || n_tok <= 0 || stream == nullptr)
         throw std::invalid_argument("hc_pre: a stream, positive extents and non-null buffers");
@@ -235,6 +239,18 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     float* normed = norm;
     const MatIn flat = mat_staged(mc, normed, q8, hc_width, n_tok, stream, kSiteMixes);
     mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, n_tok, stream, kSiteMixes);
+#ifdef TUNDRA_WITH_LORA
+    if (lora && lora_target >= 0) {
+        const auto tgt = static_cast<tundra::core::LoraTarget>(lora_target);
+        if (lora->has(lora_layer, tgt)) {
+            const cudaError_t le = lora->apply_f32(lora_layer, tgt, normed, hc_width, mixes, n_out, n_tok,
+                                                   static_cast<cudaStream_t>(stream));
+            if (le != cudaSuccess) throw std::runtime_error(std::string("hc_pre lora: ") + cudaGetErrorString(le));
+        }
+    }
+#else
+    (void) lora; (void) lora_layer; (void) lora_target;
+#endif
     // The ORIGINAL x: `norm` exists only to produce the mixes.
     if (hc * n_tok <= kMaxGated) {
         launch_pdl(reduce_streams_gated, grid_for((long long) hidden * n_tok), kBlock, 0,
@@ -262,7 +278,8 @@ void hc_pre_fused_norm_q8(const float* x, const void* fn, const float* scale, co
                           const float* norm_w, int hidden, int hc, int n_tok, int n_out, float rms_eps,
                           float hc_eps, float magnitude, void* scratch, float* mixes, float* pre, float* post,
                           float* reduced, void* cur_q8, void* stream, MatCtx* mc, int fn_type,
-                          bool pre_staged) {
+                          bool pre_staged,
+                          const tundra::gpu_plugins::LoraBankGPU* lora, int lora_layer, int lora_target) {
     if (x == nullptr || fn == nullptr || scratch == nullptr || mixes == nullptr || reduced == nullptr ||
         cur_q8 == nullptr || hidden <= 0 || hc <= 0 || n_tok <= 0 || stream == nullptr)
         throw std::invalid_argument("hc_pre_fused_norm_q8: a stream, positive extents and non-null buffers");
@@ -270,9 +287,18 @@ void hc_pre_fused_norm_q8(const float* x, const void* fn, const float* scale, co
     float* norm = static_cast<float*>(scratch);
     void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
 
+    bool has_lora = false;
+#ifdef TUNDRA_WITH_LORA
+    if (lora && lora_target >= 0) {
+        has_lora = lora->has(lora_layer, static_cast<tundra::core::LoraTarget>(lora_target));
+    }
+#else
+    (void) lora; (void) lora_layer; (void) lora_target;
+#endif
+
     // Initial embeddings, Engram results and the output head have no
     // deferred residual update. Their F32 mixes still fit the same CTA.
-    if (!pre_staged && fn_type == 0 && norm_w && n_out == (post ? 2 * hc : hc) &&
+    if (!has_lora && !pre_staged && fn_type == 0 && norm_w && n_out == (post ? 2 * hc : hc) &&
         own::hc_transition_enabled(hidden, hc, n_tok) &&
         own::hc_transition(nullptr, x, post, static_cast<const float*>(fn), scale, base, norm_w,
                            n_tok, rms_eps, hc_eps, magnitude, nullptr, nullptr, mixes, reduced, cur_q8, stream))
@@ -283,6 +309,15 @@ void hc_pre_fused_norm_q8(const float* x, const void* fn, const float* scale, co
     }
     const MatIn flat = mat_staged(mc, norm, q8, hc_width, n_tok, stream, kSiteMixes);
     mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, n_tok, stream, kSiteMixes);
+#ifdef TUNDRA_WITH_LORA
+    if (has_lora) {
+        const auto tgt = static_cast<tundra::core::LoraTarget>(lora_target);
+        const cudaError_t le = lora->apply_f32(lora_layer, tgt, norm, hc_width, mixes, n_out, n_tok,
+                                               static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("hc_pre_fused_norm_q8 lora: ") + cudaGetErrorString(le));
+    }
+#endif
     if (hc <= 16 && (hidden % 32) == 0 && (std::size_t) hidden * sizeof(float) <= 49152) {
         own::hc_reduce_rms_quantize_act(x, mixes, scale, base, norm_w, hidden, hc, n_tok, n_out, rms_eps, hc_eps,
                                         magnitude, post, reduced, cur_q8, stream);

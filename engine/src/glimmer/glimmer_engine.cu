@@ -33,6 +33,9 @@
 #include "glimmer_protocol.hpp"
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_suffix.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 #include <tundra/core/additive_cvec.hpp>
 #include <cuda_bf16.h>
 #include "glimmer_tc16.cuh"
@@ -1586,6 +1589,21 @@ struct GlimmerEngine::Impl {
     tundra::core::AdditiveCvecData cvec_add;
     uint64_t cvec_layer_mask = 0;
     std::vector<float> h_cvec_scales;
+#ifdef TUNDRA_WITH_LORA
+    tundra::gpu_plugins::LoraBankGPU lora_bank;
+#endif
+
+    uint64_t effective_cache_key(const tundra::core::ReasoningGate& gate) const noexcept {
+        uint64_t key = cvec_add_loaded ? gate.cache_key(cvec_add.digest) : 0ULL;
+#ifdef TUNDRA_WITH_LORA
+        if (lora_bank.active()) {
+            const uint64_t ld = lora_bank.digest();
+            key ^= ld + 0x9e3779b97f4a7c15ULL + (key << 6) + (key >> 2);
+            if (key == 0ULL) key = ld | 1ULL;
+        }
+#endif
+        return key;
+    }
     int cur_pos0 = 0;
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
@@ -1878,6 +1896,87 @@ struct GlimmerEngine::Impl {
         if (parallel_slots > 1 && opts.gpus > 1) {
             throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
         }
+
+        std::vector<tundra::core::LoraAdapter> host_lora_adapters;
+        bool lora_has_active = false;
+        bool lora_has_kv_any = false;
+        bool lora_has_ffn_any = false;
+        bool lora_has_head = false;
+        size_t lora_est_vram_bytes = 0;
+        if (!opts.lora_adapters.empty()) {
+#ifndef TUNDRA_WITH_LORA
+            throw std::invalid_argument("--lora requires a CUDA build with TUNDRA_WITH_LORA enabled");
+#else
+            int32_t s_layers = 52;
+            int64_t s_embd = 6656, s_ff = 19968, s_heads = 32, s_kv = 2, s_hdim = 128, s_vocab = 202048;
+            try {
+                GgufReader hdr = GgufReader::open(opts.target_gguf, /*use_mmap=*/false);
+                const std::string arch = hdr.get_str("general.architecture", "muse-glimmer");
+                const std::string ap = arch + ".";
+                if (const uint32_t v = hdr.get_u32(ap + "block_count", 0); v > 0) s_layers = static_cast<int32_t>(v);
+                if (const uint32_t v = hdr.get_u32(ap + "embedding_length", 0); v > 0) s_embd = static_cast<int64_t>(v);
+                if (const uint32_t v = hdr.get_u32(ap + "feed_forward_length", 0); v > 0) s_ff = static_cast<int64_t>(v);
+                if (const uint32_t v = hdr.get_u32(ap + "attention.head_count", 0); v > 0) s_heads = static_cast<int64_t>(v);
+                if (const uint32_t v = hdr.get_u32(ap + "attention.head_count_kv", 0); v > 0) s_kv = static_cast<int64_t>(v);
+                if (const uint32_t v = hdr.get_u32(ap + "attention.key_length", 0); v > 0) s_hdim = static_cast<int64_t>(v);
+                uint32_t vv = hdr.get_u32(ap + "vocab_size", 0);
+                if (vv == 0) {
+                    if (const auto* tok_arr = hdr.get_meta("tokenizer.ggml.tokens");
+                        tok_arr && tok_arr->type == GgufValType::ARRAY) {
+                        vv = static_cast<uint32_t>(tok_arr->items.size());
+                    } else if (const auto* emb = hdr.find_tensor("token_embd.weight");
+                               emb && emb->dims.size() >= 2) {
+                        vv = static_cast<uint32_t>(emb->dims[1]);
+                    }
+                }
+                if (vv > 0) s_vocab = static_cast<int64_t>(vv);
+            } catch (...) {
+                // Keep canonical Muse-Glimmer defaults if target_gguf fails to open; model.load will report file error.
+            }
+            const auto schema = tundra::core::make_glimmer_lora_schema(
+                s_layers, s_embd, s_ff, s_heads, s_kv, s_hdim, s_vocab);
+            host_lora_adapters.reserve(opts.lora_adapters.size());
+            uint32_t max_lora_rank = 0;
+            for (const auto& sp : opts.lora_adapters) {
+                tundra::core::LoraAdapter ad;
+                std::string lerr;
+                if (!tundra::core::load_lora_gguf(sp.path, schema, sp.scale, ad, lerr)) {
+                    throw std::invalid_argument("--lora " + sp.path + ": " + lerr);
+                }
+                if (!ad.zero_impact()) {
+                    lora_has_active = true;
+                    for (const auto& p : ad.pairs) {
+                        lora_est_vram_bytes += p.a_bytes.size() + p.b_bytes.size();
+                        if (p.rank > max_lora_rank) max_lora_rank = p.rank;
+                        if (p.target == tundra::core::LoraTarget::AttnK ||
+                            p.target == tundra::core::LoraTarget::AttnV) {
+                            lora_has_kv_any = true;
+                        }
+                        if (p.target == tundra::core::LoraTarget::FfnGate ||
+                            p.target == tundra::core::LoraTarget::FfnUp ||
+                            p.target == tundra::core::LoraTarget::FfnDown) {
+                            lora_has_ffn_any = true;
+                        }
+                        if (p.target == tundra::core::LoraTarget::LmHead) {
+                            lora_has_head = true;
+                        }
+                    }
+                }
+                host_lora_adapters.push_back(std::move(ad));
+            }
+            if (max_lora_rank > 0) {
+                lora_est_vram_bytes += static_cast<size_t>(4096) * static_cast<size_t>(max_lora_rank) * sizeof(float);
+            }
+            if (lora_has_active && opts.gpus > 1) {
+                throw std::invalid_argument(
+                    "Muse-Glimmer --lora is not supported with multi-GPU (--gpus > 1) in Phase 2A");
+            }
+            if (lora_has_ffn_any && opts.cpu_ffn_groups > 0) {
+                throw std::invalid_argument(
+                    "Muse-Glimmer --lora with FFN targets is not supported with explicit --cpu-ffn > 0");
+            }
+#endif
+        }
         // Match T=1 and T=16 Global KV split count (32) on <= 32K contexts for tighter greedy parity.
         kv_splits_t1 = flags.has_kv_splits_t1
                            ? std::clamp(flags.kv_splits_t1, 1, DeviceWorkspace::kMaxKvSplits)
@@ -1946,6 +2045,9 @@ struct GlimmerEngine::Impl {
                 static_cast<uint64_t>(free_b) + res_b);
             if (vram_cap_override_bytes > 0) {
                 eff_total = std::min<uint64_t>(eff_total, vram_cap_override_bytes);
+            }
+            if (d == 0 && lora_est_vram_bytes > 0) {
+                eff_total = (eff_total > lora_est_vram_bytes) ? (eff_total - lora_est_vram_bytes) : 1ULL;
             }
             preq.vram_bytes[d] = (eff_total > 0) ? eff_total : static_cast<uint64_t>(total_b);
         }
@@ -2063,11 +2165,14 @@ struct GlimmerEngine::Impl {
         if (opts.cpu_ffn_groups >= 0) {
             const int g = std::clamp(opts.cpu_ffn_groups, 0, kGlimmerFfnGroups);
             for (int l = 0; l < kGlimmerLayers; ++l) load_opts.cpu_ffn_groups[l] = g;
+        } else if (lora_has_ffn_any) {
+            for (int l = 0; l < kGlimmerLayers; ++l) load_opts.cpu_ffn_groups[l] = 0;
         } else {
             for (int l = 0; l < kGlimmerLayers; ++l) {
                 load_opts.cpu_ffn_groups[l] = std::clamp(plan.cpu_ffn_groups[static_cast<size_t>(l)], 0, kGlimmerFfnGroups);
             }
         }
+        load_opts.force_split_kv = lora_has_kv_any;
 
         const int split_override = (opts.split_layer > 0)
                                        ? opts.split_layer
@@ -2943,13 +3048,29 @@ struct GlimmerEngine::Impl {
             strata::glimmer::pdl::set_enabled(all_sm90);
         }
 
+#ifdef TUNDRA_WITH_LORA
+        if (lora_has_active) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            std::string lerr;
+            if (!lora_bank.init(host_lora_adapters, static_cast<int32_t>(model.cfg.n_layers), lerr)) {
+                throw std::invalid_argument("LoRA GPU init failed: " + lerr);
+            }
+            ws[0].alloc_bytes += lora_bank.vram_bytes();
+            std::fprintf(stderr, "[glimmer] lora_bank=1 (adapters=%zu, %.1f MiB VRAM, digest=%016llx)\n",
+                         lora_bank.num_adapters(),
+                         static_cast<double>(lora_bank.vram_bytes()) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(lora_bank.digest()));
+        }
+#endif
+
         // 10a. Load-time zero-overhead NVFP4 (qtype=40) pre-repack to cuBLASLt layout on Blackwell (SM120/SM121).
         repack_model_nvfp4_weights_blackwell();
 
         // 10b. Universal exact 2-stage bit-plane LM head (built after weights + KV + draft so headroom is exact).
         {
             const int lm_dev = model.num_gpus - 1;
-            if (plan.enable_bitplane_head &&
+            if (!lora_has_head &&
+                plan.enable_bitplane_head &&
                 model.output_weight.d_ptr != nullptr &&
                 !model.output_weight.packed &&
                 bphead::available(ws[lm_dev].sm_major, ws[lm_dev].sm_minor) &&
@@ -4550,7 +4671,16 @@ struct GlimmerEngine::Impl {
     void run_gpu_ffn_slice(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                            int T, int ff_dim, bool is_batched_decode) {
         const int H = model.cfg.n_embd;
-        const bool prepacked_gu = (T >= 1 && T <= 3 &&
+        bool has_lora_gate = false, has_lora_up = false, has_lora_down = false;
+#ifdef TUNDRA_WITH_LORA
+        if (lora_bank.active()) {
+            has_lora_gate = lora_bank.has(l, tundra::core::LoraTarget::FfnGate);
+            has_lora_up   = lora_bank.has(l, tundra::core::LoraTarget::FfnUp);
+            has_lora_down = lora_bank.has(l, tundra::core::LoraTarget::FfnDown);
+        }
+#endif
+        const bool has_lora_ffn_any = has_lora_gate || has_lora_up || has_lora_down;
+        const bool prepacked_gu = (!has_lora_ffn_any && T >= 1 && T <= 3 &&
                                    lw.wffn_gate.nvfp4_prepacked && lw.wffn_up.nvfp4_prepacked);
         if (prepacked_gu && w.ffn_q8_1 != nullptr &&
             !is_float_qtype(lw.wffn_down.qtype) && ((ff_dim & 31) == 0)) {
@@ -4589,7 +4719,7 @@ struct GlimmerEngine::Impl {
             prof_op_cat = -1;
             return;
         }
-        if (T >= 1 && T <= 3 &&
+        if (!has_lora_ffn_any && T >= 1 && T <= 3 &&
             lw.wffn_gate.sm86_tiled_kind == tiled86::kQ4K &&
             lw.wffn_up.sm86_tiled_kind == tiled86::kQ4K &&
             lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
@@ -4661,7 +4791,7 @@ struct GlimmerEngine::Impl {
             return;
         }
         const bool can_fused_swiglu_gemv =
-            (T >= 1 && T <= 3 &&
+            (!has_lora_ffn_any && T >= 1 && T <= 3 &&
              !d_ptr_is_tiled(lw.wffn_gate) &&
              !d_ptr_is_tiled(lw.wffn_up) &&
              !lw.wffn_gate.packed && !lw.wffn_up.packed && !lw.wffn_down.packed &&
@@ -4759,7 +4889,7 @@ struct GlimmerEngine::Impl {
 
         const bool reuse_ffn_q8 = w.q8_1_valid;
         const bool fuse_q8_epi_ffn = flags.fuse_q8_epi;
-        const bool can_fuse_dn_nvfp4 = fuse_q8_epi_ffn &&
+        const bool can_fuse_dn_nvfp4 = !has_lora_down && fuse_q8_epi_ffn &&
                                        ((ff_dim & 31) == 0) &&
                                        will_use_nvfp4_lt(w, lw.wffn_down, T, is_batched_decode);
         const bool can_fuse_dn = !can_fuse_dn_nvfp4 && fuse_q8_epi_ffn &&
@@ -4767,9 +4897,11 @@ struct GlimmerEngine::Impl {
                                  will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
         bool ffn_fused_done = false;
         // Zero-copy fused sm_86 R4Tiled OR In-Place Tiled (Q4K/Q3K/Q2K/IQ4XS) Gate+Up -> SwiGLU -> Q8_1 -> Down (T=4..64).
-        const bool can_r4_tiled_gu = (r4_tiled_ptr(lw.wffn_gate) != nullptr &&
+        const bool can_r4_tiled_gu = (!has_lora_ffn_any &&
+                                      r4_tiled_ptr(lw.wffn_gate) != nullptr &&
                                       r4_tiled_ptr(lw.wffn_up) != nullptr);
-        const bool can_inp_tiled_gu = (lw.wffn_gate.sm86_tiled_kind == lw.wffn_up.sm86_tiled_kind &&
+        const bool can_inp_tiled_gu = (!has_lora_ffn_any &&
+                                       lw.wffn_gate.sm86_tiled_kind == lw.wffn_up.sm86_tiled_kind &&
                                        (lw.wffn_gate.sm86_tiled_kind == tiled86::kQ4K ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kQ3K ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kQ2K ||
@@ -4857,7 +4989,7 @@ struct GlimmerEngine::Impl {
             }
         }
         // Zero-copy fused R4 Gate+Up -> SwiGLU -> Q8_1 -> Down (SM80+, T=4..32, eliminates FP32 HBM round-trip!).
-        if (can_fuse_dn && allow_tc16(w) && w.sm_major >= 8 && T >= 4 && T <= 32 &&
+        if (!has_lora_ffn_any && can_fuse_dn && allow_tc16(w) && w.sm_major >= 8 && T >= 4 && T <= 32 &&
             w.ffn_q8_1 != nullptr &&
             lw.wffn_gate.sm86_tiled_kind != tiled86::kR4 && lw.wffn_up.sm86_tiled_kind != tiled86::kR4 &&
             lw.wffn_gate.d_repack != nullptr && lw.wffn_up.d_repack != nullptr &&
@@ -4947,7 +5079,7 @@ struct GlimmerEngine::Impl {
                 return;
             }
         }
-        if (can_fuse_dn && allow_tc16(w) && T >= 4 && T <= 32 &&
+        if (!has_lora_ffn_any && can_fuse_dn && allow_tc16(w) && T >= 4 && T <= 32 &&
             lw.wffn_gate.sm86_tiled_kind == tiled86::kNone && lw.wffn_up.sm86_tiled_kind == tiled86::kNone &&
             lw.wffn_gate.qtype == 12 && lw.wffn_up.qtype == 12 &&
             lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
@@ -5097,6 +5229,16 @@ struct GlimmerEngine::Impl {
         } else {
             project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
             project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
+#ifdef TUNDRA_WITH_LORA
+            if (has_lora_gate) {
+                GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                    l, tundra::core::LoraTarget::FfnGate, w.x_norm, H, w.ffn_g, ff_dim, T, w.stream));
+            }
+            if (has_lora_up) {
+                GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                    l, tundra::core::LoraTarget::FfnUp, w.x_norm, H, w.ffn_u, ff_dim, T, w.stream));
+            }
+#endif
             if (can_fuse_dn_nvfp4 &&
                 nvfp4lt::launch_swiglu_quant_nvfp4_lt(
                     w.ffn_g, w.ffn_u, T, ff_dim,
@@ -5107,7 +5249,8 @@ struct GlimmerEngine::Impl {
                 reuse_dn = true;
             } else if (can_fuse_dn) {
                 kernels::launch_swiglu_quant_q8_1(
-                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * ff_dim, false, w.stream);
+                    w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                    T * ff_dim, has_lora_down, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
                 reuse_dn = true;
@@ -5118,6 +5261,12 @@ struct GlimmerEngine::Impl {
         }
         prof_op_cat = 4;
         project(w, lw.wffn_down, w.ffn_act, w.branch, T, reuse_dn, is_batched_decode);
+#ifdef TUNDRA_WITH_LORA
+        if (has_lora_down) {
+            GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                l, tundra::core::LoraTarget::FfnDown, w.ffn_act, ff_dim, w.branch, H, T, w.stream));
+        }
+#endif
         prof_op_cat = -1;
     }
 
@@ -5913,6 +6062,12 @@ struct GlimmerEngine::Impl {
         prof_op_cat = 5;
         project(w, model.output_weight, logit_x, w.logits, logit_rows, reuse_lm_q8, is_batched_decode);
         prof_op_cat = -1;
+#ifdef TUNDRA_WITH_LORA
+        if (lora_bank.has_head()) {
+            GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                -1, tundra::core::LoraTarget::LmHead, logit_x, H, w.logits, cfg.vocab_size, logit_rows, w.stream));
+        }
+#endif
 
         if (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax) {
             int32_t* out_ids = is_batched_decode ? w.d_batch_argmax : w.argmax_ids;
@@ -6021,6 +6176,17 @@ struct GlimmerEngine::Impl {
             const bool is_tap_layer = capture_taps && model.df_cfg.enabled &&
                                       tap_idx < static_cast<int>(model.df_cfg.target_layers.size()) &&
                                       (l + 1) == model.df_cfg.target_layers[tap_idx];
+            bool lora_q = false, lora_k = false, lora_v = false, lora_gate = false, lora_o = false;
+#ifdef TUNDRA_WITH_LORA
+            if (lora_bank.active()) {
+                lora_q = lora_bank.has(l, tundra::core::LoraTarget::AttnQ);
+                lora_k = lora_bank.has(l, tundra::core::LoraTarget::AttnK);
+                lora_v = lora_bank.has(l, tundra::core::LoraTarget::AttnV);
+                lora_gate = lora_bank.has(l, tundra::core::LoraTarget::AttnGate);
+                lora_o = lora_bank.has(l, tundra::core::LoraTarget::AttnOutput);
+            }
+#endif
+            const bool lora_qkvg_any = lora_q || lora_k || lora_v || lora_gate;
             if (last_layer && !compute_logits && !is_tap_layer) {
                 const bool reuse_in_q8 = w.q8_1_valid;
                 if (kv_stacked) {
@@ -6028,6 +6194,16 @@ struct GlimmerEngine::Impl {
                 } else {
                     project(w, lw.wk, w.x_norm, w.k, T, reuse_in_q8);
                     project(w, lw.wv, w.x_norm, w.v, T, true);
+#ifdef TUNDRA_WITH_LORA
+                    if (lora_k) {
+                        GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                            l, tundra::core::LoraTarget::AttnK, w.x_norm, H, w.k, kv_dim, T, w.stream));
+                    }
+                    if (lora_v) {
+                        GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                            l, tundra::core::LoraTarget::AttnV, w.x_norm, H, w.v, kv_dim, T, w.stream));
+                    }
+#endif
                 }
                 write_solo_kv_only(w, l, lw, T, use_rope, kv_cap, lkv, lfmt, kv_stacked);
                 break;
@@ -6036,7 +6212,7 @@ struct GlimmerEngine::Impl {
             // Q, K+V (stacked Q8_0 or split), Gate projections.
             prof_op_cat = 0;
             const bool reuse_in_q8 = w.q8_1_valid;
-            if (allow_tc16(w) && T >= 4 && T <= 64 &&
+            if (!lora_qkvg_any && allow_tc16(w) && T >= 4 && T <= 64 &&
                 lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
                  (!kv_stacked && lw.wk.sm86_tiled_kind == tiled86::kQ4K && lw.wv.sm86_tiled_kind == tiled86::kQ4K))) {
@@ -6080,7 +6256,7 @@ struct GlimmerEngine::Impl {
                     op_stats[0].ms += ms; op_stats[0].calls += ncalls; op_stats[0].bytes += btot;
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += ncalls; qtype_stats[12].bytes += btot;
                 }
-            } else if (T >= 1 && T <= 3 &&
+            } else if (!lora_qkvg_any && T >= 1 && T <= 3 &&
                 lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
                  (!kv_stacked && lw.wk.sm86_tiled_kind == tiled86::kQ4K && lw.wv.sm86_tiled_kind == tiled86::kQ4K))) {
@@ -6124,7 +6300,7 @@ struct GlimmerEngine::Impl {
                     op_stats[0].ms += ms; op_stats[0].calls += ncalls; op_stats[0].bytes += btot;
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += ncalls; qtype_stats[12].bytes += btot;
                 }
-            } else if (allow_tc16(w) && T >= 4 && T <= 32 &&
+            } else if (!lora_qkvg_any && allow_tc16(w) && T >= 4 && T <= 32 &&
                 lw.wq.sm86_tiled_kind == tiled86::kNone && lw.wk.sm86_tiled_kind == tiled86::kNone &&
                 lw.wv.sm86_tiled_kind == tiled86::kNone && lw.wgate.sm86_tiled_kind == tiled86::kNone &&
                 lw.wq.qtype == 12 && lw.wk.qtype == 12 &&
@@ -6163,7 +6339,7 @@ struct GlimmerEngine::Impl {
                     op_stats[0].ms += ms; op_stats[0].calls += 4; op_stats[0].bytes += btot;
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += 4; qtype_stats[12].bytes += btot;
                 }
-            } else if (kv_stacked && T >= 1 && T <= 3 && !prof_ops_active &&
+            } else if (!lora_qkvg_any && kv_stacked && T >= 1 && T <= 3 && !prof_ops_active &&
                        !d_ptr_is_tiled(lw.wq) && !d_ptr_is_tiled(lw.wkv) && !d_ptr_is_tiled(lw.wgate) &&
                        !lw.wq.packed && !lw.wkv.packed && !lw.wgate.packed &&
                        !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
@@ -6183,7 +6359,7 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wkv, w.x_norm, w.k, T, true);
                     project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
                 }
-            } else if (kv_stacked && allow_tc16(w) && T >= 4 && T <= 64 &&
+            } else if (!lora_qkvg_any && kv_stacked && allow_tc16(w) && T >= 4 && T <= 64 &&
                        ((r4_tiled_ptr(lw.wq) != nullptr && r4_tiled_ptr(lw.wgate) != nullptr) ||
                         (lw.wq.sm86_tiled_kind == lw.wgate.sm86_tiled_kind &&
                          (lw.wq.sm86_tiled_kind == tiled86::kQ4K || lw.wq.sm86_tiled_kind == tiled86::kQ3K ||
@@ -6223,11 +6399,39 @@ struct GlimmerEngine::Impl {
                 project(w, lw.wq, w.x_norm, w.q, T, reuse_in_q8);
                 project(w, lw.wkv, w.x_norm, w.k, T, true);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+#ifdef TUNDRA_WITH_LORA
+                if (lora_q) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnQ, w.x_norm, H, w.q, q_dim, T, w.stream));
+                }
+                if (lora_gate) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnGate, w.x_norm, H, w.attn_gate, q_dim, T, w.stream));
+                }
+#endif
             } else {
                 project(w, lw.wq, w.x_norm, w.q, T, reuse_in_q8);
                 project(w, lw.wk, w.x_norm, w.k, T, true);
                 project(w, lw.wv, w.x_norm, w.v, T, true);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+#ifdef TUNDRA_WITH_LORA
+                if (lora_q) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnQ, w.x_norm, H, w.q, q_dim, T, w.stream));
+                }
+                if (lora_k) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnK, w.x_norm, H, w.k, kv_dim, T, w.stream));
+                }
+                if (lora_v) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnV, w.x_norm, H, w.v, kv_dim, T, w.stream));
+                }
+                if (lora_gate) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnGate, w.x_norm, H, w.attn_gate, q_dim, T, w.stream));
+                }
+#endif
             }
 
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
@@ -6235,9 +6439,9 @@ struct GlimmerEngine::Impl {
             run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale);
 
             const bool fuse_q8_epi = flags.fuse_q8_epi;
-            const bool can_fuse_wo_nvfp4 = fuse_q8_epi && ((q_dim & 31) == 0) &&
+            const bool can_fuse_wo_nvfp4 = !lora_o && fuse_q8_epi && ((q_dim & 31) == 0) &&
                                            will_use_nvfp4_lt(w, lw.wo, T, false);
-            const bool can_fuse_wo = !can_fuse_wo_nvfp4 && fuse_q8_epi && ((q_dim & 31) == 0) &&
+            const bool can_fuse_wo = !lora_o && !can_fuse_wo_nvfp4 && fuse_q8_epi && ((q_dim & 31) == 0) &&
                                      will_use_q8_1_proj(w, lw.wo, T, false);
             bool reuse_wo = false;
             if (can_fuse_wo_nvfp4 &&
@@ -6268,6 +6472,12 @@ struct GlimmerEngine::Impl {
 
             prof_op_cat = 2;
             project(w, lw.wo, w.attn_out, w.branch, T, reuse_wo);
+#ifdef TUNDRA_WITH_LORA
+            if (lora_o) {
+                GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                    l, tundra::core::LoraTarget::AttnOutput, w.attn_out, q_dim, w.branch, H, T, w.stream));
+            }
+#endif
 
             // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1!
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, T, false);
@@ -7251,6 +7461,12 @@ struct GlimmerEngine::Impl {
                                         dc.logit_scale, dc.logit_softcap,
                                         w.df_cands, w.df_cand_cnt, w.stream))) {
             project(w, model.output_weight_draft, w.df_norm, w.logits, 15, reuse_lm_q8);
+#ifdef TUNDRA_WITH_LORA
+            if (lora_bank.has_head()) {
+                GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                    -1, tundra::core::LoraTarget::LmHead, w.df_norm, H, w.logits, cfg.vocab_size, 15, w.stream));
+            }
+#endif
             kernels::launch_logits_epilogue_topk16(
                 w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
                 15, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
@@ -7454,6 +7670,7 @@ struct GlimmerEngine::Impl {
         auto& w = ws[0];
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
+        const int q_dim = cfg.n_head * cfg.head_dim;
         const int kv_dim = cfg.n_kv * cfg.head_dim;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const bool compute_logits = (logit_mode != LogitMode::None);
@@ -7488,6 +7705,17 @@ struct GlimmerEngine::Impl {
             const bool is_tap_layer = capture_taps && model.df_cfg.enabled &&
                                       tap_idx < static_cast<int>(model.df_cfg.target_layers.size()) &&
                                       (l + 1) == model.df_cfg.target_layers[tap_idx];
+            bool lora_q = false, lora_k = false, lora_v = false, lora_gate = false, lora_o = false;
+#ifdef TUNDRA_WITH_LORA
+            if (lora_bank.active()) {
+                lora_q = lora_bank.has(l, tundra::core::LoraTarget::AttnQ);
+                lora_k = lora_bank.has(l, tundra::core::LoraTarget::AttnK);
+                lora_v = lora_bank.has(l, tundra::core::LoraTarget::AttnV);
+                lora_gate = lora_bank.has(l, tundra::core::LoraTarget::AttnGate);
+                lora_o = lora_bank.has(l, tundra::core::LoraTarget::AttnOutput);
+            }
+#endif
+            const bool lora_qkvg_any = lora_q || lora_k || lora_v || lora_gate;
 
             if (last_layer && !compute_logits && !is_tap_layer) {
                 const bool reuse_in_q8 = w.q8_1_valid;
@@ -7497,6 +7725,16 @@ struct GlimmerEngine::Impl {
                 } else {
                     project(w, lw.wk, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode);
                     project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode);
+#ifdef TUNDRA_WITH_LORA
+                    if (lora_k) {
+                        GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                            l, tundra::core::LoraTarget::AttnK, w.x_norm, H, w.k, kv_dim, B, w.stream));
+                    }
+                    if (lora_v) {
+                        GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                            l, tundra::core::LoraTarget::AttnV, w.x_norm, H, w.v, kv_dim, B, w.stream));
+                    }
+#endif
                     k_interleave_kv_rows<<<dim3(static_cast<unsigned>((kv_dim + 255) / 256), static_cast<unsigned>(B)),
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                     kv_buf = w.attn_out;
@@ -7512,7 +7750,7 @@ struct GlimmerEngine::Impl {
             // Q, K+V, Gate projections.
             const bool reuse_in_q8 = w.q8_1_valid;
             const float* kv_buf = w.k;
-            if (allow_tc16(w) && B >= 4 && B <= 64 &&
+            if (!lora_qkvg_any && allow_tc16(w) && B >= 4 && B <= 64 &&
                 lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
                  (!kv_stacked && lw.wk.sm86_tiled_kind == tiled86::kQ4K && lw.wv.sm86_tiled_kind == tiled86::kQ4K))) {
@@ -7548,7 +7786,7 @@ struct GlimmerEngine::Impl {
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                     kv_buf = w.attn_out;
                 }
-            } else if (B >= 1 && B <= 3 &&
+            } else if (!lora_qkvg_any && B >= 1 && B <= 3 &&
                 lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
                  (!kv_stacked && lw.wk.sm86_tiled_kind == tiled86::kQ4K && lw.wv.sm86_tiled_kind == tiled86::kQ4K))) {
@@ -7584,7 +7822,7 @@ struct GlimmerEngine::Impl {
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                     kv_buf = w.attn_out;
                 }
-            } else if (allow_tc16(w) && B >= 4 && B <= 32 &&
+            } else if (!lora_qkvg_any && allow_tc16(w) && B >= 4 && B <= 32 &&
                 lw.wq.sm86_tiled_kind == tiled86::kNone && lw.wgate.sm86_tiled_kind == tiled86::kNone &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kNone && lw.wkv.qtype == 12) ||
                  (!kv_stacked && lw.wk.sm86_tiled_kind == tiled86::kNone && lw.wv.sm86_tiled_kind == tiled86::kNone && lw.wk.qtype == 12 && lw.wv.qtype == 12)) &&
@@ -7621,7 +7859,7 @@ struct GlimmerEngine::Impl {
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                     kv_buf = w.attn_out;
                 }
-            } else if (kv_stacked && B >= 1 && B <= 3 &&
+            } else if (!lora_qkvg_any && kv_stacked && B >= 1 && B <= 3 &&
                 !d_ptr_is_tiled(lw.wq) && !d_ptr_is_tiled(lw.wkv) && !d_ptr_is_tiled(lw.wgate) &&
                 !lw.wq.packed && !lw.wkv.packed && !lw.wgate.packed &&
                 !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
@@ -7645,11 +7883,39 @@ struct GlimmerEngine::Impl {
                 project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
                 project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
+#ifdef TUNDRA_WITH_LORA
+                if (lora_q) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnQ, w.x_norm, H, w.q, q_dim, B, w.stream));
+                }
+                if (lora_gate) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnGate, w.x_norm, H, w.attn_gate, q_dim, B, w.stream));
+                }
+#endif
             } else {
                 project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
                 project(w, lw.wk, w.x_norm, w.k, B, true, is_batched_decode);
                 project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
+#ifdef TUNDRA_WITH_LORA
+                if (lora_q) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnQ, w.x_norm, H, w.q, q_dim, B, w.stream));
+                }
+                if (lora_k) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnK, w.x_norm, H, w.k, kv_dim, B, w.stream));
+                }
+                if (lora_v) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnV, w.x_norm, H, w.v, kv_dim, B, w.stream));
+                }
+                if (lora_gate) {
+                    GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                        l, tundra::core::LoraTarget::AttnGate, w.x_norm, H, w.attn_gate, q_dim, B, w.stream));
+                }
+#endif
                 k_interleave_kv_rows<<<dim3(static_cast<unsigned>((kv_dim + 255) / 256), static_cast<unsigned>(B)),
                                        256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                 kv_buf = w.attn_out;
@@ -7694,6 +7960,12 @@ struct GlimmerEngine::Impl {
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
             project(w, lw.wo, w.attn_out, w.branch, B, false, is_batched_decode);
+#ifdef TUNDRA_WITH_LORA
+            if (lora_o) {
+                GLIMMER_CUDA_CHECK(lora_bank.apply_f32(
+                    l, tundra::core::LoraTarget::AttnOutput, w.attn_out, q_dim, w.branch, H, B, w.stream));
+            }
+#endif
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, B, is_batched_decode);
             if (ffn_in_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
@@ -7882,7 +8154,7 @@ struct GlimmerEngine::Impl {
         if (st.active) batch_cancel_impl(slot);
         if (slot == 0) invalidate_cache();
         configure_cvec_gate(st.cvec_gate, opts, max_tokens);
-        st.cvec_cache_key = cvec_add_loaded ? st.cvec_gate.cache_key(cvec_add.digest) : 0ULL;
+        st.cvec_cache_key = effective_cache_key(st.cvec_gate);
         const auto cvec_prompt_tr = st.cvec_gate.ingest_prompt(prompt_ids.data(), prompt_ids.size());
         if (cvec_add_loaded) st.cvec_gate.log_transition("glimmer", cvec_prompt_tr, -1);
 
@@ -8060,8 +8332,8 @@ struct GlimmerEngine::Impl {
             st.cvec_gate.log_transition("glimmer", tr, tok);
         }
 
-        // Publish immutable full prompt pages into Radix prefix cache (isolated from non-zero additive cvec keys).
-        if (n_prompt >= 64 && (!cvec_add_loaded || st.cvec_cache_key == 0ULL)) {
+        // Publish immutable full prompt pages into Radix prefix cache (isolated from non-zero additive cvec/LoRA keys).
+        if (n_prompt >= 64 && st.cvec_cache_key == 0ULL) {
             kv_pool.publish_radix_prefix(slot, prompt_ids.data(), n_prompt);
         }
 
@@ -8531,10 +8803,9 @@ void GlimmerEngine::set_cvec_prefill_scale(const SampleOptions& opts, int max_to
 }
 
 bool GlimmerEngine::cached_cvec_key_matches(const SampleOptions& opts, int max_tokens) const {
-    if (!impl_->cvec_add_loaded) return true;
     tundra::core::ReasoningGate g;
     impl_->configure_cvec_gate(g, opts, max_tokens);
-    return impl_->cached_cvec_key == g.cache_key(impl_->cvec_add.digest);
+    return impl_->cached_cvec_key == impl_->effective_cache_key(g);
 }
 
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
@@ -8910,7 +9181,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 
     tundra::core::ReasoningGate cvec_gate;
     impl_->configure_cvec_gate(cvec_gate, opts, max_tokens);
-    const uint64_t req_cvec_key = impl_->cvec_add_loaded ? cvec_gate.cache_key(impl_->cvec_add.digest) : 0ULL;
+    const uint64_t req_cvec_key = impl_->effective_cache_key(cvec_gate);
     const auto& gate_prompt = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
                                   ? *penalty_prompt_override
                                   : prompt_ids;

@@ -23,6 +23,18 @@ __global__ void bf16_u16_to_half(const uint16_t* src, __half* dst, int size) {
     }
 }
 
+// Q8_0 (32 int8 values + fp16 scale per 34-byte block) -> FP16.
+__global__ void q8_0_to_half(const unsigned char* src, __half* dst, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {
+        const unsigned char* blk = src + (i / 32) * 34;
+        const unsigned short dh = static_cast<unsigned short>(blk[0] | (blk[1] << 8));
+        const float d = __half2float(__ushort_as_half(dh));
+        const float q = static_cast<float>(static_cast<signed char>(blk[2 + (i & 31)]));
+        dst[i] = __float2half(d * q);
+    }
+}
+
 __global__ void patchify(const unsigned char* rgb, __half* patches, int width) {
     int p = blockIdx.x, stride = width / 16;
     for (int j = threadIdx.x; j < 768; j += blockDim.x) {

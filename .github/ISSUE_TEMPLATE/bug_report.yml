@@ -84,7 +84,7 @@ body:
     attributes:
       label: Tundra version
       description: "In the app: Settings > About. In the Terminal: `bin/tundra --version`. From source: the About tab of the web page, or `engine` in `GET /v1/status`, or the git commit."
-      placeholder: "Tundra 0.2.1"
+      placeholder: "Tundra 0.2.2"
     validations:
       required: true
   - type: input

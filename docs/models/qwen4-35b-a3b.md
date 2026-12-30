@@ -79,9 +79,14 @@ How to read it:
 | `--specdec dflash2`, `mtp` or `off` | Pick the drafter or turn drafting off |
 | `--offload ram` or `nvme` | Where the weights beyond VRAM live |
 | `--parallel N` | Serve N chats at once, see below |
+| `--gpu 0,1,2 --split mixed` | Run a pair and a single card behind one port. The pair shares output projections only. Each engine needs its own model copy. With four cards the default is two pairs; add `--replicas 4` for four singles. |
+| `--kv-archive-gb N` | Give each engine N GiB for parked chats. KV pages use locked RAM. Keep the prompt cache on. |
+| `--vision-mode on-demand` | Keep picture weights in locked RAM. The GPU reader loads them for each uncached picture, then releases the card. The profile needs a projector. |
 | `--cvec FILE:SCALE --cvec-layers 1:39` | Steer answers with a control vector |
 | `python configs/prepare.py ud --drafting off` | Write a profile without a drafter |
 | `python configs/prepare.py qwen4 --kv-type q4` | Write the KV format into the profile |
+
+Set `TUNDRA_W4A8_PREFILL=1` before launch to try faster prompt reading on one RTX 30 card. With automatic sizing and all experts on the card, it can use free VRAM instead of evicting experts. It leaves at least 2 GiB or your larger reserve at allocation time. Generation can slow down slightly. Leave the variable unset or set it to `0` for the usual behavior.
 
 ## Capabilities
 

@@ -2957,7 +2957,7 @@ uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::S
 }
 
 uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                    bool owned_pages, bool src, int64_t /*tail*/, bool /*compact*/) {
+                                    bool owned_pages, bool src, int64_t /*tail*/, bool /*compact*/, uint64_t* /*region_charge*/) {
     // the same allocation sequence as `init`, counted
     const size_t T = (size_t) chunk;
     bool ok = true;

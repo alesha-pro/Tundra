@@ -10,7 +10,9 @@ Opt-in, in the run config:
     "replicas": 2                                     the "gpu" list cut into 2 equal groups ([0,1] and [2,3])
     "replicas": [{"gpus": [0, 1]}, {"gpus": [2, 3]}]  the groups named; an entry may add "env" and "args"
 
-or `serve/server.py --replicas 2`.  Nothing changes without it.
+or `serve/server.py --replicas 2`. With `--split mixed`, pair the cards in order and use an odd last card alone.
+Mixed groups use estimated time to first token, with the same prefix index, speed history and slot ownership.
+The mixed policy draws on QEngine f5d940ad (Copyright (c) 2026 Krzysztof Jagus, MIT, notices/QENGINE-BPX03-MIT.txt).
 
 Routing.  Each request goes to the replica with the lowest cost, cost = prompt tokens the replica would have to read
 again (it holds the start of a conversation in its cache) + LOAD_TOKENS for every request already running there.  A
@@ -95,6 +97,31 @@ def _cards(g) -> list[int]:
         return [int(str(x).strip()) for x in items if str(x).strip() != ""]
     except ValueError:
         raise ReplicaConfigError(f"cards must be numbers, not {g!r}") from None
+
+
+def configure_mixed(cfg):
+    cards = _cards(cfg.get("gpu"))
+    count = cfg.get("replicas", 2)
+    if (len(cards) not in (2, 3, 4) or min(cards) < 0 or len(set(cards)) != len(cards)
+            or type(count) is not int or count not in (2, len(cards))):
+        raise ValueError("--split mixed needs 2 to 4 distinct GPUs and either 2 replicas or one per GPU")
+    if (cfg.get("split_serve") or cfg.get("layer_split") or cfg.get("gpu_roles") or
+            "CUDA_VISIBLE_DEVICES" in (cfg.get("env") or {}) or
+            any(str(w).split("=")[0] in ("--tp", "--ep", "--gpu", "--layer-split", "--peer-device",
+                                         "--mixed-replica-pair", "--expert-cache-device1",
+                                         "--expert-cache-device2", "--expert-cache-device3")
+                for key in ("args", "user_args") for w in cfg.get(key) or [])):
+        raise ValueError("--split mixed chooses its own GPU groups; remove explicit sharding")
+    width = 1 if count == len(cards) else 2
+    groups = [cards[i:i + width] for i in range(0, len(cards), width)]
+    if width > 1:
+        from serve.modular_env import family_of
+        if (family_of(cfg) != "qwen4" or "--native" not in cfg.get("args", [])
+                or cfg.get("backend") not in (None, "cuda")):
+            raise ValueError("mixed pairs require the native Qwen4 or Flash-Next runner")
+    cfg["replicas"] = [{"gpus": group, "args": ["--mixed-replica-pair"] if len(group) == 2 else []}
+                       for group in groups]
+    cfg["split"] = "mixed"
 
 
 ARENA_PREFIX = "strata-replicas-"
@@ -342,11 +369,19 @@ class ReplicaEngine:
     NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
     PROPAGATE = {"silence_s", "gpu_busy"}
 
-    def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
+    def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS, *, mixed_groups=None):
         if len(engines) < 2:
             raise ValueError("ReplicaEngine needs two or more engines")
         d = self.__dict__
         d["engines"] = list(engines)
+        d["mixed_widths"] = None
+        if mixed_groups is not None:
+            if len(mixed_groups) != len(engines) or not all(mixed_groups):
+                raise ReplicaConfigError("each mixed replica needs a GPU group")
+            d["mixed_widths"] = [len(g) for g in mixed_groups]
+            d["closing"] = False
+            d["drained"] = threading.Condition()
+            d["active"] = 0
         d["router"] = Router(len(engines))
         d["load_tokens"] = load_tokens
         d["inflight"] = [0] * len(engines)
@@ -557,6 +592,17 @@ class ReplicaEngine:
             self.router.forget(k)
 
     def close(self):
+        if self.mixed_widths:
+            with self.drained:
+                if self.closing:
+                    return
+                self.closing = True
+                self.drained.notify_all()
+                self.drained.wait_for(lambda: not self.active, timeout=10)
+            # A restart already in progress owns the child until it finishes.
+            deadline = time.monotonic() + 10
+            while any(self.healing.values()) and time.monotonic() < deadline:
+                time.sleep(0.02)
         err = None
         for k, e in enumerate(self.engines):
             self._drop_replica_holds(k)
@@ -569,11 +615,35 @@ class ReplicaEngine:
             raise err
 
     # ---- routing
+    def _mixed_score(self, k, missing, capacity):
+        width = self.mixed_widths[k]
+        # Cold-start estimates yield to the observed engine rates.
+        prefill = self.prefill_ewma[k] or 2000 * width
+        decode = self.decode_ewma[k] or 100 * width
+        queue = self.inflight[k] * (self.load_tokens / 2000) / (capacity * width)
+        seconds = max(0, missing) / prefill + queue + 1 / decode
+        return seconds, missing, -width, self.routed[k], k
+
     def route(self, ids) -> int:
         """The replica for this prompt (and its running count raised): lowest cost among the living ones."""
-        got = self.router.matched(ids)
+        got = None if self.mixed_widths else self.router.matched(ids)
         with self.lock:
             alive = [k for k, e in enumerate(self.engines) if e.alive()]
+            if self.mixed_widths:
+                if self.closing:
+                    return -1
+                ready = []
+                for k in alive:
+                    child = self.engines[k]
+                    gen = getattr(child, "gen", 0)
+                    if self.gen_seen[k] != gen:
+                        self.router.forget(k)
+                        self.gen_seen[k] = gen
+                    ctx = getattr(child, "max_context", 0) or 0
+                    if ctx <= 0 or len(ids) < ctx:
+                        ready.append(k)
+                alive = ready
+                got = self.router.matched(ids)
             if not alive:
                 return -1
             caps = {k: max(1, int(getattr(self.engines[k], "batch", 0) or 0)) for k in alive}
@@ -586,8 +656,10 @@ class ReplicaEngine:
             opened = [k for k in alive if self.inflight[k] < caps[k]]
             # Equal-capacity, equal-speed replicas keep their original routing, including prefix affinity.
             heterogeneous = len(set(caps.values())) > 1 or pf_skew or dec_skew
-            candidates = opened if heterogeneous and opened else alive
-            if pf_skew:
+            candidates = opened if (self.mixed_widths or heterogeneous) and opened else alive
+            if self.mixed_widths:
+                k = min(candidates, key=lambda k: self._mixed_score(k, len(ids) - got[k], caps[k]))
+            elif pf_skew:
                 fastest = max(pf)
                 speed = {k: max(0.05, self.prefill_ewma[k] / fastest) for k in alive}
                 cost = {k: (len(ids) - got[k]) / speed[k] + self.load_tokens * self.inflight[k] for k in candidates}
@@ -665,6 +737,23 @@ class ReplicaEngine:
             threading.Thread(target=run, daemon=True).start()
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        stream = self._generate(ids, max_new, sampling, cancel, embeddings)
+        return self._tracked_stream(stream) if self.mixed_widths else stream
+
+    def _tracked_stream(self, stream):
+        with self.drained:
+            if self.closing:
+                from serve.server import EngineDied
+                raise EngineDied("replicas are shutting down")
+            self.active += 1
+        try:
+            yield from stream
+        finally:
+            with self.drained:
+                self.active -= 1
+                self.drained.notify_all()
+
+    def _generate(self, ids, max_new, sampling, cancel, embeddings):
         # imported here: serve.server imports this module
         from serve.server import EngineDied, EngineNonFinite
         from serve.server_parts.base import (

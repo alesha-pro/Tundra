@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "control.hpp"
+#include "tundra/core/lora.hpp"
 #include <memory>
 
 namespace glimmer {
@@ -19,5 +20,6 @@ using ResidualHook = bool (*)(void*, int, void*, int, void*);
 std::unique_ptr<TokenStream> open_stream(const std::string& model, const std::string& draft,
                                          const std::vector<int>& devices, int attention_ranks,
                                          const Control& control, void* user, ResidualHook residual,
-                                         int capacity = 262144);
+                                         int capacity = 262144,
+                                         const std::vector<tundra::core::LoraArgSpec>& lora_specs = {});
 } // namespace glimmer
