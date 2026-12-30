@@ -123,18 +123,20 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         float* C, int M, int N, int K, cudaStream_t stream,
                         __nv_bfloat16* sm75_scratch = nullptr);
 
-// Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K
+// Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, FITQ2
 struct NcLinearWeight {
-    NcQuantType    qtype  = NcQuantType::BF16;
-    __nv_bfloat16* bf16   = nullptr;      // [N, K] BF16 when qtype == BF16
+    NcQuantType    qtype    = NcQuantType::BF16;
+    __nv_bfloat16* bf16     = nullptr;      // [N, K] BF16 when qtype == BF16
     union {
-        uint8_t*   raw    = nullptr;      // [N, row_bytes] for FP8_B32 / F16 / F32 / Q*_K / Q8_0
-        uint8_t*   fp8;                   // alias for FP8_B32 callers
+        uint8_t*   raw      = nullptr;      // [N, row_bytes] for FP8_B32 / F16 / F32 / Q*_K / Q8_0
+        uint8_t*   fp8;                     // alias for FP8_B32 callers
     };
-    uint8_t*       e8m0   = nullptr;      // [N, K/32] UE8M0 block scales when qtype == FP8_B32
-    int            N      = 0;
-    int            K      = 0;
-    bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    uint8_t*       e8m0     = nullptr;      // [N, K/32] UE8M0 block scales when qtype == FP8_B32
+    const void*    fitq_mat = nullptr;      // strata::kernels::fitq::FitqDeviceMatrix* when qtype == FITQ2
+    void*          fitq_ws  = nullptr;      // strata::kernels::fitq::FitqWorkspace* when qtype == FITQ2
+    int            N        = 0;
+    int            K        = 0;
+    bool           is_fp8   = false;        // kept in sync with qtype == FP8_B32 for unit tests
 };
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)

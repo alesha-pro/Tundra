@@ -43,6 +43,9 @@ bool NanoAdapter::probe_gguf(std::string_view arch, std::string_view path) const
     if (!arch.empty()) return arch == "nemochonk" || arch == "nano" || arch == "mistral5_nano";
     return name.starts_with("NemoChonk-Nano-") || name.starts_with("mistral-5-nano") ||
            (fs::is_regular_file(fs::path(path)/"params.json") &&
+            fs::is_regular_file(fs::path(path)/"tekken.json")) ||
+           (fs::is_regular_file(fs::path(path)/"fitq_manifest.json") &&
+            fs::is_regular_file(fs::path(path)/"config.json") &&
             fs::is_regular_file(fs::path(path)/"tekken.json"));
 }
 

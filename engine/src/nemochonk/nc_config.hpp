@@ -69,8 +69,9 @@ struct NcConfig {
     int gdp_num_householder = 3;
     bool has_gdp_decay_lower_bound = false;
     float gdp_decay_lower_bound = -1e30f;
-    bool gdp_hh_outer = false;  // false: Safetensors [H, n_hh, dim]; true: GGUF [n_hh, H, dim]
+    bool gdp_hh_outer = false;  // false: Safetensors / HF FITQ2 [H, n_hh, dim]; true: GGUF [n_hh, H, dim]
     bool is_gguf = false;
+    bool is_fitq = false;
 
     // Wide residual
     int num_residuals = 3;
@@ -587,6 +588,149 @@ inline bool parse_nc_config_from_gguf(const NcGgufDir& gguf, NcConfig& cfg, std:
     cfg.has_mtp = cfg.gguf_mtp_block >= 0 ||
         gguf.has("mtp.0.attn_norm.weight") || gguf.has("mtp_layers.0.attention_norm.weight");
     return true;
+}
+
+inline bool parse_nc_config_from_hf_json(const std::string& json_text, NcConfig& cfg, std::string& err) {
+    cfg = NcConfig();
+    cfg.is_gguf = false;
+    cfg.is_fitq = true;
+    cfg.gdp_hh_outer = false;
+
+    // Accept either a multimodal HF config.json containing "text_config":{...} or a direct text_config object.
+    std::string text_obj;
+    bool found_text_cfg = false;
+    const bool ok_outer = detail::walk_object(json_text, [&](const std::string& k, detail::JsonCursor& cur) -> bool {
+        if (k == "text_config" && cur.extract_raw_object(text_obj)) {
+            found_text_cfg = true;
+            return true;
+        }
+        return false;
+    });
+    if (!ok_outer) {
+        err = "failed to parse HF config.json";
+        return false;
+    }
+    const std::string& src = found_text_cfg ? text_obj : json_text;
+
+    std::string model_type;
+    const bool ok = detail::walk_object(src, [&](const std::string& k, detail::JsonCursor& cur) -> bool {
+        double v = 0;
+        bool b = false;
+        std::string sv;
+        if (k == "model_type" && cur.parse_string(sv)) { model_type = sv; return true; }
+        if (k == "hidden_size" && cur.parse_number(v)) { cfg.dim = (int)v; return true; }
+        if (k == "intermediate_size" && cur.parse_number(v)) { cfg.hidden_dim = (int)v; return true; }
+        if (k == "vocab_size" && cur.parse_number(v)) { cfg.vocab_size = (int)v; return true; }
+        if (k == "max_position_embeddings" && cur.parse_number(v)) { cfg.max_position_embeddings = (int)v; return true; }
+        if (k == "rms_norm_eps" && cur.parse_number(v)) { cfg.norm_eps = (float)v; return true; }
+        if (k == "tie_word_embeddings" && cur.parse_bool(b)) { cfg.tied_embeddings = b; return true; }
+        if (k == "unemb_logits_in_fp32" && cur.parse_bool(b)) { cfg.unemb_logits_in_fp32 = b; return true; }
+        if (k == "num_attention_heads" && cur.parse_number(v)) { cfg.n_heads = (int)v; return true; }
+        if (k == "num_key_value_heads" && cur.parse_number(v)) { cfg.n_kv_heads = (int)v; return true; }
+        if (k == "head_dim" && cur.parse_number(v)) { cfg.head_dim = (int)v; return true; }
+        if (k == "dsa_topk" && cur.parse_number(v)) { cfg.dsa_topk = (int)v; return true; }
+        if (k == "dsa_n_heads" && cur.parse_number(v)) { cfg.dsa_n_heads = (int)v; return true; }
+        if (k == "dsa_head_dim" && cur.parse_number(v)) { cfg.dsa_head_dim = (int)v; return true; }
+        if (k == "dsa_norm_eps" && cur.parse_number(v)) { cfg.dsa_norm_eps = (float)v; return true; }
+        if (k == "dsa_sharing" && cur.parse_string(sv)) { cfg.dsa_sharing = sv; return true; }
+        if (k == "gdp_n_qk_heads" && cur.parse_number(v)) { cfg.gdp_n_qk_heads = (int)v; return true; }
+        if (k == "gdp_n_v_heads" && cur.parse_number(v)) { cfg.gdp_n_v_heads = (int)v; return true; }
+        if (k == "gdp_qk_head_dim" && cur.parse_number(v)) { cfg.gdp_qk_head_dim = (int)v; return true; }
+        if (k == "gdp_v_head_dim" && cur.parse_number(v)) { cfg.gdp_v_head_dim = (int)v; return true; }
+        if (k == "gdp_conv_kernel_size" && cur.parse_number(v)) { cfg.gdp_conv_kernel = (int)v; return true; }
+        if (k == "gdp_num_householder" && cur.parse_number(v)) { cfg.gdp_num_householder = (int)v; return true; }
+        if (k == "gdp_decay_lower_bound" && cur.parse_number(v)) {
+            cfg.has_gdp_decay_lower_bound = true;
+            cfg.gdp_decay_lower_bound = (float)v;
+            return true;
+        }
+        if (k == "wide_residual_num_streams" && cur.parse_number(v)) { cfg.num_residuals = (int)v; return true; }
+        if (k == "wide_residual_max_forget" && cur.parse_number(v)) { cfg.wide_max_forget = (float)v; return true; }
+        if (k == "moe_num_experts" && cur.parse_number(v)) { cfg.num_experts = (int)v; return true; }
+        if (k == "moe_num_experts_per_tok" && cur.parse_number(v)) { cfg.num_experts_per_tok = (int)v; return true; }
+        if (k == "moe_routed_scale" && cur.parse_number(v)) { cfg.routed_scale = (float)v; return true; }
+        if (k == "moe_expert_hidden_dim" && cur.parse_number(v)) { cfg.expert_hidden_dim = (int)v; return true; }
+        if (k == "moe_expert_latent_dim" && cur.parse_number(v)) { cfg.expert_latent_dim = (int)v; return true; }
+        if (k == "moe_num_shared_experts" && cur.parse_number(v)) { cfg.num_shared_experts = (int)v; return true; }
+        if (k == "moe_shortcut_pos1" && cur.parse_bool(b)) { cfg.shortcut_moe_pos1 = b; return true; }
+        if (k == "moe_router_bias_space" && cur.parse_string(sv)) { cfg.router_bias_in_score_space = (sv == "score"); return true; }
+        if (k == "squared_relu_tanh_clamp_scale" && cur.parse_number(v)) { cfg.clamp_scale = (float)v; return true; }
+        if (k == "mtp_depth" && cur.parse_number(v)) { cfg.mtp_depth = (int)v; return true; }
+        if (k == "mtp_num_hidden_layers" && cur.parse_number(v)) { cfg.mtp_n_layers = (int)v; return true; }
+        if (k == "mtp_is_moe" && cur.parse_bool(b)) { cfg.mtp_is_moe = b; return true; }
+        if (k == "mtp_shortcut_moe" && cur.parse_bool(b)) { cfg.mtp_shortcut_moe = b; return true; }
+        if (k == "mtp_dsa_topk" && cur.parse_number(v)) { cfg.mtp_dsa_topk = (int)v; return true; }
+        if (k == "mtp_dsa_n_heads" && cur.parse_number(v)) { cfg.mtp_dsa_n_heads = (int)v; return true; }
+        if (k == "mtp_dsa_head_dim" && cur.parse_number(v)) { cfg.mtp_dsa_head_dim = (int)v; return true; }
+        if (k == "mtp_dsa_norm_eps" && cur.parse_number(v)) { cfg.mtp_dsa_norm_eps = (float)v; return true; }
+        if (k == "hybrid_layer_pattern" && cur.parse_string(sv)) { cfg.hybrid_layer_pattern = sv; return true; }
+        return false;
+    });
+    if (!ok) {
+        err = "failed to parse HF text_config";
+        return false;
+    }
+    if (!model_type.empty() && model_type != "nemochonk_text" && model_type != "nemochonk") {
+        err = "HF config.json model_type is not nemochonk (got: " + model_type + ")";
+        return false;
+    }
+    if (cfg.hybrid_layer_pattern.empty()) {
+        err = "missing hybrid_layer_pattern in HF config.json";
+        return false;
+    }
+
+    cfg.blocks.clear();
+    cfg.num_gdp_layers = 0;
+    cfg.num_dsa_layers = 0;
+    cfg.num_moe_layers = 0;
+    cfg.num_dense_layers = 0;
+    for (int i = 0; i < (int)cfg.hybrid_layer_pattern.size(); ++i) {
+        const char ch = cfg.hybrid_layer_pattern[(size_t)i];
+        if (ch == 'M' || ch == '*') {
+            BlockSpec b;
+            b.block_idx = (int)cfg.blocks.size();
+            // HF checkpoints index tensors directly by fused block index (layers.{block_idx}.*).
+            b.mixer_sublayer = b.block_idx;
+            b.ffn_sublayer = b.block_idx;
+            if (ch == 'M') {
+                b.mixer = MixerKind::GDP;
+                b.gdp_idx = cfg.num_gdp_layers++;
+            } else {
+                b.mixer = MixerKind::DSA_MQA;
+                b.dsa_idx = cfg.num_dsa_layers++;
+                b.has_dsa_indexer = true;
+            }
+            cfg.blocks.push_back(b);
+        } else if (ch == '-' || ch == 'E') {
+            if (cfg.blocks.empty() || cfg.blocks.back().ffn != FfnKind::NONE) {
+                err = "invalid hybrid_layer_pattern at pos " + std::to_string(i);
+                return false;
+            }
+            auto& b = cfg.blocks.back();
+            if (ch == '-') {
+                b.ffn = FfnKind::DENSE;
+                cfg.num_dense_layers++;
+            } else {
+                b.ffn = FfnKind::MOE;
+                b.moe_idx = cfg.num_moe_layers++;
+            }
+        } else {
+            err = std::string("unknown symbol in hybrid_layer_pattern: ") + ch;
+            return false;
+        }
+    }
+    cfg.n_sublayers = (int)cfg.hybrid_layer_pattern.size();
+    cfg.has_mtp = (cfg.mtp_n_layers > 0);
+    return true;
+}
+
+inline bool parse_nc_config_from_hf_file(const std::string& config_json_path, NcConfig& cfg, std::string& err) {
+    std::string text;
+    if (!detail::read_file_text(config_json_path, text)) {
+        err = "cannot read HF config.json at " + config_json_path;
+        return false;
+    }
+    return parse_nc_config_from_hf_json(text, cfg, err);
 }
 
 }  // namespace strata::nemochonk

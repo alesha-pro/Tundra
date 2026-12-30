@@ -43,6 +43,7 @@ enum class NcQuantType : uint8_t {
     Q4_1      = 25,  // 32 elems, 20 B
     Q5_0      = 26,  // 32 elems, 22 B
     Q5_1      = 27,  // 32 elems, 24 B
+    FITQ2     = 28,  // Model-agnostic FITQ 2.0 device matrix (strata_fitq)
     UNKNOWN   = 255
 };
 
@@ -87,6 +88,7 @@ inline const char* nc_qtype_name(NcQuantType qt) noexcept {
         case NcQuantType::S4_K:      return "S4_K";
         case NcQuantType::S3_K:      return "S3_K";
         case NcQuantType::S2_K:      return "S2_K";
+        case NcQuantType::FITQ2:     return "FITQ2";
         default:                     return "UNKNOWN";
     }
 }

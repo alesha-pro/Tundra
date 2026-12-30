@@ -3202,6 +3202,70 @@ static bool test_iq1s_codec_parity() {
     return ok;
 }
 
+static bool test_hf_fitq_config_parser() {
+    const std::string hf_json = R"({
+      "model_type": "nemochonk",
+      "quantization_config": {"quant_method": "fitq", "version": "2.0"},
+      "text_config": {
+        "model_type": "nemochonk_text",
+        "hidden_size": 3072,
+        "intermediate_size": 12288,
+        "vocab_size": 262144,
+        "max_position_embeddings": 1048576,
+        "rms_norm_eps": 1e-5,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 1,
+        "head_dim": 256,
+        "dsa_topk": 2048,
+        "dsa_n_heads": 4,
+        "dsa_head_dim": 128,
+        "dsa_norm_eps": 1e-6,
+        "gdp_n_qk_heads": 24,
+        "gdp_n_v_heads": 24,
+        "gdp_qk_head_dim": 128,
+        "gdp_v_head_dim": 64,
+        "gdp_conv_kernel_size": 4,
+        "gdp_num_householder": 3,
+        "gdp_decay_lower_bound": null,
+        "wide_residual_num_streams": 3,
+        "wide_residual_max_forget": 0.1,
+        "moe_num_experts": 512,
+        "moe_num_experts_per_tok": 10,
+        "moe_routed_scale": 3.16,
+        "moe_expert_hidden_dim": 4096,
+        "moe_expert_latent_dim": 768,
+        "moe_num_shared_experts": 1,
+        "moe_shortcut_pos1": true,
+        "moe_router_bias_space": "score",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "mtp_depth": 3,
+        "mtp_num_hidden_layers": 1,
+        "mtp_is_moe": true,
+        "mtp_shortcut_moe": true,
+        "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+      }
+    })";
+    NcConfig cfg;
+    std::string err;
+    bool ok = parse_nc_config_from_hf_json(hf_json, cfg, err);
+    ok = ok && cfg.is_fitq && !cfg.is_gguf && !cfg.gdp_hh_outer;
+    ok = ok && cfg.num_blocks() == 40 && cfg.num_gdp_layers == 32 && cfg.num_dsa_layers == 8;
+    ok = ok && cfg.num_moe_layers == 28 && cfg.num_dense_layers == 4;
+    ok = ok && cfg.dim == 3072 && cfg.hidden_dim == 12288 && cfg.expert_hidden_dim == 4096 && cfg.expert_latent_dim == 768;
+    ok = ok && cfg.num_experts == 512 && cfg.num_experts_per_tok == 10;
+    ok = ok && std::fabs(cfg.clamp_scale - 16.0f) < 1e-5f && std::fabs(cfg.routed_scale - 3.16f) < 1e-5f;
+    ok = ok && cfg.has_mtp && cfg.mtp_shortcut_moe && !cfg.has_gdp_decay_lower_bound;
+    ok = ok && (std::strcmp(nc_qtype_name(NcQuantType::FITQ2), "FITQ2") == 0);
+    // Reject unrelated model_type and missing pattern
+    NcConfig bad_cfg;
+    std::string berr;
+    ok = ok && !parse_nc_config_from_hf_json(R"({"text_config":{"model_type":"llama","hybrid_layer_pattern":"M-"}})", bad_cfg, berr);
+    ok = ok && !parse_nc_config_from_hf_json(R"({"text_config":{"model_type":"nemochonk_text"}})", bad_cfg, berr);
+    std::printf("[%s] HF FITQ2 config parser & NcQuantType::FITQ2 check: %s\n",
+                ok ? "PASS" : "FAIL", ok ? "OK" : err.c_str());
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3253,6 +3317,7 @@ int main() {
     ok &= test_random_default_seed();
     ok &= test_ncx_tmax_clamp_11238();
     ok &= test_iq1s_codec_parity();
+    ok &= test_hf_fitq_config_parser();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

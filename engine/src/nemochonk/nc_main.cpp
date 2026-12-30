@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_fitq_loader.hpp"
 #include "../../include/strata/platform/product.hpp"   // the product name and release number --version prints
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
@@ -167,31 +168,52 @@ int run_info(const std::string& model_dir) {
     NcConfig cfg;
     std::string err;
     size_t n_shards = 0, n_tensors = 0;
-    const bool is_gguf = NcGgufDir::is_gguf_path(model_dir);
-    if (is_gguf) {
-        NcGgufDir gguf;
-        if (!gguf.open(model_dir, err) || !parse_nc_config_from_gguf(gguf, cfg, err)) {
-            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
-            return 1;
+    const char* fmt_name = "Safetensors";
+    bool opened = false;
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    {
+        strata::artifact::fitq::FitqProbeResult fprobe;
+        if (strata::artifact::fitq::probe_fitq_path(model_dir, fprobe) && fprobe.is_fitq) {
+            NcFitqStore store;
+            if (!store.open(model_dir, cfg, err)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            n_shards = store.archive.shards().size();
+            n_tensors = store.archive.tensors().size();
+            fmt_name = "FITQ 2.0 (native Strata)";
+            opened = true;
         }
-        n_shards = gguf.shard_paths().size();
-        n_tensors = gguf.tensors().size();
-    } else {
-        if (!parse_nc_config(model_dir + "/params.json", cfg, err)) {
-            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
-            return 1;
+    }
+#endif
+    if (!opened) {
+        const bool is_gguf = NcGgufDir::is_gguf_path(model_dir);
+        if (is_gguf) {
+            NcGgufDir gguf;
+            if (!gguf.open(model_dir, err) || !parse_nc_config_from_gguf(gguf, cfg, err)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            n_shards = gguf.shard_paths().size();
+            n_tensors = gguf.tensors().size();
+            fmt_name = "Native GGUF (native Strata)";
+        } else {
+            if (!parse_nc_config(model_dir + "/params.json", cfg, err)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            SafetensorsDir st;
+            if (!st.open(model_dir, err)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            n_shards = st.shard_paths.size();
+            n_tensors = st.tensors.size();
         }
-        SafetensorsDir st;
-        if (!st.open(model_dir, err)) {
-            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
-            return 1;
-        }
-        n_shards = st.shard_paths.size();
-        n_tensors = st.tensors.size();
     }
     std::printf("architecture:       MistralLarge5 / NemoChonk\n");
     std::printf("format:             %s (%zu shard(s), %zu tensors)\n",
-                is_gguf ? "Native GGUF (native Strata)" : "Safetensors", n_shards, n_tensors);
+                fmt_name, n_shards, n_tensors);
     std::printf("sublayers:          %d -> %d fused blocks (%d GDP, %d DSA, %d MoE, %d Dense)\n",
                 cfg.n_sublayers, cfg.num_blocks(), cfg.num_gdp_layers, cfg.num_dsa_layers,
                 cfg.num_moe_layers, cfg.num_dense_layers);

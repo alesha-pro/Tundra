@@ -137,6 +137,9 @@ else()
     CUDA::cublas
     Threads::Threads
   )
+  if(TARGET strata_fitq)
+    target_link_libraries(nemochonk_core PUBLIC strata_fitq)
+  endif()
 endif()
 
 # Per-TU SIMD flags: baseline ISA on nc_cpu_mxfp4.cpp, nc_sk_dispatch.cpp, sk_codecs_base.cpp; AVX2+FMA+F16C isolated in AVX2 TUs only

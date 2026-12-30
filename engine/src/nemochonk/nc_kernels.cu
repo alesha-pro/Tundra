@@ -4,6 +4,10 @@
 #include "strata/kernels/dp4a.hpp"
 #include "nc_pdl.cuh"
 
+#if defined(STRATA_FITQ_HAVE_CUDA)
+#include "strata/kernels/fitq_cuda.hpp"
+#endif
+
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
 #endif
@@ -1342,6 +1346,24 @@ void nc_linear(cublasHandle_t handle,
                __nv_bfloat16* scratch, cudaStream_t stream,
                const uint8_t* A_act_img, uint8_t* act_scratch,
                size_t scratch_elems) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (W.qtype == NcQuantType::FITQ2) {
+        std::string ferr;
+        const auto* mat = static_cast<const strata::kernels::fitq::FitqDeviceMatrix*>(W.fitq_mat);
+        auto* ws = static_cast<strata::kernels::fitq::FitqWorkspace*>(W.fitq_ws);
+        if (!mat || !ws || !strata::kernels::fitq::fitq_linear_forward_f16_to_f16(
+                *mat, *ws,
+                reinterpret_cast<const uint16_t*>(A),
+                reinterpret_cast<uint16_t*>(C),
+                static_cast<uint32_t>(M), static_cast<uint32_t>(W.K), static_cast<uint32_t>(W.N),
+                /*is_bf16=*/true, /*accumulate=*/false, stream, ferr)) {
+            std::fprintf(stderr, "[nc] FATAL fitq_linear_forward_f16_to_f16: %s\n", ferr.c_str());
+            std::fflush(stderr);
+            std::abort();
+        }
+        return;
+    }
+#endif
     if (M > 6 && W.bf16 != nullptr) {
         nc_bf16_linear(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
         return;
@@ -1440,6 +1462,24 @@ void nc_linear_f32(cublasHandle_t handle,
                    __nv_bfloat16* scratch, cudaStream_t stream,
                    const uint8_t* A_act_img, uint8_t* act_scratch,
                    size_t scratch_elems) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (W.qtype == NcQuantType::FITQ2) {
+        std::string ferr;
+        const auto* mat = static_cast<const strata::kernels::fitq::FitqDeviceMatrix*>(W.fitq_mat);
+        auto* ws = static_cast<strata::kernels::fitq::FitqWorkspace*>(W.fitq_ws);
+        if (!mat || !ws || !strata::kernels::fitq::fitq_linear_forward_f16_to_f32(
+                *mat, *ws,
+                reinterpret_cast<const uint16_t*>(A),
+                C,
+                static_cast<uint32_t>(M), static_cast<uint32_t>(W.K), static_cast<uint32_t>(W.N),
+                /*x_is_bf16=*/true, /*accumulate=*/false, stream, ferr)) {
+            std::fprintf(stderr, "[nc] FATAL fitq_linear_forward_f16_to_f32: %s\n", ferr.c_str());
+            std::fflush(stderr);
+            std::abort();
+        }
+        return;
+    }
+#endif
     if (M > 6 && W.bf16 != nullptr) {
         nc_bf16_linear_f32(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
         return;
