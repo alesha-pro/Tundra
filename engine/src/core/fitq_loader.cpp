@@ -499,7 +499,8 @@ uint64_t FitqMoeStore::weight_bytes() const noexcept { return impl_ ? impl_->tot
 
 bool FitqMoeStore::prepare_workspace(uint32_t max_tokens, uint32_t top_k, std::string& err) const {
     if (!loaded()) return true;
-    const uint32_t chunk_m = std::min<uint32_t>(max_tokens, 64u);
+    // Reserve at least 2 * top_k staging rows so M == 1 k_splits=2 deterministic down reduction never reallocates under graph capture.
+    const uint32_t chunk_m = std::max<uint32_t>(2u, std::min<uint32_t>(max_tokens, 64u));
     const uint32_t slots = chunk_m * top_k;
     const uint32_t max_k = std::max(impl_->hidden_dim, impl_->inter_dim);
     const uint32_t n_exp = impl_->layers.empty() ? 256u : impl_->layers[0].n_experts;

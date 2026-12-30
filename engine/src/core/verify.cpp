@@ -5294,15 +5294,6 @@ bool Verifier::record_window_impl(int T, cudaStream_t cs, std::string& err) {
                 }
             }
 #endif
-            if constexpr (kFitqProvider) {
-                if (fitq_layer) {
-                    if (!fitq_moe_->init_gated_shared(shared_ + tb * N, sg_gated_[grp] ? (sh_g_ + tb) : nullptr,
-                                                      bo_ + tb * N, static_cast<uint32_t>(n), static_cast<uint32_t>(N),
-                                                      sh_stream, err, false)) {
-                        return false;
-                    }
-                }
-            }
             if (sh_fork) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
@@ -5357,14 +5348,15 @@ bool Verifier::record_window_impl(int T, cudaStream_t cs, std::string& err) {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         if constexpr (kFitqProvider) {
             if (fitq_moe_->has_layer((int) l)) {
-                // Shared expert + init_gated_shared already ran on sh_stream (and recorded ev_join_ when forked);
-                // wait ev_join_ right before down_proj writes into bo_ so gate_up + mid overlap with zero memset/combine overhead.
+                // Shared expert runs on sh_stream (reading xm ready at ev_fork_) and records ev_join_ when shared_ is ready.
+                // Pass shared_ + sh_g_ directly into forward_layer so fitq_moe_det_reduce_f32_kernel waits on ev_join_
+                // on cs (after sh_g_ was written on cs by the router) and fuses gated shared + deterministic routed reduction.
                 void* bo_ev = (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr)
                                   ? static_cast<void*>(ev_join_)
                                   : nullptr;
                 if (!fitq_moe_->forward_layer((int) l, mixed_ + tb * N, ids_ + tb * K, w_ + tb * K, bo_ + tb * N,
-                                              static_cast<uint32_t>(n), static_cast<uint32_t>(K), true, cs, err,
-                                              nullptr, nullptr, bo_ev)) {
+                                              static_cast<uint32_t>(n), static_cast<uint32_t>(K), false, cs, err,
+                                              shared_ + tb * N, sg_gated_[grp] ? (sh_g_ + tb) : nullptr, bo_ev)) {
                     return false;
                 }
                 goto post_fitq_combine_done;
