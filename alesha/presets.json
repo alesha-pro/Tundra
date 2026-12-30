@@ -1,0 +1,763 @@
+{
+  "default": "iq2s-cvec-soft",
+  "fallback": "iq3xxs-stock",
+  "presets": [
+    {
+      "id": "iq2s-cvec",
+      "model": "Inkling 2 Mini",
+      "title": "Inkling 2 Mini — без цензуры",
+      "short": "Inkling без цензуры",
+      "hint": "Быстрая и лёгкая: целиком помещается в 12 ГБ видеопамяти и снимает отказы.",
+      "tech": "alesha-pro GSQ-RCO IQ2_S + refusal-direction (--cvec 1.0)",
+      "thinking": "medium",
+      "tier": "catalog",
+      "resources": {"vram_gb": 10, "ram_gb": 16},
+      "config": "inkling-iq2s-cvec.json",
+      "template": "inkling-iq2s-cvec.json",
+      "extra_args": [
+        "--cvec",
+        "models/inkling-iq2s/refusal-directions/Inkling-2-Mini-GSQ-RCO-IQ2_S-refusal-direction.gguf:1.0"
+      ],
+      "requires": [
+        "models/inkling-iq2s/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+        "models/inkling-iq2s/mmproj-Inkling-2-Mini-BF16.gguf",
+        "models/inkling-iq2s/tokenizer/tokenizer.json",
+        "models/inkling-iq2s/refusal-directions/Inkling-2-Mini-GSQ-RCO-IQ2_S-refusal-direction.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+          "include": [
+            "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+            "mmproj-Inkling-2-Mini-BF16.gguf",
+            "tokenizer/*",
+            "refusal-directions/Inkling-2-Mini-GSQ-RCO-IQ2_S-refusal-direction.gguf"
+          ],
+          "local_dir": "models/inkling-iq2s"
+        }
+      ]
+    },
+    {
+      "id": "iq2s-cvec-soft",
+      "model": "Inkling 2 Mini",
+      "title": "Inkling 2 Mini — без цензуры (мягко)",
+      "short": "Inkling мягко",
+      "hint": "Тот же IQ2_S, но вектор отказа ослаблен до 0.5: обычно связнее и меньше портит рассуждения и код.",
+      "tech": "alesha-pro GSQ-RCO IQ2_S + refusal-direction (--cvec 0.5)",
+      "thinking": "medium",
+      "tier": "main",
+      "resources": {"vram_gb": 10, "ram_gb": 16},
+      "config": "inkling-iq2s-cvec-soft.json",
+      "template": "inkling-iq2s-cvec.json",
+      "extra_args": [
+        "--cvec",
+        "models/inkling-iq2s/refusal-directions/Inkling-2-Mini-GSQ-RCO-IQ2_S-refusal-direction.gguf:0.5"
+      ],
+      "requires": [
+        "models/inkling-iq2s/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+        "models/inkling-iq2s/mmproj-Inkling-2-Mini-BF16.gguf",
+        "models/inkling-iq2s/tokenizer/tokenizer.json",
+        "models/inkling-iq2s/refusal-directions/Inkling-2-Mini-GSQ-RCO-IQ2_S-refusal-direction.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+          "include": [
+            "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+            "mmproj-Inkling-2-Mini-BF16.gguf",
+            "tokenizer/*",
+            "refusal-directions/Inkling-2-Mini-GSQ-RCO-IQ2_S-refusal-direction.gguf"
+          ],
+          "local_dir": "models/inkling-iq2s"
+        }
+      ]
+    },
+    {
+      "id": "iq2s-stock",
+      "model": "Inkling 2 Mini",
+      "title": "Inkling 2 Mini — обычная",
+      "short": "Inkling обычная",
+      "hint": "Та же быстрая и лёгкая, но с обычными отказами модели.",
+      "tech": "alesha-pro GSQ-RCO IQ2_S (сток)",
+      "thinking": "medium",
+      "tier": "main",
+      "resources": {"vram_gb": 10, "ram_gb": 16},
+      "config": "inkling-iq2s-stock.json",
+      "template": "inkling-iq2s-stock.json",
+      "extra_args": [],
+      "requires": [
+        "models/inkling-iq2s/Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+        "models/inkling-iq2s/mmproj-Inkling-2-Mini-BF16.gguf",
+        "models/inkling-iq2s/tokenizer/tokenizer.json"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+          "include": [
+            "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+            "mmproj-Inkling-2-Mini-BF16.gguf",
+            "tokenizer/*"
+          ],
+          "local_dir": "models/inkling-iq2s"
+        }
+      ]
+    },
+    {
+      "id": "iq3xxs-stock",
+      "model": "Inkling 2 Mini",
+      "title": "Inkling 2 Mini — умная",
+      "short": "Inkling умная",
+      "hint": "Отвечает точнее, но медленнее: часть модели в оперативной памяти. На 12 ГБ отказы не снимаются.",
+      "tech": "alesha-pro GSQ-RCO IQ3_XXS (сток, гибрид GPU+RAM)",
+      "thinking": "medium",
+      "tier": "main",
+      "resources": {"vram_gb": 10, "ram_gb": 16},
+      "config": "inkling-iq3xxs-stock.json",
+      "template": "inkling-iq3xxs-stock.json",
+      "extra_args": [],
+      "requires": [
+        "models/inkling/Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
+        "models/inkling/mmproj-Inkling-2-Mini-BF16.gguf",
+        "models/inkling/tokenizer/tokenizer.json"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+          "include": [
+            "Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
+            "mmproj-Inkling-2-Mini-BF16.gguf",
+            "tokenizer/*"
+          ],
+          "local_dir": "models/inkling"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-gsq-cvec",
+      "model": "Qwen4 35B",
+      "title": "Qwen4 35B — без цензуры",
+      "short": "Qwen4 без цензуры",
+      "hint": "Очень умная, но тяжёлая (35B, около 28 ГБ на диске): комфортно на 24 ГБ видеопамяти и больше.",
+      "tech": "alesha-pro Qwen4-35B-A3B GSQ-RCO IQ3_XXS + cvec (--cvec-layers 1:39)",
+      "tier": "experimental",
+      "resources": {"vram_gb": 20, "ram_gb": 34, "disk_extra_gb": 30},
+      "warning": "На 12 ГБ не помещается целиком: планировщик Tundra переводит её в режим чтения с диска (drive) — медленно.",
+      "base_config": "qwen4-gsq-stock.json",
+      "config": "qwen4-gsq-cvec.json",
+      "prepare": {"profile": "qwen4"},
+      "extra_args": [
+        "--cvec",
+        "models/qwen4/qwen4-35b-a3b-cvec-nht.gguf:1.0",
+        "--cvec-layers",
+        "1:39"
+      ],
+      "requires": [
+        "models/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "models/qwen4/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+        "models/qwen4/mmproj-F16.gguf",
+        "models/qwen4/dflash2-q4_0-sel4.pack",
+        "models/qwen4/expert-profile-40x256.bin",
+        "models/qwen4/qwen4-35b-a3b-cvec-nht.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF",
+          "include": [
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+            "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+            "mmproj-F16.gguf",
+            "dflash2-q4_0-sel4.pack",
+            "expert-profile-40x256.bin",
+            "qwen4-35b-a3b-cvec-nht.gguf"
+          ],
+          "local_dir": "models/qwen4"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-gsq-stock",
+      "model": "Qwen4 35B",
+      "title": "Qwen4 35B — обычная",
+      "short": "Qwen4 обычная",
+      "hint": "Та же умная Qwen4 35B, но с обычными отказами модели.",
+      "tech": "alesha-pro Qwen4-35B-A3B GSQ-RCO IQ3_XXS (сток)",
+      "tier": "experimental",
+      "resources": {"vram_gb": 20, "ram_gb": 34, "disk_extra_gb": 30},
+      "warning": "На 12 ГБ не помещается целиком: планировщик Tundra переводит её в режим чтения с диска (drive) — медленно.",
+      "config": "qwen4-gsq-stock.json",
+      "prepare": {"profile": "qwen4"},
+      "extra_args": [],
+      "requires": [
+        "models/qwen4/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "models/qwen4/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+        "models/qwen4/mmproj-F16.gguf",
+        "models/qwen4/dflash2-q4_0-sel4.pack",
+        "models/qwen4/expert-profile-40x256.bin"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF",
+          "include": [
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+            "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+            "mmproj-F16.gguf",
+            "dflash2-q4_0-sel4.pack",
+            "expert-profile-40x256.bin"
+          ],
+          "local_dir": "models/qwen4"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-ud-cvec",
+      "model": "Qwen4 35B",
+      "title": "Qwen4 35B лайт — без цензуры",
+      "short": "Qwen4 лайт без цензуры",
+      "hint": "Лёгкая сборка Unsloth Dynamic (IQ4_XS), 32 ГБ на диске. Тоже нужно 24+ ГБ видеопамяти.",
+      "tech": "alesha-pro Qwen4-35B-A3B Unsloth Dynamic UD-IQ4_XS + cvec (--cvec-layers 1:39)",
+      "tier": "experimental",
+      "resources": {"vram_gb": 20, "ram_gb": 30, "disk_extra_gb": 30},
+      "warning": "На 32 ГБ оперативной памяти почти впритык; на 12 ГБ видеопамяти не поместится.",
+      "base_config": "qwen4-ud-stock.json",
+      "config": "qwen4-ud-cvec.json",
+      "prepare": {"profile": "ud"},
+      "extra_args": [
+        "--cvec",
+        "models/ud/qwen4-35b-a3b-cvec-nht.gguf:1.0",
+        "--cvec-layers",
+        "1:39"
+      ],
+      "requires": [
+        "models/ud/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "models/ud/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        "models/ud/qwen4-35b-a3b-cvec-nht.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Qwen4-35B-A3B-Uncensored-GGUF",
+          "include": ["UD-IQ4_XS/*.gguf", "qwen4-35b-a3b-cvec-nht.gguf"],
+          "local_dir": "models/ud"
+        }
+      ]
+    },
+    {
+      "id": "qwen4-ud-stock",
+      "model": "Qwen4 35B",
+      "title": "Qwen4 35B лайт — обычная",
+      "short": "Qwen4 лайт обычная",
+      "hint": "Лёгкая сборка Unsloth Dynamic (IQ4_XS) с обычными отказами.",
+      "tech": "alesha-pro Qwen4-35B-A3B Unsloth Dynamic UD-IQ4_XS (сток)",
+      "tier": "experimental",
+      "resources": {"vram_gb": 20, "ram_gb": 30, "disk_extra_gb": 30},
+      "warning": "На 32 ГБ оперативной памяти почти впритык; на 12 ГБ видеопамяти не поместится.",
+      "config": "qwen4-ud-stock.json",
+      "prepare": {"profile": "ud"},
+      "extra_args": [],
+      "requires": [
+        "models/ud/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "models/ud/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Qwen4-35B-A3B-Uncensored-GGUF",
+          "include": ["UD-IQ4_XS/*.gguf"],
+          "local_dir": "models/ud"
+        }
+      ]
+    },
+    {
+      "id": "glimmer-stock",
+      "model": "Muse-Glimmer 30B",
+      "title": "Muse-Glimmer 30B — обычная",
+      "short": "Glimmer обычная",
+      "hint": "Быстрая и умная (30B). На 12 ГБ целиком не поместится.",
+      "tech": "alesha-pro Muse-Glimmer 1.5 30B GSQ-RCO IQ3_XXS (сток)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 10, "ram_gb": 12},
+      "config": "glimmer-stock.json",
+      "prepare": {"profile": "glimmer"},
+      "extra_args": [],
+      "requires": [
+        "models/glimmer/gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+        "models/glimmer/gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+        "models/glimmer/gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+          "include": [
+            "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+            "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+          ],
+          "local_dir": "models/glimmer"
+        },
+        {
+          "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+          "platform": "linux",
+          "include": [
+            "packed-int4/*.json",
+            "packed-int4/chat_template.jinja",
+            "packed-int4/model-00004-of-00004.safetensors"
+          ],
+          "local_dir": "models/glimmer"
+        }
+      ]
+    },
+    {
+      "id": "glimmer-iq2xs-stock",
+      "model": "Muse-Glimmer 30B",
+      "title": "Muse-Glimmer 30B — экономичная (IQ2_XS)",
+      "short": "Glimmer IQ2_XS",
+      "hint": "Рекомендованный планировщиком Tundra квант для 12 ГБ: часть слоёв в оперативной памяти, контекст 128K.",
+      "tech": "alesha-pro Muse-Glimmer 1.5 30B GSQ-RCO IQ2_XS (сток), tundra-glimmer",
+      "tier": "main",
+      "resources": {"vram_gb": 10, "ram_gb": 12},
+      "config": "glimmer-iq2xs-stock.json",
+      "template": "glimmer-iq2xs-stock.json",
+      "extra_args": [],
+      "requires": [
+        "models/glimmer-iq2xs/gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf",
+        "models/glimmer-iq2xs/gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+        "models/glimmer-iq2xs/gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+          "include": [
+            "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf",
+            "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
+          ],
+          "local_dir": "models/glimmer-iq2xs"
+        }
+      ]
+    },
+    {
+      "id": "glimmer-cvec",
+      "model": "Muse-Glimmer 30B",
+      "title": "Muse-Glimmer 30B — без цензуры",
+      "short": "Glimmer без цензуры",
+      "hint": "Снимает отказы, но только на Linux-раннере SM86: в Windows-сборке его нет.",
+      "tech": "alesha-pro Muse-Glimmer 1.5 30B GSQ-RCO IQ3_XXS + refusal-direction (--cvec 1.0)",
+      "platforms": ["linux"],
+      "tier": "catalog",
+      "resources": {"vram_gb": 10, "ram_gb": 12},
+      "base_config": "glimmer-stock.json",
+      "config": "glimmer-cvec.json",
+      "prepare": {"profile": "glimmer"},
+      "extra_args": [
+        "--cvec",
+        "models/glimmer/Muse-Glimmer-1.5-30B-refusal-direction.gguf:1.0"
+      ],
+      "requires": [
+        "models/glimmer/gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+        "models/glimmer/gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+        "models/glimmer/gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+        "models/glimmer/Muse-Glimmer-1.5-30B-refusal-direction.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata",
+          "include": [
+            "gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+            "gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            "gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+            "Muse-Glimmer-1.5-30B-refusal-direction.gguf",
+            "packed-int4/*.json",
+            "packed-int4/chat_template.jinja",
+            "packed-int4/model-00004-of-00004.safetensors"
+          ],
+          "local_dir": "models/glimmer"
+        }
+      ]
+    },
+    {
+      "id": "flash-stock",
+      "model": "Qwen3.8 Flash-Next",
+      "title": "Qwen3.8 Flash-Next — обычная",
+      "short": "FlashNext обычная",
+      "hint": "Очень большая (около 85 ГБ на диске): нужен отдельный билд flash_next.",
+      "tech": "alesha-pro Qwen3.8-Flash-Next abliterated GSQ-RCO IQ3_S (сток)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 24, "ram_gb": 48, "disk_extra_gb": 30},
+      "warning": "В Windows-сборке нет билда flash_next; без него модель не запустится.",
+      "build": "flash_next",
+      "config": "flash-stock.json",
+      "prepare": {"profile": "flash"},
+      "extra_args": [],
+      "requires": [
+        "models/flash/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "models/flash/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+        "models/flash/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF",
+          "include": ["IQ3_S/*.gguf", "mmproj-Qwen3.8-Flash-Next-BF16.gguf"],
+          "local_dir": "models/flash"
+        }
+      ]
+    },
+    {
+      "id": "flash-cvec",
+      "model": "Qwen3.8 Flash-Next",
+      "title": "Qwen3.8 Flash-Next — без цензуры",
+      "short": "FlashNext без цензуры",
+      "hint": "Та же большая Flash-Next, с вектором отказа (--cvec 1.0).",
+      "tech": "alesha-pro Qwen3.8-Flash-Next abliterated GSQ-RCO IQ3_S + refusal-direction (--cvec-layers 1:47)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 24, "ram_gb": 48, "disk_extra_gb": 30},
+      "warning": "В Windows-сборке нет билда flash_next; без него модель не запустится.",
+      "build": "flash_next",
+      "base_config": "flash-stock.json",
+      "config": "flash-cvec.json",
+      "prepare": {"profile": "flash"},
+      "extra_args": [
+        "--cvec",
+        "models/flash/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf:1.0",
+        "--cvec-layers",
+        "1:47"
+      ],
+      "requires": [
+        "models/flash/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "models/flash/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+        "models/flash/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+        "models/flash/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF",
+          "include": [
+            "IQ3_S/*.gguf",
+            "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+            "Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+          ],
+          "local_dir": "models/flash"
+        }
+      ]
+    },
+    {
+      "id": "flash-looped-cvec",
+      "model": "Qwen3.8 Flash-Next",
+      "title": "Qwen3.8 Flash-Next + Looped — без цензуры",
+      "short": "FlashNext Looped",
+      "hint": "Flash-Next с дообученным адаптером (файл 0.3 ГБ) и без цензуры.",
+      "tech": "Flash-Next IQ3_S + Looped adapter (--looped-adapter) + refusal-direction (--cvec-layers 1:47)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 24, "ram_gb": 48, "disk_extra_gb": 30},
+      "warning": "В Windows-сборке нет билда flash_next; без него модель не запустится.",
+      "build": "flash_next",
+      "base_config": "flash-stock.json",
+      "config": "flash-looped-cvec.json",
+      "prepare": {"profile": "flash"},
+      "extra_args": [
+        "--looped-adapter",
+        "models/loop/ckpt_final.safetensors",
+        "--cvec",
+        "models/flash/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf:1.0",
+        "--cvec-layers",
+        "1:47"
+      ],
+      "requires": [
+        "models/flash/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "models/flash/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+        "models/flash/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+        "models/flash/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf",
+        "models/loop/ckpt_final.safetensors",
+        "models/loop/ckpt_final.json"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF",
+          "include": [
+            "IQ3_S/*.gguf",
+            "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+            "Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+          ],
+          "local_dir": "models/flash"
+        },
+        {
+          "repo": "alesha-pro/Looped-Qwen3.8-Flash-Next",
+          "include": ["ckpt_final.json", "ckpt_final.safetensors"],
+          "local_dir": "models/loop"
+        }
+      ]
+    },
+    {
+      "id": "coder-stock",
+      "model": "Qwen3.8 Coder",
+      "title": "Qwen3.8 Coder (урезанная) — обычная",
+      "short": "Coder обычная",
+      "hint": "Урезанная Flash-Next для кода: около 60 ГБ, нужен билд flash_next.",
+      "tech": "alesha-pro Qwen3.8-Flash-Next Coder (pruned) IQ1_M (сток)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 24, "ram_gb": 48, "disk_extra_gb": 30},
+      "warning": "В Windows-сборке нет билда flash_next; без него модель не запустится.",
+      "build": "flash_next",
+      "config": "coder-stock.json",
+      "prepare": {"profile": "coder"},
+      "extra_args": [],
+      "requires": [
+        "models/coder/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
+        "models/coder/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf",
+        "models/coder/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Coder-Strata-GGUF",
+          "include": ["IQ1_M/*.gguf", "mmproj-Qwen3.8-Flash-Next-BF16.gguf"],
+          "local_dir": "models/coder"
+        }
+      ]
+    },
+    {
+      "id": "coder-cvec",
+      "model": "Qwen3.8 Coder",
+      "title": "Qwen3.8 Coder (урезанная) — без цензуры",
+      "short": "Coder без цензуры",
+      "hint": "Та же урезанная Coder, но без отказов (--cvec 1.0).",
+      "tech": "alesha-pro Qwen3.8-Flash-Next Coder (pruned) IQ1_M + refusal-direction (--cvec-layers 1:47)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 24, "ram_gb": 48, "disk_extra_gb": 30},
+      "warning": "В Windows-сборке нет билда flash_next; без него модель не запустится.",
+      "build": "flash_next",
+      "base_config": "coder-stock.json",
+      "config": "coder-cvec.json",
+      "prepare": {"profile": "coder"},
+      "extra_args": [
+        "--cvec",
+        "models/coder/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf:1.0",
+        "--cvec-layers",
+        "1:47"
+      ],
+      "requires": [
+        "models/coder/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
+        "models/coder/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf",
+        "models/coder/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+        "models/coder/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Coder-Strata-GGUF",
+          "include": [
+            "IQ1_M/*.gguf",
+            "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+            "Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+          ],
+          "local_dir": "models/coder"
+        }
+      ]
+    },
+    {
+      "id": "hy41-stock",
+      "model": "Hy4.1 Flash",
+      "title": "Hy4.1 Flash — обычная",
+      "short": "Hy4.1 обычная",
+      "hint": "Очень тяжёлая (около 120 ГБ на диске), рассчитана на 1–4 карты по 24 ГБ. На 12 ГБ не поедет.",
+      "tech": "alesha-pro Hy4.1-Flash Uncensored, Maya-S IQ2_S (--hy41-direct)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 24, "ram_gb": 48, "disk_extra_gb": 10},
+      "warning": "Нужны 1–4 карты по 24 ГБ; на 12 ГБ не поедет.",
+      "config": "hy41-stock.json",
+      "prepare": {"launch": {"cards": 1, "weights": "models/hy41", "context": 262144}},
+      "extra_args": [],
+      "requires": [
+        "models/hy41/Maya-S/Hy4.1-Flash-Maya-S-IQ2_S-00001-of-00002.gguf",
+        "models/hy41/Engram/Hy4.1-Flash-engram-00002-of-00002.gguf_file",
+        "models/hy41/Engram/Hy4.1-Flash-engram-scales.bf16",
+        "models/hy41/Hy4.1-flash-DFly2.1-Q8_0.gguf",
+        "models/hy41/mmproj-Hy4.1-flash-bf16.gguf",
+        "models/hy41/tokenizer/tokenizer.json"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Hy4.1-Flash-Uncensored",
+          "include": [
+            "Maya-S/*",
+            "Engram/*",
+            "Hy4.1-flash-DFly2.1-Q8_0.gguf",
+            "mmproj-Hy4.1-flash-bf16.gguf",
+            "tokenizer/*"
+          ],
+          "local_dir": "models/hy41"
+        }
+      ]
+    },
+    {
+      "id": "hy41-cvec",
+      "model": "Hy4.1 Flash",
+      "title": "Hy4.1 Flash — без цензуры",
+      "short": "Hy4.1 без цензуры",
+      "hint": "Та же Hy4.1 Flash с вектором отказа (--cvec 1.0).",
+      "tech": "alesha-pro Hy4.1-Flash Uncensored, Maya-S IQ2_S + refusal-direction (--cvec 1.0)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 24, "ram_gb": 48, "disk_extra_gb": 10},
+      "warning": "Нужны 1–4 карты по 24 ГБ; на 12 ГБ не поедет.",
+      "base_config": "hy41-stock.json",
+      "config": "hy41-cvec.json",
+      "prepare": {"launch": {"cards": 1, "weights": "models/hy41", "context": 262144}},
+      "extra_args": [
+        "--cvec",
+        "models/hy41/refusal-directions/Hy4.1-Flash-refusal-direction.gguf:1.0"
+      ],
+      "requires": [
+        "models/hy41/Maya-S/Hy4.1-Flash-Maya-S-IQ2_S-00001-of-00002.gguf",
+        "models/hy41/Engram/Hy4.1-Flash-engram-00002-of-00002.gguf_file",
+        "models/hy41/Engram/Hy4.1-Flash-engram-scales.bf16",
+        "models/hy41/Hy4.1-flash-DFly2.1-Q8_0.gguf",
+        "models/hy41/mmproj-Hy4.1-flash-bf16.gguf",
+        "models/hy41/tokenizer/tokenizer.json",
+        "models/hy41/refusal-directions/Hy4.1-Flash-refusal-direction.gguf"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Hy4.1-Flash-Uncensored",
+          "include": [
+            "Maya-S/*",
+            "Engram/*",
+            "Hy4.1-flash-DFly2.1-Q8_0.gguf",
+            "mmproj-Hy4.1-flash-bf16.gguf",
+            "tokenizer/*",
+            "refusal-directions/Hy4.1-Flash-refusal-direction.gguf"
+          ],
+          "local_dir": "models/hy41"
+        }
+      ]
+    },
+    {
+      "id": "nano-stock",
+      "model": "Mistral 5 Nano 95B",
+      "title": "Mistral 5 Nano 95B — обычная",
+      "short": "Nano обычная",
+      "hint": "Огромная MoE-модель (63 ГБ): часть в видеопамяти, часть в оперативной памяти.",
+      "tech": "alesha-pro Mistral-5-Nano 95B MXFP4 Uncensored, tundra-nemochonk-sm86 (сток)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 12, "ram_gb": 28},
+      "warning": "Часть слоёв в оперативной памяти; на 32 ГБ RAM работает на грани.",
+      "config": "nano-stock.json",
+      "prepare": {"profile": "nano"},
+      "extra_args": [],
+      "requires": [
+        "models/nano/consolidated-00001-of-00004.safetensors",
+        "models/nano/consolidated-00002-of-00004.safetensors",
+        "models/nano/consolidated-00003-of-00004.safetensors",
+        "models/nano/consolidated-00004-of-00004.safetensors",
+        "models/nano/params.json",
+        "models/nano/tekken.json"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata",
+          "include": ["consolidated*", "params.json", "tekken.json"],
+          "local_dir": "models/nano"
+        }
+      ]
+    },
+    {
+      "id": "nano-cvec",
+      "model": "Mistral 5 Nano 95B",
+      "title": "Mistral 5 Nano 95B — без цензуры",
+      "short": "Nano без цензуры",
+      "hint": "Та же Nano с расцензуриванием (NCV1-вектор, масштаб 0.7).",
+      "tech": "alesha-pro Mistral-5-Nano 95B MXFP4 Uncensored + NCV1 vector (--cvec 0.7)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 12, "ram_gb": 28},
+      "warning": "Часть слоёв в оперативной памяти; на 32 ГБ RAM работает на грани.",
+      "base_config": "nano-stock.json",
+      "config": "nano-cvec.json",
+      "prepare": {"profile": "nano"},
+      "extra_args": [
+        "--cvec",
+        "models/nano/mistral5-nano-cvec-uncensored.ncb:0.7"
+      ],
+      "requires": [
+        "models/nano/consolidated-00001-of-00004.safetensors",
+        "models/nano/consolidated-00002-of-00004.safetensors",
+        "models/nano/consolidated-00003-of-00004.safetensors",
+        "models/nano/consolidated-00004-of-00004.safetensors",
+        "models/nano/params.json",
+        "models/nano/tekken.json",
+        "models/nano/mistral5-nano-cvec-uncensored.ncb"
+      ],
+      "download": [
+        {
+          "repo": "alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata",
+          "include": ["consolidated*", "params.json", "tekken.json", "mistral5-nano-cvec-uncensored.ncb"],
+          "local_dir": "models/nano"
+        }
+      ]
+    },
+    {
+      "id": "nano-gguf-stock",
+      "model": "Mistral 5 Nano 95B",
+      "title": "Mistral 5 Nano 95B (GGUF) — обычная",
+      "short": "Nano GGUF",
+      "hint": "Та же Nano в формате GGUF от Unsloth (UD-Q4_K_XL). Расцензуривания нет.",
+      "tech": "unsloth NemoChonk-Nano UD-Q4_K_XL + MTP + Vision (сток)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 12, "ram_gb": 28},
+      "warning": "Часть слоёв в оперативной памяти; на 32 ГБ RAM работает на грани.",
+      "config": "nano-gguf-stock.json",
+      "prepare": {"profile": "nano-gguf"},
+      "extra_args": [],
+      "requires": [
+        "models/nano-gguf/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+        "models/nano-gguf/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+        "models/nano-gguf/mmproj-BF16.gguf",
+        "models/nano-gguf/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        "models/nano-gguf/tekken.json"
+      ],
+      "download": [
+        {
+          "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+          "include": [
+            "UD-Q4_K_XL/*.gguf",
+            "mmproj-BF16.gguf",
+            "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+          ],
+          "local_dir": "models/nano-gguf"
+        },
+        {
+          "repo": "alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata",
+          "include": ["tekken.json"],
+          "local_dir": "models/nano-gguf"
+        }
+      ]
+    },
+    {
+      "id": "dsv41-stock",
+      "model": "DeepSeek V4.1",
+      "title": "DeepSeek V4.1 Flash — обычная",
+      "short": "DeepSeek V4.1",
+      "hint": "Очень большая (около 250 ГБ на диске): эксперты потоково читаются с NVMe. Расцензуривания нет.",
+      "tech": "ISTA-DASLab DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ2_XXS + Engram (--offload nvme)",
+      "tier": "catalog",
+      "resources": {"vram_gb": 12, "ram_gb": 64},
+      "warning": "Эксперты читаются с NVMe: для интерактивной работы на 32 ГБ RAM не подходит.",
+      "config": "dsv41-stock.json",
+      "prepare": {"profile": "dsv41"},
+      "extra_args": ["--offload", "nvme"],
+      "requires": [
+        "models/dsv41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00005.gguf",
+        "models/dsv41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00005.gguf",
+        "models/dsv41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00005.gguf",
+        "models/dsv41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00005.gguf",
+        "models/dsv41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00005.gguf",
+        "models/dsv41/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        "models/dsv41/mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+      ],
+      "download": [
+        {
+          "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+          "include": [
+            "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-*.gguf",
+            "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+            "mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+          ],
+          "local_dir": "models/dsv41"
+        }
+      ]
+    }
+  ]
+}

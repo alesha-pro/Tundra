@@ -1,0 +1,27 @@
+{
+  "exe": "tundra-inkling.exe",
+  "cwd": ".",
+  "tokenizer": "models/inkling/tokenizer",
+  "backend": "cuda",
+  "model_name": "inkling",
+  "host": "127.0.0.1",
+  "port": 18080,
+  "arch": "inkling2_loop",
+  "reasoning_effort": "medium",
+  "sampling": {
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "top_k": 40,
+    "min_p": 0.02
+  },
+  "args": [
+    "--native",
+    "models/inkling/Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf",
+    "--vision",
+    "models/inkling/mmproj-Inkling-2-Mini-BF16.gguf",
+    "--draft",
+    "off",
+    "--max-context",
+    "131072"
+  ]
+}

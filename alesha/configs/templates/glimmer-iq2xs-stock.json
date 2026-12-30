@@ -1,0 +1,24 @@
+{
+  "exe": "tundra-glimmer.exe",
+  "cwd": ".",
+  "tokenizer": "models/glimmer-iq2xs/tokenizer",
+  "backend": "cuda",
+  "model_name": "glimmer",
+  "host": "127.0.0.1",
+  "port": 18080,
+  "arch": "muse-glimmer",
+  "args": [
+    "--model",
+    "models/glimmer-iq2xs/gsq-rco-gguf/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf",
+    "--draft",
+    "models/glimmer-iq2xs/gsq-rco-gguf/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+    "--ctx",
+    "131072",
+    "--mmproj",
+    "models/glimmer-iq2xs/gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+    "--vision-mode",
+    "cpu"
+  ],
+  "glimmer_mmproj": "models/glimmer-iq2xs/gsq-rco-gguf/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+  "glimmer_vision_device": "cpu"
+}
