@@ -15,13 +15,17 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace strata::nemochonk {
@@ -132,10 +136,13 @@ struct NcFitqStore {
 
     bool prewarm_workspaces(int max_decode_t, const NcConfig& cfg, std::string& err) {
         const uint32_t M = static_cast<uint32_t>(std::max(1, max_decode_t));
-        const uint32_t K_dense = static_cast<uint32_t>(std::max({cfg.dim, cfg.hidden_dim, cfg.expert_hidden_dim,
+        const uint32_t K_dense = static_cast<uint32_t>(std::max({cfg.dim, 2 * cfg.dim, cfg.hidden_dim,
+                                                                 cfg.expert_hidden_dim,
                                                                  cfg.n_heads * cfg.head_dim, cfg.gdp_o_dim()}));
+        const int gdp_stack_n = cfg.gdp_q_dim() + cfg.gdp_k_dim() + cfg.gdp_v_dim() + cfg.gdp_o_dim();
+        const int dsa_stack_n = cfg.n_heads * cfg.head_dim + 2 * cfg.n_kv_heads * cfg.head_dim;
         const uint32_t N_dense = static_cast<uint32_t>(std::max({cfg.dim, cfg.hidden_dim, cfg.expert_hidden_dim,
-                                                                 cfg.gdp_k_dim(), cfg.n_heads * cfg.head_dim}));
+                                                                 gdp_stack_n, dsa_stack_n}));
         const uint32_t topk = static_cast<uint32_t>(cfg.num_experts_per_tok);
         const uint32_t L = static_cast<uint32_t>(cfg.expert_latent_dim);
         const uint32_t I = static_cast<uint32_t>(cfg.expert_hidden_dim);
@@ -441,6 +448,317 @@ struct NcFitqStore {
         return true;
     }
 
+    // Thread-safe host packer producing the exact 256-byte-aligned OutputMajor device layout of fitq_upload_matrix.
+    // Performs zero CUDA API calls so MoE expert layers can transpose & pack in parallel before a single H2D DMA.
+    bool pack_fitq_matrix_to_host(const FitqTensor& t,
+                                  const uint32_t* d_sin_shared,
+                                  uint8_t* h_dst,
+                                  uint8_t* d_dst,
+                                  size_t buf_bytes,
+                                  FitqDeviceMatrix& out_mat,
+                                  std::string& err) const {
+        out_mat = FitqDeviceMatrix{};
+        if (t.kind != FitqKind::Packed && t.kind != FitqKind::Plain8) {
+            err = "FITQ tensor " + t.name + " is not packed or plain8";
+            return false;
+        }
+        if (t.shape.size() != 2) {
+            err = "FITQ tensor " + t.name + " is not 2D";
+            return false;
+        }
+        const FitqCode code = (t.kind == FitqKind::Plain8) ? FitqCode::Plain8 : t.code;
+        const auto* spec = strata::quant::fitq::code_spec(code);
+        if (!spec) {
+            err = "FITQ unsupported code for " + t.name;
+            return false;
+        }
+        const uint32_t N = static_cast<uint32_t>(t.shape[0]);
+        const uint32_t K = static_cast<uint32_t>(t.shape[1]);
+        if (N == 0u || K == 0u || (N % 16u) != 0u || (K % 16u) != 0u) {
+            err = "FITQ matrix dims not multiples of 16: " + t.name;
+            return false;
+        }
+        if (t.rot_in > 1u && d_sin_shared == nullptr) {
+            err = "FITQ pack_fitq_matrix_to_host requires pre-uploaded d_sin_shared for " + t.name;
+            return false;
+        }
+
+        std::vector<uint8_t> w_raw, sr_raw, sout_raw;
+        auto view_part = [&](const strata::artifact::fitq::FitqPartLoc& loc,
+                             std::vector<uint8_t>& owned,
+                             const uint8_t*& ptr, size_t& sz) -> bool {
+            std::string perr;
+            if (const uint8_t* p = archive.part_ptr(loc, perr); p != nullptr) {
+                ptr = p;
+                sz = static_cast<size_t>(loc.size);
+                return true;
+            }
+            if (!archive.read_part_bytes(loc, owned, err)) return false;
+            ptr = owned.data();
+            sz = owned.size();
+            return true;
+        };
+
+        const uint8_t* w_ptr = nullptr; size_t w_sz = 0;
+        const uint8_t* sr_ptr = nullptr; size_t sr_sz = 0;
+        const uint8_t* sout_ptr = nullptr; size_t sout_sz = 0;
+        const bool is_plain8 = (code == FitqCode::Plain8);
+        if (is_plain8) {
+            if (!view_part(t.u8, w_raw, w_ptr, w_sz)) return false;
+        } else {
+            if (!view_part(t.streams, w_raw, w_ptr, w_sz)) return false;
+        }
+        if (!view_part(t.s_row, sr_raw, sr_ptr, sr_sz)) return false;
+        if (t.rot_out > 1u && !view_part(t.out_signs, sout_raw, sout_ptr, sout_sz)) return false;
+
+        std::vector<uint32_t> mask_bits;
+        if (!t.output_mask.empty()) {
+            if (!archive.read_output_mask_bits(t, mask_bits, err)) return false;
+        }
+
+        const size_t w_bytes = is_plain8
+            ? (static_cast<size_t>(N) * static_cast<size_t>(K))
+            : (static_cast<size_t>(N / 16u) * static_cast<size_t>(K / 16u) * static_cast<size_t>(spec->W) * 4u);
+        const size_t sr_bytes = static_cast<size_t>(N) * sizeof(float);
+        const size_t sout_bytes = (t.rot_out > 1u) ? (((static_cast<size_t>(N) + 31u) / 32u) * 4u) : 0u;
+        const size_t mask_bytes = !mask_bits.empty() ? (((static_cast<size_t>(N) + 31u) / 32u) * 4u) : 0u;
+        if (w_sz < w_bytes || sr_sz < sr_bytes || (t.rot_out > 1u && sout_sz < sout_bytes)) {
+            err = "FITQ truncated payload for " + t.name;
+            return false;
+        }
+        const size_t need = align256(w_bytes) + align256(sr_bytes) +
+                            (sout_bytes ? align256(sout_bytes) : 0u) +
+                            (mask_bytes ? align256(mask_bytes) : 0u);
+        if (need > buf_bytes) {
+            err = "FITQ staging buffer too small for " + t.name;
+            return false;
+        }
+
+        size_t off = 0;
+        void* d_w = d_dst + off;
+        if (!is_plain8 && t.tile_order == strata::quant::fitq::TileOrder::InputMajor) {
+            const size_t nt = N / 16u;
+            const size_t kt = K / 16u;
+            const size_t W = static_cast<size_t>(spec->W);
+            const auto* src = reinterpret_cast<const uint32_t*>(w_ptr);
+            auto* dst = reinterpret_cast<uint32_t*>(h_dst + off);
+            for (size_t i = 0; i < nt; ++i) {
+                for (size_t j = 0; j < kt; ++j) {
+                    std::memcpy(dst + (i * kt + j) * W, src + (j * nt + i) * W, W * sizeof(uint32_t));
+                }
+            }
+        } else {
+            std::memcpy(h_dst + off, w_ptr, w_bytes);
+        }
+        off += align256(w_bytes);
+
+        float* d_sr = reinterpret_cast<float*>(d_dst + off);
+        std::memcpy(h_dst + off, sr_ptr, sr_bytes);
+        off += align256(sr_bytes);
+
+        const uint32_t* d_sout = nullptr;
+        if (sout_bytes > 0u) {
+            d_sout = reinterpret_cast<const uint32_t*>(d_dst + off);
+            std::memcpy(h_dst + off, sout_ptr, sout_bytes);
+            off += align256(sout_bytes);
+        }
+
+        const uint32_t* d_omask = nullptr;
+        if (mask_bytes > 0u) {
+            d_omask = reinterpret_cast<const uint32_t*>(d_dst + off);
+            std::memcpy(h_dst + off, mask_bits.data(), mask_bytes);
+            off += align256(mask_bytes);
+        }
+
+        out_mat.code = code;
+        out_mat.N = N;
+        out_mat.K = K;
+        out_mat.rot_in = t.rot_in;
+        out_mat.rot_out = t.rot_out;
+        out_mat.a8_block_size = archive.a8_block_size();
+        out_mat.unit = is_plain8 ? 1.0f : t.unit;
+        out_mat.centre = spec->centre();
+        out_mat.needs_s8_bias = spec->needs_s8_bias;
+        out_mat.d_weights = d_w;
+        out_mat.d_srow = d_sr;
+        out_mat.d_sign_in = d_sin_shared;
+        out_mat.d_sign_out = d_sout;
+        out_mat.d_output_mask = d_omask;
+        return true;
+    }
+
+    // Vertically stack compatible FITQ 2.0 projections sharing (code, K, rot_in, sign_in, rot_out) into one matrix.
+    // Folds per-sub-tensor `unit` into `s_row` (`unit = 1.0f`) so output is mathematically identical.
+    // Sets `stacked = false` and returns true if any tensor is incompatible (caller falls back to separate loads).
+    bool upload_stacked_linear(int gi, cudaStream_t stream,
+                               const std::vector<std::pair<std::string, int>>& items,
+                               int expect_K, NcLinearWeight& out, bool& stacked, std::string& err) {
+        stacked = false;
+        if (items.size() < 2u) return true;
+        std::vector<const FitqTensor*> ts;
+        ts.reserve(items.size());
+        int total_N = 0;
+        bool any_mask = false;
+        for (const auto& [name, exp_n] : items) {
+            const FitqTensor* t = find_linear_tensor(name);
+            if (!t) {
+                err = "FITQ missing linear tensor: " + name;
+                return false;
+            }
+            if (t->shape.size() != 2 || t->shape[0] != exp_n || t->shape[1] != expect_K) {
+                err = "FITQ linear shape mismatch for " + t->name + ": expected [" +
+                      std::to_string(exp_n) + "," + std::to_string(expect_K) + "]";
+                return false;
+            }
+            ts.push_back(t);
+            total_N += exp_n;
+            if (!t->output_mask.empty()) any_mask = true;
+        }
+
+        const FitqTensor& t0 = *ts[0];
+        if (t0.kind != FitqKind::Packed && t0.kind != FitqKind::Plain8) return true;
+        if (t0.rot_in <= 1u || t0.sign_in.empty()) return true;
+        if (t0.rot_out != 1u && t0.rot_out != 128u) return true;
+        const bool is_plain8 = (t0.kind == FitqKind::Plain8);
+        const FitqCode code = is_plain8 ? FitqCode::Plain8 : t0.code;
+        const auto* spec = strata::quant::fitq::code_spec(code);
+        if (!spec) return true;
+        const uint32_t row_align = std::max<uint32_t>(
+            std::max<uint32_t>(16u, t0.rot_out),
+            (t0.rot_out > 1u || any_mask) ? 32u : 16u);
+        for (size_t i = 0; i < ts.size(); ++i) {
+            const FitqTensor& ti = *ts[i];
+            if (ti.kind != t0.kind) return true;
+            if (!is_plain8 && ti.code != t0.code) return true;
+            if (ti.rot_in != t0.rot_in || ti.sign_in != t0.sign_in || ti.rot_out != t0.rot_out) return true;
+            if (items[i].second <= 0 || (static_cast<uint32_t>(items[i].second) % row_align) != 0u) return true;
+        }
+
+        const uint32_t N_tot = static_cast<uint32_t>(total_N);
+        const uint32_t K = static_cast<uint32_t>(expect_K);
+        if ((K % 16u) != 0u) return true;
+
+        const size_t kt = K / 16u;
+        const size_t W = static_cast<size_t>(spec->W);
+        const size_t w_bytes_tot = is_plain8
+            ? (static_cast<size_t>(N_tot) * static_cast<size_t>(K))
+            : (static_cast<size_t>(N_tot / 16u) * kt * W * 4u);
+        std::vector<uint8_t> h_weights(w_bytes_tot);
+        std::vector<float> h_srow(N_tot);
+        std::vector<uint32_t> h_sout(t0.rot_out > 1u ? (N_tot / 32u) : 0u, 0u);
+        std::vector<uint32_t> h_mask(any_mask ? (N_tot / 32u) : 0u, 0xFFFFFFFFu);
+
+        uint32_t row_off = 0u;
+        for (size_t idx = 0; idx < ts.size(); ++idx) {
+            const FitqTensor& t = *ts[idx];
+            const uint32_t Ni = static_cast<uint32_t>(items[idx].second);
+            std::vector<uint8_t> w_raw, sr_raw, sout_raw;
+            auto view_part = [&](const strata::artifact::fitq::FitqPartLoc& loc,
+                                 std::vector<uint8_t>& owned,
+                                 const uint8_t*& ptr, size_t& sz) -> bool {
+                std::string perr;
+                if (const uint8_t* p = archive.part_ptr(loc, perr); p != nullptr) {
+                    ptr = p;
+                    sz = static_cast<size_t>(loc.size);
+                    return true;
+                }
+                if (!archive.read_part_bytes(loc, owned, err)) return false;
+                ptr = owned.data();
+                sz = owned.size();
+                return true;
+            };
+            const uint8_t* w_ptr = nullptr; size_t w_sz = 0;
+            const uint8_t* sr_ptr = nullptr; size_t sr_sz = 0;
+            const uint8_t* sout_ptr = nullptr; size_t sout_sz = 0;
+            if (is_plain8) {
+                if (!view_part(t.u8, w_raw, w_ptr, w_sz)) return false;
+                const size_t need_w = static_cast<size_t>(Ni) * static_cast<size_t>(K);
+                if (w_sz < need_w) { err = "FITQ truncated plain8 weights for " + t.name; return false; }
+                std::memcpy(h_weights.data() + static_cast<size_t>(row_off) * K, w_ptr, need_w);
+            } else {
+                if (!view_part(t.streams, w_raw, w_ptr, w_sz)) return false;
+                const size_t nti = Ni / 16u;
+                const size_t need_w = nti * kt * W * 4u;
+                if (w_sz < need_w) { err = "FITQ truncated packed weights for " + t.name; return false; }
+                auto* dst_u32 = reinterpret_cast<uint32_t*>(h_weights.data()) + static_cast<size_t>(row_off / 16u) * kt * W;
+                const auto* src_u32 = reinterpret_cast<const uint32_t*>(w_ptr);
+                if (t.tile_order == strata::quant::fitq::TileOrder::InputMajor) {
+                    for (size_t i = 0; i < nti; ++i) {
+                        for (size_t j = 0; j < kt; ++j) {
+                            std::memcpy(dst_u32 + (i * kt + j) * W, src_u32 + (j * nti + i) * W, W * sizeof(uint32_t));
+                        }
+                    }
+                } else {
+                    std::memcpy(dst_u32, src_u32, need_w);
+                }
+            }
+            if (!view_part(t.s_row, sr_raw, sr_ptr, sr_sz)) return false;
+            if (sr_sz < static_cast<size_t>(Ni) * sizeof(float)) { err = "FITQ truncated s_row for " + t.name; return false; }
+            const float* sr_f = reinterpret_cast<const float*>(sr_ptr);
+            const float unit_i = is_plain8 ? 1.0f : t.unit;
+            for (uint32_t r = 0u; r < Ni; ++r) {
+                h_srow[row_off + r] = sr_f[r] * unit_i;
+            }
+            if (t0.rot_out > 1u) {
+                if (!view_part(t.out_signs, sout_raw, sout_ptr, sout_sz)) return false;
+                const size_t sb = static_cast<size_t>(Ni / 32u) * 4u;
+                if (sout_sz < sb) { err = "FITQ truncated out_signs for " + t.name; return false; }
+                std::memcpy(h_sout.data() + (row_off / 32u), sout_ptr, sb);
+            }
+            if (any_mask && !t.output_mask.empty()) {
+                std::vector<uint32_t> mb;
+                if (!archive.read_output_mask_bits(t, mb, err)) return false;
+                if (mb.size() < Ni / 32u) { err = "FITQ truncated output_mask for " + t.name; return false; }
+                std::memcpy(h_mask.data() + (row_off / 32u), mb.data(), static_cast<size_t>(Ni / 32u) * 4u);
+            }
+            row_off += Ni;
+        }
+
+        const uint32_t* d_sin = get_or_upload_sign_in(gi, stream, t0.sign_in, err);
+        if (!d_sin) return false;
+
+        FitqUploadMatrixDesc desc{};
+        desc.code = code;
+        desc.src_order = strata::quant::fitq::TileOrder::OutputMajor;
+        desc.N = N_tot;
+        desc.K = K;
+        desc.rot_in = t0.rot_in;
+        desc.rot_out = t0.rot_out;
+        desc.a8_block_size = archive.a8_block_size();
+        desc.unit = 1.0f;
+        desc.h_weights = h_weights.data();
+        desc.weight_bytes = h_weights.size();
+        desc.h_srow_fp32 = h_srow.data();
+        desc.d_sign_in_shared = d_sin;
+        desc.h_sign_out = h_sout.empty() ? nullptr : h_sout.data();
+        desc.h_output_mask = h_mask.empty() ? nullptr : h_mask.data();
+
+        const size_t dev_bytes = strata::kernels::fitq::fitq_matrix_device_bytes(desc);
+        if (dev_bytes == 0u) {
+            err = "FITQ fitq_matrix_device_bytes returned 0 for stacked projection";
+            return false;
+        }
+        void* d_buf = dev_alloc_bytes(gi, dev_bytes, err);
+        if (!d_buf) return false;
+
+        FitqDeviceMatrix mat{};
+        if (!strata::kernels::fitq::fitq_upload_matrix(desc, d_buf, dev_bytes, mat, stream, err)) return false;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "FITQ sync failed after uploading stacked projection";
+            return false;
+        }
+        matrices.push_back(mat);
+        out = NcLinearWeight{};
+        out.N = static_cast<int>(N_tot);
+        out.K = expect_K;
+        out.qtype = NcQuantType::FITQ2;
+        out.fitq_mat = &matrices.back();
+        out.fitq_ws = workspaces[(size_t)gi].get();
+        ++fitq_linear_count;
+        stacked = true;
+        return true;
+    }
+
     bool upload_linear(int gi, cudaStream_t stream, const std::string& base_name,
                        int expect_N, int expect_K, NcLinearWeight& out, std::string& err) {
         const FitqTensor* t = find_linear_tensor(base_name);
@@ -652,15 +970,83 @@ struct NcFitqStore {
             desc.d_output_mask = dm.d_output_mask;
         };
 
-        for (uint32_t e = 0; e < E; ++e) {
-            if (!upload_fitq_matrix_into(gi, stream, *w1_t[e], d_base + w1_off[e], w1_sz[e], layer.h_gate_up[e], err)) {
+        // Pre-resolve shared/per-expert sign_in pointers on the main thread (zero CUDA calls inside worker threads).
+        std::vector<const uint32_t*> w1_sin(E, nullptr), w2_sin(E, nullptr);
+        for (uint32_t e = 0u; e < E; ++e) {
+            if (w1_t[e]->rot_in > 1u) {
+                w1_sin[e] = (all_share_w1_sign && layer.d_shared_gu_sign_in != nullptr)
+                    ? layer.d_shared_gu_sign_in
+                    : get_or_upload_sign_in(gi, stream, w1_t[e]->sign_in, err);
+                if (!w1_sin[e]) return false;
+            }
+            if (w2_t[e]->rot_in > 1u) {
+                w2_sin[e] = get_or_upload_sign_in(gi, stream, w2_t[e]->sign_in, err);
+                if (!w2_sin[e]) return false;
+            }
+        }
+
+        // Batch experts in bounded ~150 MiB host chunks, transposing & packing in parallel across CPU cores
+        // and uploading each batch in a single contiguous H2D DMA transfer.
+        constexpr uint32_t kBatch = 64u;
+        size_t max_batch_bytes = 0u;
+        for (uint32_t e0 = 0u; e0 < E; e0 += kBatch) {
+            const uint32_t e1 = std::min<uint32_t>(E, e0 + kBatch);
+            const size_t b_start = w1_off[e0];
+            const size_t b_end = (e1 < E) ? w1_off[e1] : d_w1_desc_off;
+            max_batch_bytes = std::max(max_batch_bytes, b_end - b_start);
+        }
+        std::vector<uint8_t> h_stage(max_batch_bytes);
+        const uint32_t n_threads = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+
+        for (uint32_t e0 = 0u; e0 < E; e0 += kBatch) {
+            const uint32_t e1 = std::min<uint32_t>(E, e0 + kBatch);
+            const size_t b_start = w1_off[e0];
+            const size_t b_end = (e1 < E) ? w1_off[e1] : d_w1_desc_off;
+            const size_t batch_bytes = b_end - b_start;
+
+            std::atomic<bool> failed{false};
+            std::mutex err_mu;
+            std::string first_err;
+            auto worker = [&](uint32_t tid, uint32_t n_workers) {
+                for (uint32_t e = e0 + tid; e < e1; e += n_workers) {
+                    if (failed.load(std::memory_order_relaxed)) return;
+                    std::string lerr;
+                    if (!pack_fitq_matrix_to_host(*w1_t[e], w1_sin[e],
+                                                  h_stage.data() + (w1_off[e] - b_start),
+                                                  d_base + w1_off[e], w1_sz[e],
+                                                  layer.h_gate_up[e], lerr) ||
+                        !pack_fitq_matrix_to_host(*w2_t[e], w2_sin[e],
+                                                  h_stage.data() + (w2_off[e] - b_start),
+                                                  d_base + w2_off[e], w2_sz[e],
+                                                  layer.h_down[e], lerr)) {
+                        failed.store(true, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (first_err.empty()) first_err = lerr;
+                        return;
+                    }
+                    fill_desc(layer.h_gate_up[e], h_w1_desc[e]);
+                    fill_desc(layer.h_down[e], h_w2_desc[e]);
+                }
+            };
+
+            const uint32_t nw = std::min<uint32_t>(n_threads, e1 - e0);
+            if (nw <= 1u) {
+                worker(0u, 1u);
+            } else {
+                std::vector<std::thread> pool;
+                pool.reserve(nw);
+                for (uint32_t t = 0u; t < nw; ++t) pool.emplace_back(worker, t, nw);
+                for (auto& th : pool) th.join();
+            }
+            if (failed.load(std::memory_order_relaxed)) {
+                err = first_err;
                 return false;
             }
-            if (!upload_fitq_matrix_into(gi, stream, *w2_t[e], d_base + w2_off[e], w2_sz[e], layer.h_down[e], err)) {
+            if (cudaMemcpyAsync(d_base + b_start, h_stage.data(), batch_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess) {
+                err = "FITQ upload MoE expert batch failed: " + exp_prefix;
                 return false;
             }
-            fill_desc(layer.h_gate_up[e], h_w1_desc[e]);
-            fill_desc(layer.h_down[e], h_w2_desc[e]);
         }
 
         auto* d_w1_descs = reinterpret_cast<FitqDeviceExpertDesc*>(d_base + d_w1_desc_off);

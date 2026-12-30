@@ -107,6 +107,12 @@ void nc_split_4_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o3, int d3,
                      int T, cudaStream_t stream);
 
+void nc_split_3_bf16(const __nv_bfloat16* fused,
+                     __nv_bfloat16* o0, int d0,
+                     __nv_bfloat16* o1, int d1,
+                     __nv_bfloat16* o2, int d2,
+                     int T, cudaStream_t stream);
+
 void nc_split_2_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o0, int d0,
                      __nv_bfloat16* o1, int d1,

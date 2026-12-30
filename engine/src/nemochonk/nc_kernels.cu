@@ -804,6 +804,33 @@ void nc_split_4_bf16(const __nv_bfloat16* fused,
         fused, o0, d0, o1, d1, o2, d2, o3, d3, T);
 }
 
+__global__ void k_split_3_bf16(const __nv_bfloat16* __restrict__ fused,
+                               __nv_bfloat16* __restrict__ o0, int d0,
+                               __nv_bfloat16* __restrict__ o1, int d1,
+                               __nv_bfloat16* __restrict__ o2, int d2, int T) {
+    const int tot = d0 + d1 + d2;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)T * tot) return;
+    int t = (int)(idx / tot);
+    int c = (int)(idx - (int64_t)t * tot);
+    __nv_bfloat16 v = fused[idx];
+    if (c < d0) { o0[(int64_t)t * d0 + c] = v; return; }
+    c -= d0;
+    if (c < d1) { o1[(int64_t)t * d1 + c] = v; return; }
+    c -= d1;
+    o2[(int64_t)t * d2 + c] = v;
+}
+
+void nc_split_3_bf16(const __nv_bfloat16* fused,
+                     __nv_bfloat16* o0, int d0,
+                     __nv_bfloat16* o1, int d1,
+                     __nv_bfloat16* o2, int d2,
+                     int T, cudaStream_t stream) {
+    int64_t total = (int64_t)T * (d0 + d1 + d2);
+    k_split_3_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(
+        fused, o0, d0, o1, d1, o2, d2, T);
+}
+
 __global__ void k_split_2_bf16(const __nv_bfloat16* __restrict__ fused,
                                __nv_bfloat16* __restrict__ o0, int d0,
                                __nv_bfloat16* __restrict__ o1, int d1, int T) {

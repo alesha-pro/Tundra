@@ -103,7 +103,7 @@ struct WideConnWeights {
 };
 
 struct GdpWeights {
-    int fused_in_mode = 0;     // 6 = [q,k,v,g,d,b], 5 = [q,k,g,d,b] + separate wv, 0 = unfused
+    int fused_in_mode = 0;     // 6 = [q,k,v,g,d,b], 5 = [q,k,g,d,b] + wv, 4 = [q,k,v,g] + w_decay + w_beta, 0 = unfused
     NcLinearWeight w_fused_in;
     NcLinearWeight wq, wk, wv, wo_gate, w_decay, w_beta, wo;
     __nv_bfloat16* q_conv1d = nullptr;
@@ -115,7 +115,7 @@ struct GdpWeights {
 };
 
 struct DsaWeights {
-    int fused_in_mode = 0;     // 5 = [q,k,v,ik,iw], 4 = [q,k,ik,iw] + separate wv, 0 = unfused
+    int fused_in_mode = 0;     // 5 = [q,k,v,ik,iw], 4 = [q,k,ik,iw] + wv, 3 = [q,k,v] + idx_wk + idx_w_proj, 0 = unfused
     NcLinearWeight w_fused_in;
     NcLinearWeight wq, wk, wv, wo;
     __nv_bfloat16* idx_q_norm_w = nullptr;
@@ -2134,6 +2134,17 @@ struct NcEngine::Impl {
                                 g.d_dsa_q, q_dim, g.d_dsa_k, kv_dim,
                                 g.d_idx_k, idx_k_dim, g.d_idx_w, idx_w_dim, T, g.stream);
             }
+        } else if (d.fused_in_mode == 3) {
+            nc_linear(g.cublas, x_in, d.w_fused_in, g.d_dsa_fused, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
+            if (T == 1) {
+                p_q = g.d_dsa_fused;
+                p_k = p_q + q_dim;
+                p_v = p_k + kv_dim;
+            } else {
+                nc_split_3_bf16(g.d_dsa_fused,
+                                g.d_dsa_q, q_dim, g.d_dsa_k, kv_dim, g.d_dsa_v, kv_dim, T, g.stream);
+            }
         } else {
             nc_linear(g.cublas, x_in, d.wq, g.d_dsa_q, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
             nc_linear(g.cublas, x_in, d.wk, g.d_dsa_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
@@ -2147,7 +2158,7 @@ struct NcEngine::Impl {
 
         const int32_t* sparse_ptr = nullptr;
         if (pos_start + T > cfg.dsa_topk) {
-            if (d.fused_in_mode == 0) {
+            if (d.fused_in_mode == 0 || d.fused_in_mode == 3) {
                 nc_linear(g.cublas, x_in, d.idx_w_proj, g.d_idx_w, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
             }
             uint8_t* idxq_q8 = (T <= 6 && nc_qtype_is_kquant(d.idx_wq_b.qtype)) ? g.d_act_q8 : nullptr;
@@ -2229,6 +2240,19 @@ struct NcEngine::Impl {
                                 g.d_gdp_q, dq, g.d_gdp_k, dk,
                                 g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
             }
+        } else if (w.fused_in_mode == 4) {
+            nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.w_decay, g.d_gdp_decay, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.w_beta, g.d_gdp_beta, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
+            if (T == 1) {
+                p_q = g.d_gdp_fused;
+                p_k = p_q + dq;
+                p_v = p_k + dk;
+                p_g = p_v + dv;
+            } else {
+                nc_split_4_bf16(g.d_gdp_fused,
+                                g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv, g.d_gdp_gate, dg, T, g.stream);
+            }
         } else {
             nc_linear(g.cublas, x_in, w.wq, g.d_gdp_q, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
             nc_linear(g.cublas, x_in, w.wk, g.d_gdp_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
@@ -2239,6 +2263,22 @@ struct NcEngine::Impl {
         }
 
         const bool rec = record_gdp_hist && (T <= 6) && (st.ssm_hist != nullptr);
+#if !defined(STRATA_USE_HIP)
+        if (T == 1 && !rec && !cfg.is_gguf && !cfg.gdp_hh_outer &&
+            cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 && cfg.gdp_num_householder == 3 &&
+            !nc_qtype_is_kquant(w.wo.qtype) &&
+            (((uintptr_t)st.ssm & 15u) == 0u) &&
+            ((((uintptr_t)p_q | (uintptr_t)p_k | (uintptr_t)p_v | (uintptr_t)p_g | (uintptr_t)g.d_gdp_onorm) & 3u) == 0u)) {
+            nc_gdp_t1_fused(p_q, st.q_conv, w.q_conv1d,
+                            p_k, st.k_conv, w.k_conv1d,
+                            p_v, st.v_conv, w.v_conv1d,
+                            p_d, p_b, w.A_log, w.dt_bias,
+                            st.ssm, p_g, w.o_norm, g.d_gdp_onorm,
+                            cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, cfg.norm_eps, g.stream);
+            nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            return;
+        }
+#endif
         nc_gdp_conv1d_silu_qkv(p_q, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
                                p_k, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
                                p_v, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
@@ -2336,8 +2376,7 @@ struct NcEngine::Impl {
             nc_linear_f32(g.cublas, shortcut_in, m.gate, g.d_router_logits, T, g.d_fp8_deq, g.stream, nullptr, nullptr, 0);
             nc_moe_router_topk(g.d_router_logits, m.router_biases, g.d_topk_ids, g.d_topk_wts,
                                T, E, K, cfg.routed_scale, cfg.router_bias_in_score_space, g.stream);
-            nc_linear(g.cublas, shortcut_in, m.down_proj, g.d_latent_in, T, g.d_fp8_deq, g.stream, nullptr, nullptr, 0);
-            nc_bf16_to_f32(g.d_latent_in, g.d_latent_in_f32, (int64_t)T * L, g.stream, nullptr, L);
+            nc_linear_f32(g.cublas, shortcut_in, m.down_proj, g.d_latent_in_f32, T, g.d_fp8_deq, g.stream, nullptr, nullptr, 0);
             return;
         }
 #endif
@@ -3090,28 +3129,92 @@ struct NcEngine::Impl {
     // Batched MTP forward (T=1 for drafting/boundary, T=chunk-1 for fast prefill KV catchup)
     void run_mtp_batch(GpuCtx& gl, const NcConfig& cfg, const int* tok_ids, const __nv_bfloat16* prev_h,
                        int T, __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats,
-                       bool is_speculative_draft = false) {
+                       bool is_speculative_draft = false, bool with_draft_argmax = false) {
         if (T <= 0) return;
         const int H = cfg.dim;
         auto& m = mtp;
         stage_token_embeddings(tok_ids, T, H, cfg.vocab_size, h_emb_stage);
         cudaMemcpyAsync(gl.d_emb_in, h_emb_stage, (size_t)T * H * 2, cudaMemcpyHostToDevice, gl.stream);
 
-        nc_rmsnorm_bf16(gl.d_emb_in, m.norm_e, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
-        nc_rmsnorm_bf16(prev_h, m.norm_h, gl.d_ffn_in, T, H, cfg.norm_eps, gl.stream);
-        nc_concat_bf16(gl.d_normed, gl.d_ffn_in, gl.d_mtp_concat, T, H, gl.stream);
-        nc_linear(gl.cublas, gl.d_mtp_concat, m.linear, gl.d_mtp_x, T, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+        const bool has_sc = (m.moe.shortcut_pre_norm != nullptr) && cfg.mtp_shortcut_moe;
+        auto run_pre_dsa = [&]() {
+            nc_rmsnorm_bf16(gl.d_emb_in, m.norm_e, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
+            nc_rmsnorm_bf16(prev_h, m.norm_h, gl.d_ffn_in, T, H, cfg.norm_eps, gl.stream);
+            nc_concat_bf16(gl.d_normed, gl.d_ffn_in, gl.d_mtp_concat, T, H, gl.stream);
+            nc_linear(gl.cublas, gl.d_mtp_concat, m.linear, gl.d_mtp_x, T, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
 
-        cudaMemcpyAsync(gl.d_mtp_res, gl.d_mtp_x, (size_t)T * H * 2, cudaMemcpyDeviceToDevice, gl.stream);
-        nc_rmsnorm_bf16(gl.d_mtp_x, m.attn_norm, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
+            cudaMemcpyAsync(gl.d_mtp_res, gl.d_mtp_x, (size_t)T * H * 2, cudaMemcpyDeviceToDevice, gl.stream);
+            nc_rmsnorm_bf16(gl.d_mtp_x, m.attn_norm, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
+            if (has_sc) {
+                nc_rmsnorm_bf16(gl.d_mtp_res, m.moe.shortcut_pre_norm, gl.d_shortcut, T, H, cfg.norm_eps, gl.stream);
+                queue_moe_router(gl, m.moe, cfg, gl.d_shortcut, T);
+            }
+        };
+
+#if defined(STRATA_FITQ_HAVE_CUDA)
+        const bool graph_mtp = (is_fitq && seg_graphs_on && T == 1 && m.moe.fitq_moe != nullptr);
+        if (graph_mtp) {
+            const int prev_tag = (prev_h == gl.d_saved_last_h) ? 0
+                               : (prev_h == gl.d_final_h)      ? 1
+                               : (prev_h == gl.d_mtp_x)        ? 2 : -1;
+            if (prev_tag >= 0) {
+                std::string gerr;
+                const uint64_t pre_key = (2ull << 32) | (uint64_t)prev_tag | ((uint64_t)(has_sc ? 1 : 0) << 4);
+                if (!run_segment(gl, pre_key, run_pre_dsa, gerr)) {
+                    std::fprintf(stderr, "[nc] FATAL MTP pre-DSA graph: %s\n", gerr.c_str());
+                    std::abort();
+                }
+            } else {
+                run_pre_dsa();
+            }
+
+            prefix_kv.on_mtp_write(m.pos, tok_ids, T, is_speculative_draft, checkpoints);
+            run_dsa_mixer(gl, m.dsa, m.cache, cfg, gl.d_normed, gl.d_mixer_out, m.pos, T);
+            m.pos += T;
+
+            MoeDispatchPlan plan;
+            stats.total_expert_lookups += (uint64_t)T * (uint64_t)cfg.num_experts_per_tok;
+            stats.vram_expert_hits += (uint64_t)T * (uint64_t)cfg.num_experts_per_tok;
+            auto run_post_dsa = [&]() {
+                nc_add_bf16(gl.d_mtp_res, gl.d_mixer_out, gl.d_mtp_res, (int64_t)T * H, gl.stream);
+                nc_rmsnorm_bf16(gl.d_mtp_res, m.ffn_norm, gl.d_ffn_in, T, H, cfg.norm_eps, gl.stream);
+                if (!has_sc) {
+                    queue_moe_router(gl, m.moe, cfg, gl.d_ffn_in, T);
+                }
+                queue_moe_shared(gl, m.moe, cfg, gl.d_ffn_in, gl.d_shared_out, T);
+                finish_moe_routed(gl, m.moe, cfg, gl.d_routed_out, T, stats, plan);
+                nc_add_bf16(gl.d_routed_out, gl.d_shared_out, gl.d_ffn_out, (int64_t)T * H, gl.stream);
+                nc_add_bf16(gl.d_mtp_res, gl.d_ffn_out, gl.d_mtp_res, (int64_t)T * H, gl.stream);
+                if (out_h != nullptr) {
+                    nc_rmsnorm_bf16(gl.d_mtp_res, m.final_norm, out_h, T, H, cfg.norm_eps, gl.stream);
+                    if (with_draft_argmax) {
+                        nc_linear_f32(gl.cublas, out_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                        nc_argmax_f32(gl.d_logits, cfg.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+                    }
+                }
+            };
+            const int out_tag = (out_h == nullptr)       ? 0
+                              : (out_h == gl.d_final_h)  ? 1
+                              : (out_h == gl.d_mtp_x)    ? 2 : -1;
+            if (out_tag >= 0) {
+                std::string gerr;
+                const uint64_t post_key = (3ull << 32) | (uint64_t)out_tag |
+                                          ((uint64_t)(has_sc ? 1 : 0) << 4) |
+                                          ((uint64_t)(with_draft_argmax ? 1 : 0) << 8);
+                if (!run_segment(gl, post_key, run_post_dsa, gerr)) {
+                    std::fprintf(stderr, "[nc] FATAL MTP post-DSA graph: %s\n", gerr.c_str());
+                    std::abort();
+                }
+            } else {
+                run_post_dsa();
+            }
+            return;
+        }
+#endif
+
+        run_pre_dsa();
 
         MoeDispatchPlan plan;
-        const bool has_sc = (m.moe.shortcut_pre_norm != nullptr) && cfg.mtp_shortcut_moe;
-        if (has_sc) {
-            nc_rmsnorm_bf16(gl.d_mtp_res, m.moe.shortcut_pre_norm, gl.d_shortcut, T, H, cfg.norm_eps, gl.stream);
-            queue_moe_router(gl, m.moe, cfg, gl.d_shortcut, T);
-        }
-
         prefix_kv.on_mtp_write(m.pos, tok_ids, T, is_speculative_draft, checkpoints);
         run_dsa_mixer(gl, m.dsa, m.cache, cfg, gl.d_normed, gl.d_mixer_out, m.pos, T);
         m.pos += T;
@@ -3129,13 +3232,17 @@ struct NcEngine::Impl {
         nc_add_bf16(gl.d_mtp_res, gl.d_ffn_out, gl.d_mtp_res, (int64_t)T * H, gl.stream);
         if (out_h != nullptr) {
             nc_rmsnorm_bf16(gl.d_mtp_res, m.final_norm, out_h, T, H, cfg.norm_eps, gl.stream);
+            if (with_draft_argmax) {
+                nc_linear_f32(gl.cublas, out_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                nc_argmax_f32(gl.d_logits, cfg.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            }
         }
     }
 
     void run_mtp_step(GpuCtx& gl, const NcConfig& cfg, int tok_id, const __nv_bfloat16* prev_h,
                       __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats,
-                      bool is_speculative_draft = false) {
-        run_mtp_batch(gl, cfg, &tok_id, prev_h, 1, out_h, overlap_cpu, promote_thresh, stats, is_speculative_draft);
+                      bool is_speculative_draft = false, bool with_draft_argmax = false) {
+        run_mtp_batch(gl, cfg, &tok_id, prev_h, 1, out_h, overlap_cpu, promote_thresh, stats, is_speculative_draft, with_draft_argmax);
     }
 };
 
@@ -3675,14 +3782,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_shared_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(g.d_routed_out    = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
 
-        const int gdp_fused_dim = cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim() + cfg_.gdp_o_dim()
-                                + cfg_.gdp_n_v_heads + cfg_.gdp_n_v_heads * cfg_.gdp_num_householder;
-        const int dsa_fused_dim = cfg_.n_heads * cfg_.head_dim + 2 * cfg_.n_kv_heads * cfg_.head_dim
-                                + cfg_.dsa_head_dim + cfg_.dsa_n_heads;
-        if (!impl_->is_fitq) {
-            if (!(g.d_gdp_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * gdp_fused_dim, err))) return false;
-            if (!(g.d_dsa_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * dsa_fused_dim, err))) return false;
-        }
+        const int gdp_fused_dim = impl_->is_fitq
+            ? (cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim() + cfg_.gdp_o_dim())
+            : (cfg_.gdp_q_dim() + cfg_.gdp_k_dim() + cfg_.gdp_v_dim() + cfg_.gdp_o_dim()
+               + cfg_.gdp_n_v_heads + cfg_.gdp_n_v_heads * cfg_.gdp_num_householder);
+        const int dsa_fused_dim = impl_->is_fitq
+            ? (cfg_.n_heads * cfg_.head_dim + 2 * cfg_.n_kv_heads * cfg_.head_dim)
+            : (cfg_.n_heads * cfg_.head_dim + 2 * cfg_.n_kv_heads * cfg_.head_dim
+               + cfg_.dsa_head_dim + cfg_.dsa_n_heads);
+        if (!(g.d_gdp_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * gdp_fused_dim, err))) return false;
+        if (!(g.d_dsa_fused     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * dsa_fused_dim, err))) return false;
         if (!(g.d_gdp_q         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_q_dim(), err))) return false;
         if (!(g.d_gdp_k         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_k_dim(), err))) return false;
         if (!(g.d_gdp_v         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.gdp_v_dim(), err))) return false;
@@ -3824,14 +3933,23 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 #if defined(STRATA_FITQ_HAVE_CUDA)
     auto fitq_load_dsa = [&](int gi, GpuCtx& g, const std::string& mp, DsaWeights& d, std::string& lerr) -> bool {
         auto& fq = *impl_->fitq;
-        d.fused_in_mode = 0;
         const int q_dim = cfg_.n_heads * cfg_.head_dim;
         const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
         const int idx_k_dim = cfg_.dsa_head_dim;
         const int idx_w_dim = cfg_.dsa_n_heads;
-        if (!fq.upload_linear(gi, g.stream, mp + ".q_proj", q_dim, H, d.wq, lerr)) return false;
-        if (!fq.upload_linear(gi, g.stream, mp + ".k_proj", kv_dim, H, d.wk, lerr)) return false;
-        if (!fq.upload_linear(gi, g.stream, mp + ".v_proj", kv_dim, H, d.wv, lerr)) return false;
+        bool stacked = false;
+        std::vector<std::pair<std::string, int>> dsa_items = {
+            {mp + ".q_proj", q_dim},
+            {mp + ".k_proj", kv_dim},
+            {mp + ".v_proj", kv_dim},
+        };
+        if (!fq.upload_stacked_linear(gi, g.stream, dsa_items, H, d.w_fused_in, stacked, lerr)) return false;
+        d.fused_in_mode = stacked ? 3 : 0;
+        if (!stacked) {
+            if (!fq.upload_linear(gi, g.stream, mp + ".q_proj", q_dim, H, d.wq, lerr)) return false;
+            if (!fq.upload_linear(gi, g.stream, mp + ".k_proj", kv_dim, H, d.wk, lerr)) return false;
+            if (!fq.upload_linear(gi, g.stream, mp + ".v_proj", kv_dim, H, d.wv, lerr)) return false;
+        }
         if (!fq.upload_linear(gi, g.stream, mp + ".o_proj", H, q_dim, d.wo, lerr)) return false;
         if (!fq.upload_linear(gi, g.stream, mp + ".indexer_wk", idx_k_dim, H, d.idx_wk, lerr)) return false;
         if (!fq.upload_linear(gi, g.stream, mp + ".indexer_weights_proj", idx_w_dim, H, d.idx_w_proj, lerr)) return false;
@@ -3902,11 +4020,21 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                      bw.attn_conn.d_read_logit, bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit, err)) return false;
             if (spec.mixer == MixerKind::GDP) {
                 const std::string mp = p + "mixer.";
-                bw.gdp.fused_in_mode = 0;
-                if (!fq.upload_linear(gi, g.stream, mp + "q_proj", cfg_.gdp_q_dim(), H, bw.gdp.wq, err)) return false;
-                if (!fq.upload_linear(gi, g.stream, mp + "k_proj", cfg_.gdp_k_dim(), H, bw.gdp.wk, err)) return false;
-                if (!fq.upload_linear(gi, g.stream, mp + "v_proj", cfg_.gdp_v_dim(), H, bw.gdp.wv, err)) return false;
-                if (!fq.upload_linear(gi, g.stream, mp + "o_gate_proj", cfg_.gdp_o_dim(), H, bw.gdp.wo_gate, err)) return false;
+                bool stacked = false;
+                std::vector<std::pair<std::string, int>> gdp_items = {
+                    {mp + "q_proj", cfg_.gdp_q_dim()},
+                    {mp + "k_proj", cfg_.gdp_k_dim()},
+                    {mp + "v_proj", cfg_.gdp_v_dim()},
+                    {mp + "o_gate_proj", cfg_.gdp_o_dim()},
+                };
+                if (!fq.upload_stacked_linear(gi, g.stream, gdp_items, H, bw.gdp.w_fused_in, stacked, err)) return false;
+                bw.gdp.fused_in_mode = stacked ? 4 : 0;
+                if (!stacked) {
+                    if (!fq.upload_linear(gi, g.stream, mp + "q_proj", cfg_.gdp_q_dim(), H, bw.gdp.wq, err)) return false;
+                    if (!fq.upload_linear(gi, g.stream, mp + "k_proj", cfg_.gdp_k_dim(), H, bw.gdp.wk, err)) return false;
+                    if (!fq.upload_linear(gi, g.stream, mp + "v_proj", cfg_.gdp_v_dim(), H, bw.gdp.wv, err)) return false;
+                    if (!fq.upload_linear(gi, g.stream, mp + "o_gate_proj", cfg_.gdp_o_dim(), H, bw.gdp.wo_gate, err)) return false;
+                }
                 if (!fq.upload_linear(gi, g.stream, mp + "decay_proj", cfg_.gdp_n_v_heads, H, bw.gdp.w_decay, err)) return false;
                 if (!fq.upload_linear(gi, g.stream, mp + "beta_proj", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, H, bw.gdp.w_beta, err)) return false;
                 if (!fq.upload_conv1d_split(gi, g.stream, mp + "conv1d.weight",
@@ -5032,6 +5160,100 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
             const int b0 = placement_.block_start[(size_t)gi];
             const int b1 = placement_.block_end[(size_t)gi];
+#if defined(STRATA_FITQ_HAVE_CUDA)
+            // For 100% VRAM FITQ 2.0 with --cuda-graph, merge maximal position-independent runs
+            // (DSA-post + contiguous GDP blocks + next DSA-pre) into single multi-block CUDA graphs,
+            // leaving only the position-dependent DSA mixer calls eager.
+            if (impl_->is_fitq && impl_->seg_graphs_on && chunk <= 6 && !do_dump && b0 < b1) {
+                bool all_fitq_moe = true;
+                std::vector<int> dsa_idx;
+                for (int bi = b0; bi < b1; ++bi) {
+                    const auto& bw = impl_->blocks[(size_t)bi];
+                    if (bw.spec.ffn == FfnKind::MOE && bw.moe.fitq_moe == nullptr) { all_fitq_moe = false; break; }
+                    if (bw.spec.mixer == MixerKind::DSA_MQA) dsa_idx.push_back(bi);
+                }
+                if (all_fitq_moe) {
+                    auto run_pre = [&](int bi) {
+                        auto& bw = impl_->blocks[(size_t)bi];
+                        if (bw.spec.ffn == FfnKind::MOE) {
+                            nc_wide_read_rmsnorm(g.d_streams, bw.moe.d_shortcut_read_logit,
+                                                 bw.moe.shortcut_pre_norm, g.d_shortcut,
+                                                 chunk, H, R, cfg_.norm_eps, g.stream, false, nullptr);
+                            impl_->queue_moe_router(g, bw.moe, cfg_, g.d_shortcut, chunk, nullptr);
+                        }
+                        nc_wide_read_rmsnorm(g.d_streams, bw.attn_conn.d_read_logit,
+                                             bw.attn_norm, g.d_normed,
+                                             chunk, H, R, cfg_.norm_eps, g.stream, false, nullptr);
+                    };
+                    auto run_post = [&](int bi) {
+                        auto& bw = impl_->blocks[(size_t)bi];
+                        Impl::MoeDispatchPlan dummy_plan;
+                        nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
+                                      bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
+                                      cfg_.wide_max_forget, chunk, H, R, g.stream, false);
+                        if (bw.spec.ffn == FfnKind::DENSE) {
+                            nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
+                                                 bw.ffn_norm, g.d_ffn_in,
+                                                 chunk, H, R, cfg_.norm_eps, g.stream, false, nullptr);
+                            nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, chunk, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+                            nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)chunk * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, nullptr, cfg_.hidden_dim);
+                            nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, chunk, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+                            nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
+                                          bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
+                                          cfg_.wide_max_forget, chunk, H, R, g.stream, false);
+                            bw.add_streams(g.d_streams, chunk, H, R, g.stream);
+                        } else if (bw.spec.ffn == FfnKind::MOE) {
+                            nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
+                                                 bw.ffn_norm, g.d_ffn_in,
+                                                 chunk, H, R, cfg_.norm_eps, g.stream, false, nullptr);
+                            impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out, chunk, nullptr);
+                            impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, dummy_plan);
+                            nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
+                                          bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
+                                          cfg_.wide_max_forget, chunk, H, R, g.stream, false);
+                            bw.add_streams(g.d_streams, chunk, H, R, g.stream);
+                        } else {
+                            bw.add_streams(g.d_streams, chunk, H, R, g.stream);
+                        }
+                    };
+                    auto run_gdp_full = [&](int bi) {
+                        auto& bw = impl_->blocks[(size_t)bi];
+                        run_pre(bi);
+                        impl_->run_gdp_mixer(g, bw.gdp, impl_->gdp_states[(size_t)bw.spec.gdp_idx],
+                                             cfg_, g.d_normed, g.d_mixer_out, chunk, nullptr);
+                        run_post(bi);
+                    };
+
+                    const size_t n_segs = dsa_idx.size() + 1u;
+                    for (size_t seg = 0u; seg < n_segs; ++seg) {
+                        const int prev_dsa = (seg > 0u) ? dsa_idx[seg - 1u] : -1;
+                        const int next_dsa = (seg < dsa_idx.size()) ? dsa_idx[seg] : -1;
+                        const int gdp_lo = (prev_dsa >= 0) ? (prev_dsa + 1) : b0;
+                        const int gdp_hi = (next_dsa >= 0) ? next_dsa : b1;
+                        const uint64_t key = (1ull << 32) | ((uint64_t)gi << 28) | ((uint64_t)seg << 20) |
+                                             ((uint64_t)chunk << 8) | ((uint64_t)(impl_->record_gdp_hist ? 1 : 0));
+                        auto seg_body = [&]() {
+                            if (prev_dsa >= 0) run_post(prev_dsa);
+                            for (int bi = gdp_lo; bi < gdp_hi; ++bi) run_gdp_full(bi);
+                            if (next_dsa >= 0) run_pre(next_dsa);
+                        };
+                        if (!impl_->run_segment(g, key, seg_body, err)) return false;
+                        if (next_dsa >= 0) {
+                            auto& bw = impl_->blocks[(size_t)next_dsa];
+                            impl_->run_dsa_mixer(g, bw.dsa, impl_->dsa_caches[(size_t)bw.spec.dsa_idx],
+                                                 cfg_, g.d_normed, g.d_mixer_out, cur_pos_, chunk, nullptr);
+                        }
+                    }
+                    for (int bi = b0; bi < b1; ++bi) {
+                        if (impl_->blocks[(size_t)bi].spec.ffn == FfnKind::MOE) {
+                            stats_.total_expert_lookups += (uint64_t)chunk * (uint64_t)cfg_.num_experts_per_tok;
+                            stats_.vram_expert_hits += (uint64_t)chunk * (uint64_t)cfg_.num_experts_per_tok;
+                        }
+                    }
+                    continue;
+                }
+            }
+#endif
             for (int b = b0; b < b1; ++b) {
                 auto& bw = impl_->blocks[(size_t)b];
                 const auto& spec = bw.spec;
@@ -5365,11 +5587,14 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
 
         for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
+            const bool fused_head = (impl_->is_fitq && impl_->seg_graphs_on);
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
-                                opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
+                                opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0, fused_head);
             cur_h = gl.d_final_h;
-            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            if (!fused_head) {
+                nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            }
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
