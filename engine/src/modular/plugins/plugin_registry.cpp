@@ -5,6 +5,7 @@
 // composition, the factory registry and PluginHost. Nothing here runs in the
 // per-layer loop.
 
+#include "tundra/core/cvec_schema.hpp"
 #include "tundra/plugins/hook_chain.hpp"
 #include "tundra/plugins/plugin_api.hpp"
 
@@ -404,7 +405,11 @@ bool load_control_vector_range(const std::string& path, const ModuleManifest& ma
     std::uint64_t total_bytes = 0;
     for (const ManifestTensor& tensor : manifest.tensors) {
         const bool packed = tensor.name == "directions";
-        const int layer = packed ? 0 : direction_layer(tensor.name);
+        const bool add = !packed && manifest.cvec_mode == "add";
+        bool alias = false;
+        const int layer = packed ? 0 : add ? core::detail::additive_layer(tensor.name, alias) : direction_layer(tensor.name);
+        if (add && (layer < 1 || tensor.n_dims != 1 || (alias && tensor.type != kTensorBF16)))
+            return reject(error, "invalid additive tensor '" + tensor.name + "'");
         if (layer < 0) continue;
         const bool is_bf16 = manifest.cvec_mode == "add" && !packed && tensor.type == kTensorBF16;
         if ((tensor.type != kTensorF32 && !is_bf16) || tensor.dims[0] != width ||
@@ -431,6 +436,21 @@ bool load_control_vector_range(const std::string& path, const ModuleManifest& ma
     std::sort(sources.begin(), sources.end(), [](const Source& a, const Source& b) {
         return a.layer != b.layer ? a.layer < b.layer : a.tensor < b.tensor;
     });
+
+    // A BF16 companion is another representation of the same pre-scaled row.
+    // Use the F32 payload when both are present. Never add the row twice.
+    if (manifest.cvec_mode == "add") {
+        std::size_t kept = 0;
+        for (const Source& src : sources) {
+            if (kept && sources[kept - 1].layer == src.layer) {
+                if (src.tensor->type == kTensorF32) sources[kept - 1] = src;
+                --total_rows;
+            } else {
+                sources[kept++] = src;
+            }
+        }
+        sources.resize(kept);
+    }
 
     const std::filesystem::path file(path);
     std::error_code ec;

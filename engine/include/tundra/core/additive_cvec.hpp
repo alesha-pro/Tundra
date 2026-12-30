@@ -7,6 +7,8 @@
 //
 // Pure C++20 host header: zero GPU runtime dependencies, MSVC compatible.
 
+#include "tundra/core/cvec_schema.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -409,19 +411,6 @@ private:
     uint64_t file_size_ = 0;
 };
 
-inline bool parse_strict_layer_suffix(std::string_view suffix, int32_t& layer_out) noexcept {
-    if (suffix.empty() || suffix.size() > 9) return false;
-    for (char c : suffix) {
-        if (c < '0' || c > '9') return false;
-    }
-    if (suffix.size() > 1 && suffix[0] == '0') return false;
-    long long v = 0;
-    for (char c : suffix) v = v * 10 + (c - '0');
-    if (v < 0 || v > static_cast<long long>((std::numeric_limits<int32_t>::max)())) return false;
-    layer_out = static_cast<int32_t>(v);
-    return true;
-}
-
 } // namespace detail
 
 inline bool detect_cvec_file_kind(const std::string& path, CvecFileKind& out_kind, std::string& err) {
@@ -802,23 +791,9 @@ inline bool load_additive_cvec_gguf(const std::string& path,
             return false;
         }
 
-        bool is_dir = false;
         bool is_bf16_alias = false;
-        std::string_view suffix;
-        if (name.rfind("direction.", 0) == 0) {
-            is_dir = true;
-            suffix = std::string_view(name).substr(10);
-        } else if (name.rfind("direction_bf16.", 0) == 0) {
-            is_dir = true;
-            is_bf16_alias = true;
-            suffix = std::string_view(name).substr(15);
-        } else {
-            err = path + ": unexpected tensor '" + name + "' (expected direction.<layer> or direction_bf16.<layer>)";
-            return false;
-        }
-
-        int32_t layer = -1;
-        if (!detail::parse_strict_layer_suffix(suffix, layer) || layer < 1 || layer >= model_layers) {
+        const int32_t layer = detail::additive_layer(name, is_bf16_alias);
+        if (layer < 1 || layer >= model_layers) {
             err = path + ": tensor '" + name + "' layer index out of range 1.." + std::to_string(model_layers - 1);
             return false;
         }
@@ -840,9 +815,7 @@ inline bool load_additive_cvec_gguf(const std::string& path,
                 return false;
             }
         }
-        if (is_dir) {
-            entries.push_back(TensorEntry{std::move(name), layer, is_bf16_alias, ttype, offset});
-        }
+        entries.push_back(TensorEntry{std::move(name), layer, is_bf16_alias, ttype, offset});
     }
 
     if (entries.empty()) {
