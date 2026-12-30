@@ -601,12 +601,12 @@ struct LoraPairData {
 // Only experts with both factors non-zero contribute. An empty intersection
 // must not select the split expert path, even if neither tensor is all zero.
 inline std::vector<int32_t> lora_active_slices(const LoraPairData& p) {
-    const int count = (std::max)(1, p.n_experts);
+    const auto count = static_cast<std::size_t>((std::max)(1, p.n_experts));
     const auto a = p.a_bytes.size() / count, b = p.b_bytes.size() / count;
     std::vector<int32_t> active;
-    for (int e = 0; e < count; ++e) {
+    for (std::size_t e = 0; e < count; ++e) {
         if (!is_lora_payload_all_zero(p.a_bytes.data() + e * a, a, p.a_type) &&
-            !is_lora_payload_all_zero(p.b_bytes.data() + e * b, b, p.b_type)) active.push_back(e);
+            !is_lora_payload_all_zero(p.b_bytes.data() + e * b, b, p.b_type)) active.push_back(static_cast<int32_t>(e));
     }
     return active;
 }
