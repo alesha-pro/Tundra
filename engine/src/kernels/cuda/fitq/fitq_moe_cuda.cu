@@ -124,6 +124,25 @@ __device__ __forceinline__ void warp_fwht128_r4(
     warp_fwht128_r4_scaled(v0, v1, v2, v3, lane, rot, 1.0f);
 }
 
+__device__ __forceinline__ void apply_output_mask4(
+    float& v0, float& v1, float& v2, float& v3,
+    const uint32_t* __restrict__ mask, uint32_t gc) {
+    if (mask != nullptr) {
+        const uint32_t mw = __ldg(mask + (gc >> 5));
+        const uint32_t m4 = (mw >> (gc & 31u)) & 15u;
+        if ((m4 & 1u) == 0u) v0 = 0.0f;
+        if ((m4 & 2u) == 0u) v1 = 0.0f;
+        if ((m4 & 4u) == 0u) v2 = 0.0f;
+        if ((m4 & 8u) == 0u) v3 = 0.0f;
+    }
+}
+
+__device__ __forceinline__ float fitq_clamped_relu2_f32(float x, float clamp_scale, float inv_clamp) {
+    if (x <= 0.0f) return 0.0f;
+    const float c = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(x * inv_clamp)) : x;
+    return (c > 0.0f) ? (c * c) : 0.0f;
+}
+
 // ---- GPU-side expert deduplication / prefill tile-work planner ----
 struct FitqMoEPlanView {
     int32_t* n_work;
@@ -767,6 +786,9 @@ fitq_moe_mid_epilogue_kernel(
     uint32_t a8_blk,
     uint32_t n_blocks,
     int interleaved,
+    int is_relu2,
+    float clamp_scale,
+    float inv_clamp,
     const float* __restrict__ mid_in,
     int8_t* __restrict__ act_q_out,
     float* __restrict__ act_scale_out,
@@ -779,13 +801,14 @@ fitq_moe_mid_epilogue_kernel(
     const int32_t eid = expert_ids[orig_slot];
     if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts) return;
 
-    const float* row_in = mid_in + static_cast<size_t>(slot) * static_cast<size_t>(2u * inter_dim);
+    const uint32_t gu_out_dim = is_relu2 ? inter_dim : (2u * inter_dim);
+    const float* row_in = mid_in + static_cast<size_t>(slot) * static_cast<size_t>(gu_out_dim);
     // Register-only 1-warp-per-128-block FWHT fast path eliminates 7 shared-memory barriers on gate_up unrotation!
-    if (gu_experts != nullptr && gu_experts[eid].rot_out == 128u && ((2u * inter_dim) % 128u) == 0u) {
+    if (gu_experts != nullptr && gu_experts[eid].rot_out == 128u && (gu_out_dim % 128u) == 0u) {
         const FitqDeviceExpertDesc& gu = gu_experts[eid];
         const uint32_t warp = threadIdx.x >> 5;
         const uint32_t lane = threadIdx.x & 31u;
-        const uint32_t n_gu_blks = (2u * inter_dim) >> 7;
+        const uint32_t n_gu_blks = gu_out_dim >> 7;
         for (uint32_t b = warp; b < n_gu_blks; b += 8u) {
             const uint32_t base = b * 128u + lane * 4u;
             const float4 vf = *reinterpret_cast<const float4*>(row_in + base);
@@ -799,28 +822,52 @@ fitq_moe_mid_epilogue_kernel(
                 if ((sw >> (sh + 2u)) & 1u) v2 = -v2;
                 if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
             }
+            apply_output_mask4(v0, v1, v2, v3, gu.d_output_mask, base);
             smem[base + 0u] = v0; smem[base + 1u] = v1; smem[base + 2u] = v2; smem[base + 3u] = v3;
         }
         __syncthreads();
     } else {
-        for (uint32_t i = threadIdx.x; i < 2u * inter_dim; i += blockDim.x) smem[i] = row_in[i];
+        for (uint32_t i = threadIdx.x; i < gu_out_dim; i += blockDim.x) smem[i] = row_in[i];
         __syncthreads();
 
         if (gu_experts != nullptr) {
             const FitqDeviceExpertDesc& gu = gu_experts[eid];
-            if (gu.rot_out > 1u) smem_fwht_range(smem, 2u * inter_dim, gu.rot_out, gu.d_sign_out, 0u, false);
+            if (gu.rot_out > 1u) smem_fwht_range(smem, gu_out_dim, gu.rot_out, gu.d_sign_out, 0u, false);
+            if (gu.d_output_mask != nullptr) {
+                for (uint32_t i = threadIdx.x; i < gu_out_dim; i += blockDim.x) {
+                    if (((gu.d_output_mask[i >> 5] >> (i & 31u)) & 1u) == 0u) smem[i] = 0.0f;
+                }
+                __syncthreads();
+            }
         } else if (gate_experts != nullptr && up_experts != nullptr) {
             const FitqDeviceExpertDesc& ge = gate_experts[eid];
             const FitqDeviceExpertDesc& ue = up_experts[eid];
             if (ge.rot_out > 1u) smem_fwht_range(smem, inter_dim, ge.rot_out, ge.d_sign_out, 0u, false);
             if (ue.rot_out > 1u) smem_fwht_range(smem + inter_dim, inter_dim, ue.rot_out, ue.d_sign_out, 0u, false);
+            if (ge.d_output_mask != nullptr || ue.d_output_mask != nullptr) {
+                for (uint32_t i = threadIdx.x; i < inter_dim; i += blockDim.x) {
+                    if (ge.d_output_mask != nullptr && (((ge.d_output_mask[i >> 5] >> (i & 31u)) & 1u) == 0u)) {
+                        smem[i] = 0.0f;
+                    }
+                    if (ue.d_output_mask != nullptr && (((ue.d_output_mask[i >> 5] >> (i & 31u)) & 1u) == 0u)) {
+                        smem[inter_dim + i] = 0.0f;
+                    }
+                }
+                __syncthreads();
+            }
         }
     }
 
     const FitqDeviceExpertDesc& dn = down_experts[eid];
     const uint32_t dn_rot = dn.rot_in;
     const uint32_t* dn_signs = dn.d_sign_in;
-    if (interleaved) {
+    if (is_relu2) {
+        for (uint32_t i = threadIdx.x; i < inter_dim; i += blockDim.x) {
+            float v = fitq_clamped_relu2_f32(smem[i], clamp_scale, inv_clamp);
+            if (dn_rot > 1u && dn_signs != nullptr && ((dn_signs[i >> 5] >> (i & 31u)) & 1u)) v = -v;
+            smem[i] = v;
+        }
+    } else if (interleaved) {
         for (uint32_t i = threadIdx.x; i < inter_dim; i += blockDim.x) {
             const float g = smem[2u * i];
             const float u = smem[2u * i + 1u];
@@ -1169,6 +1216,7 @@ fitq_moe_m1_down_epilogue_kernel(
                 if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
             }
         }
+        apply_output_mask4(v0, v1, v2, v3, ex.d_output_mask, col0 + l4);
         float* dst = y_out + static_cast<size_t>(slot) * hidden_dim + col0 + l4;
         *reinterpret_cast<float4*>(dst) = make_float4(wt * v0, wt * v1, wt * v2, wt * v3);
     }
@@ -1264,6 +1312,7 @@ fitq_moe_dedup_down_epilogue_kernel(
                     if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
                 }
             }
+            apply_output_mask4(v0, v1, v2, v3, ex.d_output_mask, col0 + l4);
             float* dst = y_out + static_cast<size_t>(slot) * hidden_dim + col0 + l4;
             *reinterpret_cast<float4*>(dst) = make_float4(wt * v0, wt * v1, wt * v2, wt * v3);
         }
@@ -2052,6 +2101,7 @@ fitq_moe_tc_prefill_4w_k128_kernel(
                 const float wt = S.wt[pass_base + r];
                 warp_fwht128_r4_scaled(v0, v1, v2, v3, lane, ex_ep.rot_out, wt);
                 if (ex_ep.rot_out > 1u) apply_sign_out();
+                apply_output_mask4(v0, v1, v2, v3, ex_ep.d_output_mask, col0 + l4);
                 *reinterpret_cast<float4*>(&S.u.ep[r][l4]) = make_float4(v0, v1, v2, v3);
                 __syncwarp();
                 const uint32_t tok = S.out_idx[pass_base + r];
@@ -2065,6 +2115,7 @@ fitq_moe_tc_prefill_4w_k128_kernel(
                     warp_fwht128_r4(v0, v1, v2, v3, lane, ex_ep.rot_out);
                     apply_sign_out();
                 }
+                apply_output_mask4(v0, v1, v2, v3, ex_ep.d_output_mask, col0 + l4);
                 const uint32_t out_row = S.out_idx[pass_base + r];
                 *reinterpret_cast<float4*>(
                     static_cast<float*>(y_out) + static_cast<size_t>(out_row) * y_stride + y_col_offset + col0 + l4) =
@@ -2292,7 +2343,8 @@ fitq_moe_mid_unrot128_kernel(
     }
 
     auto apply_rot_sign = [&](float& x0, float& x1, float& x2, float& x3,
-                              uint32_t rot, const uint32_t* sign_out, uint32_t gc) {
+                              uint32_t rot, const uint32_t* sign_out,
+                              const uint32_t* output_mask, uint32_t gc) {
         if (rot > 1u) {
             warp_fwht128_r4(x0, x1, x2, x3, lane, rot);
             if (sign_out != nullptr) {
@@ -2304,17 +2356,18 @@ fitq_moe_mid_unrot128_kernel(
                 if ((sw >> (sh + 3u)) & 1u) x3 = -x3;
             }
         }
+        apply_output_mask4(x0, x1, x2, x3, output_mask, gc);
     };
 
     if (gu_experts != nullptr) {
         const FitqDeviceExpertDesc& gu = gu_experts[eid];
-        apply_rot_sign(a0, a1, a2, a3, gu.rot_out, gu.d_sign_out, col_a);
-        apply_rot_sign(b0, b1, b2, b3, gu.rot_out, gu.d_sign_out, col_b);
+        apply_rot_sign(a0, a1, a2, a3, gu.rot_out, gu.d_sign_out, gu.d_output_mask, col_a);
+        apply_rot_sign(b0, b1, b2, b3, gu.rot_out, gu.d_sign_out, gu.d_output_mask, col_b);
     } else if (gate_experts != nullptr && up_experts != nullptr) {
         const FitqDeviceExpertDesc& ge = gate_experts[eid];
         const FitqDeviceExpertDesc& ue = up_experts[eid];
-        apply_rot_sign(a0, a1, a2, a3, ge.rot_out, ge.d_sign_out, b * 128u + lane * 4u);
-        apply_rot_sign(b0, b1, b2, b3, ue.rot_out, ue.d_sign_out, b * 128u + lane * 4u);
+        apply_rot_sign(a0, a1, a2, a3, ge.rot_out, ge.d_sign_out, ge.d_output_mask, b * 128u + lane * 4u);
+        apply_rot_sign(b0, b1, b2, b3, ue.rot_out, ue.d_sign_out, ue.d_output_mask, b * 128u + lane * 4u);
     }
 
     auto silu_mul = [](float g, float u) -> float {
@@ -2348,6 +2401,112 @@ fitq_moe_mid_unrot128_kernel(
     }
 
     const uint32_t col0 = b * 128u + lane * 4u;
+    const FitqDeviceExpertDesc& dn = down_experts[eid];
+    if (dn.rot_in > 1u) {
+        if (dn.d_sign_in != nullptr) {
+            const uint32_t sw = __ldg(dn.d_sign_in + (col0 >> 5));
+            const uint32_t sh = col0 & 31u;
+            if ((sw >> (sh + 0u)) & 1u) v0 = -v0;
+            if ((sw >> (sh + 1u)) & 1u) v1 = -v1;
+            if ((sw >> (sh + 2u)) & 1u) v2 = -v2;
+            if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
+        }
+        warp_fwht128_r4(v0, v1, v2, v3, lane, dn.rot_in);
+    }
+
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    #pragma unroll
+    for (int xb = 16; xb >= 1; xb >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, xb));
+    if (amax < 1e-8f) amax = 1e-8f;
+    const float s_inv = 127.0f / amax;
+    auto qclamp = [s_inv](float x) -> int32_t {
+        float r = rintf(x * s_inv);
+        if (r < -127.0f) r = -127.0f;
+        if (r > 127.0f) r = 127.0f;
+        return static_cast<int32_t>(r);
+    };
+    const int32_t q0 = qclamp(v0), q1 = qclamp(v1), q2 = qclamp(v2), q3 = qclamp(v3);
+    const uint32_t packed =
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    *reinterpret_cast<uint32_t*>(act_q_out + static_cast<size_t>(slot) * inter_dim + col0) = packed;
+    int32_t s = q0 + q1 + q2 + q3;
+    #pragma unroll
+    for (int xb = 16; xb >= 1; xb >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, xb);
+    if (lane == 0u) {
+        act_scale_out[static_cast<size_t>(slot) * n_blocks + b] = amax / 127.0f;
+        act_sum_out[static_cast<size_t>(slot) * n_blocks + b] = s;
+    }
+}
+
+// ---- Zero-smem 1-warp-per-128-block mid epilogue for Relu2 MoE ----
+// Fused w1 rot_out<=128 FWHT + sign_out + output_mask + (clamped) ReLU^2 + down rot_in + block-128 A8.
+template <bool IS_F16>
+__global__ void __launch_bounds__(128, 4)
+fitq_moe_mid_relu2_unrot128_kernel(
+    const FitqDeviceExpertDesc* __restrict__ w1_experts,
+    const FitqDeviceExpertDesc* __restrict__ down_experts,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ sorted_slot,
+    uint32_t n_experts,
+    uint32_t slots,
+    uint32_t inter_dim,
+    float clamp_scale,
+    float inv_clamp,
+    const void* __restrict__ mid_in,
+    int8_t* __restrict__ act_q_out,
+    float* __restrict__ act_scale_out,
+    int32_t* __restrict__ act_sum_out) {
+    const uint32_t n_blocks = inter_dim >> 7;
+    const uint32_t warps_per_cta = blockDim.x >> 5;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t gblk = blockIdx.x * warps_per_cta + warp;
+    if (gblk >= slots * n_blocks) return;
+
+    const uint32_t slot = gblk / n_blocks;
+    const uint32_t b = gblk - slot * n_blocks;
+    const uint32_t orig_slot = (sorted_slot != nullptr) ? static_cast<uint32_t>(sorted_slot[slot]) : slot;
+    const int32_t eid = expert_ids[orig_slot];
+    if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts) return;
+
+    const uint32_t col0 = b * 128u + lane * 4u;
+    float v0, v1, v2, v3;
+    if constexpr (IS_F16) {
+        const __half* row_in = static_cast<const __half*>(mid_in) + static_cast<size_t>(slot) * inter_dim;
+        const uint2 raw = *reinterpret_cast<const uint2*>(row_in + col0);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        v0 = f0.x; v1 = f0.y; v2 = f1.x; v3 = f1.y;
+    } else {
+        const float* row_in = static_cast<const float*>(mid_in) + static_cast<size_t>(slot) * inter_dim;
+        const float4 f = *reinterpret_cast<const float4*>(row_in + col0);
+        v0 = f.x; v1 = f.y; v2 = f.z; v3 = f.w;
+    }
+
+    if (w1_experts != nullptr) {
+        const FitqDeviceExpertDesc& w1 = w1_experts[eid];
+        if (w1.rot_out > 1u) {
+            warp_fwht128_r4(v0, v1, v2, v3, lane, w1.rot_out);
+            if (w1.d_sign_out != nullptr) {
+                const uint32_t sw = __ldg(w1.d_sign_out + (col0 >> 5));
+                const uint32_t sh = col0 & 31u;
+                if ((sw >> (sh + 0u)) & 1u) v0 = -v0;
+                if ((sw >> (sh + 1u)) & 1u) v1 = -v1;
+                if ((sw >> (sh + 2u)) & 1u) v2 = -v2;
+                if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
+            }
+        }
+        apply_output_mask4(v0, v1, v2, v3, w1.d_output_mask, col0);
+    }
+
+    v0 = fitq_clamped_relu2_f32(v0, clamp_scale, inv_clamp);
+    v1 = fitq_clamped_relu2_f32(v1, clamp_scale, inv_clamp);
+    v2 = fitq_clamped_relu2_f32(v2, clamp_scale, inv_clamp);
+    v3 = fitq_clamped_relu2_f32(v3, clamp_scale, inv_clamp);
+
     const FitqDeviceExpertDesc& dn = down_experts[eid];
     if (dn.rot_in > 1u) {
         if (dn.d_sign_in != nullptr) {
@@ -2752,6 +2911,7 @@ fitq_moe_m1_down_sc0_kernel(
             if ((sg >> (sh + 2u)) & 1u) v2 = -v2;
             if ((sg >> (sh + 3u)) & 1u) v3 = -v3;
         }
+        apply_output_mask4(v0, v1, v2, v3, ex.d_output_mask, col0 + l4);
         float* dst = y_out + (static_cast<size_t>(ks) * top_k + slot) * hidden_dim + col0 + l4;
         *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
     }
@@ -2818,6 +2978,7 @@ fitq_moe_dedup_down_sc0_kernel(
             if ((sg >> (sh + 2u)) & 1u) v2 = -v2;
             if ((sg >> (sh + 3u)) & 1u) v3 = -v3;
         }
+        apply_output_mask4(v0, v1, v2, v3, ex.d_output_mask, col0 + l4);
         float* dst = y_out + static_cast<size_t>(slot) * hidden_dim + col0 + l4;
         *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
     };
@@ -2899,6 +3060,7 @@ fitq_moe_unrot128_reduce_f16_kernel(
             if ((sw >> (sh + 2u)) & 1u) v2 = -v2;
             if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
         }
+        apply_output_mask4(v0, v1, v2, v3, dn.d_output_mask, col0);
         s0 += v0; s1 += v1; s2 += v2; s3 += v3;
     }
 
@@ -3087,6 +3249,7 @@ fitq_moe_unrot128_reduce_kernel(
                 if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
             }
         }
+        apply_output_mask4(v0, v1, v2, v3, ex.d_output_mask, col0 + l4);
         a0 += wt * v0; a1 += wt * v1; a2 += wt * v2; a3 += wt * v3;
     }
 
@@ -3120,6 +3283,20 @@ fitq_moe_swiglu_kernel(
 }
 
 __global__ void __launch_bounds__(256, 2)
+fitq_moe_relu2_kernel(
+    const float* __restrict__ mid,
+    float* __restrict__ act,
+    uint32_t slots,
+    uint32_t inter_dim,
+    float clamp_scale,
+    float inv_clamp) {
+    const size_t total = static_cast<size_t>(slots) * static_cast<size_t>(inter_dim);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    act[idx] = fitq_clamped_relu2_f32(mid[idx], clamp_scale, inv_clamp);
+}
+
+__global__ void __launch_bounds__(256, 2)
 fitq_moe_unrotate_slots_kernel(
     const FitqDeviceExpertDesc* __restrict__ experts,
     const int32_t* __restrict__ expert_ids,
@@ -3141,13 +3318,23 @@ fitq_moe_unrotate_slots_kernel(
 
     const FitqDeviceExpertDesc& ex = experts[eid];
     const uint32_t rot_out = ex.rot_out;
-    if (rot_out <= 1u || rot_out > tile_w) return;
+    const bool has_mask = (ex.d_output_mask != nullptr);
+    if ((rot_out <= 1u && !has_mask) || rot_out > tile_w) return;
 
     float* row = buf + static_cast<size_t>(slot) * static_cast<size_t>(stride) + col_offset + col0;
     for (uint32_t i = threadIdx.x; i < tile_w; i += blockDim.x) smem[i] = row[i];
     __syncthreads();
 
-    smem_fwht_range(smem, tile_w, rot_out, ex.d_sign_out, col0, false);
+    if (rot_out > 1u) {
+        smem_fwht_range(smem, tile_w, rot_out, ex.d_sign_out, col0, false);
+    }
+    if (has_mask) {
+        for (uint32_t i = threadIdx.x; i < tile_w; i += blockDim.x) {
+            const uint32_t gi = col0 + i;
+            if (((ex.d_output_mask[gi >> 5] >> (gi & 31u)) & 1u) == 0u) smem[i] = 0.0f;
+        }
+        __syncthreads();
+    }
 
     for (uint32_t i = threadIdx.x; i < tile_w; i += blockDim.x) row[i] = smem[i];
 }
@@ -3385,7 +3572,13 @@ static bool fitq_moe_forward_chunk_f32(
     const uint32_t gu_nblk = layer.hidden_dim / gu_blk;
     const uint32_t dn_nblk = layer.inter_dim / dn_blk;
 
+    const bool is_relu2 = (layer.activation == FitqMoeActivation::Relu2);
+    const uint32_t gu_out_dim = is_relu2 ? layer.inter_dim : (2u * layer.inter_dim);
+    const float relu2_clamp = (is_relu2 && layer.relu2_clamp_scale > 0.0f) ? layer.relu2_clamp_scale : 0.0f;
+    const float relu2_inv_clamp = (relu2_clamp > 0.0f) ? (1.0f / relu2_clamp) : 0.0f;
+
     uint32_t max_gu_rot_out = 1u;
+    bool any_gu_mask = false;
     bool all_gu_v4 = true;
     uint32_t gu_cm_mask = 0u, gate_cm_mask = 0u, up_cm_mask = 0u;
     uint32_t gu_cm_cnt[5] = {}, gate_cm_cnt[5] = {}, up_cm_cnt[5] = {};
@@ -3393,6 +3586,7 @@ static bool fitq_moe_forward_chunk_f32(
         all_gu_v4 = !layer.h_gate_up.empty();
         for (const auto& m : layer.h_gate_up) {
             if (m.rot_out > max_gu_rot_out) max_gu_rot_out = m.rot_out;
+            if (m.d_output_mask != nullptr) any_gu_mask = true;
             const uint8_t cu = static_cast<uint8_t>(m.code);
             if (!dev::is_precomputed_v4_code(cu)) all_gu_v4 = false;
             else { const int cm = fitq_v4_cmode(cu); gu_cm_mask |= (1u << cm); ++gu_cm_cnt[cm]; }
@@ -3401,12 +3595,14 @@ static bool fitq_moe_forward_chunk_f32(
         all_gu_v4 = !layer.h_gate.empty() && !layer.h_up.empty();
         for (const auto& m : layer.h_gate) {
             if (m.rot_out > max_gu_rot_out) max_gu_rot_out = m.rot_out;
+            if (m.d_output_mask != nullptr) any_gu_mask = true;
             const uint8_t cu = static_cast<uint8_t>(m.code);
             if (!dev::is_precomputed_v4_code(cu)) all_gu_v4 = false;
             else { const int cm = fitq_v4_cmode(cu); gate_cm_mask |= (1u << cm); ++gate_cm_cnt[cm]; }
         }
         for (const auto& m : layer.h_up) {
             if (m.rot_out > max_gu_rot_out) max_gu_rot_out = m.rot_out;
+            if (m.d_output_mask != nullptr) any_gu_mask = true;
             const uint8_t cu = static_cast<uint8_t>(m.code);
             if (!dev::is_precomputed_v4_code(cu)) all_gu_v4 = false;
             else { const int cm = fitq_v4_cmode(cu); up_cm_mask |= (1u << cm); ++up_cm_cnt[cm]; }
@@ -3414,6 +3610,7 @@ static bool fitq_moe_forward_chunk_f32(
     }
 
     uint32_t max_dn_rot_out = 1u;
+    bool any_dn_mask = false;
     bool all_dn_rot_in_gt1 = !layer.h_down.empty();
     bool all_dn_rot_in_le128 = !layer.h_down.empty();
     bool all_dn_v4 = !layer.h_down.empty();
@@ -3423,6 +3620,7 @@ static bool fitq_moe_forward_chunk_f32(
     for (size_t e = 0; e < layer.h_down.size(); ++e) {
         const auto& m = layer.h_down[e];
         if (m.rot_out > max_dn_rot_out) max_dn_rot_out = m.rot_out;
+        if (m.d_output_mask != nullptr) any_dn_mask = true;
         if (m.rot_in <= 1u) all_dn_rot_in_gt1 = false;
         if (m.rot_in > 128u) all_dn_rot_in_le128 = false;
         const uint8_t cu = static_cast<uint8_t>(m.code);
@@ -3464,11 +3662,11 @@ static bool fitq_moe_forward_chunk_f32(
         (s_cc_major >= 8 && M > 16u && can_fused_gu &&
          (layer.hidden_dim % 32u) == 0u && (layer.inter_dim % 32u) == 0u &&
          (gu_blk >= 32u && (gu_blk % 32u) == 0u) && (dn_blk >= 32u && (dn_blk % 32u) == 0u) &&
-         ((layer.fused_gate_up ? (2u * layer.inter_dim) : layer.inter_dim) % 32u) == 0u);
+         ((layer.fused_gate_up ? gu_out_dim : layer.inter_dim) % 32u) == 0u);
 
     // High-reuse 4-warp K=128 BN=128, BM=64 TC path (3 CTAs/SM, 1 barrier/128 cols, fused in-CTA rot_out<=128 epilogue):
-    // handles all V4 experts (Fq2p5..Fq6, T3p5..T6) with 0 spills and eliminates d_moe_out + unrot128_reduce completely!
-    // Layers containing rare non-V4 codes (Fq0p5..Fq2, Plain8, T2..T3) use the zero-spill bm64 fallback.
+    // handles all V4 experts (Fq2p5..Fq6) with 0 spills and eliminates d_moe_out + unrot128_reduce completely!
+    // Layers containing rare non-V4 codes (Fq0p5..Fq2, Plain8) use the zero-spill bm64 fallback.
     const bool use_tc_bn128 =
         (use_tc_prefill && can_fused_mid && can_fused_down && all_gu_v4 && all_dn_v4 &&
          (layer.hidden_dim % 128u) == 0u && (layer.inter_dim % 128u) == 0u &&
@@ -3479,13 +3677,14 @@ static bool fitq_moe_forward_chunk_f32(
 
     const bool use_det_decode_reduce = (!use_tc_prefill && can_fused_mid && can_fused_down);
     const bool alias_mid_to_out =
-        (use_tc_prefill && !use_tc_bn128 && can_fused_down && layer.hidden_dim >= 2u * layer.inter_dim);
+        (use_tc_prefill && !use_tc_bn128 && can_fused_down && layer.hidden_dim >= gu_out_dim);
     if (use_tc_bn128_f16) {
-        // Single aliased FP16 staging buffer holds both mid_f16 [slots, 2*I] and slot_out_f16 [slots, H].
-        const size_t f32_equiv_inter = std::max<size_t>(layer.inter_dim >> 1, layer.hidden_dim >> 2);
+        // Single aliased FP16 staging buffer holds both mid_f16 [slots, gu_out_dim] and slot_out_f16 [slots, H].
+        const size_t mid_f32_per_slot = std::max<size_t>(gu_out_dim >> 1, layer.hidden_dim >> 1);
+        const size_t f32_equiv_inter = (mid_f32_per_slot + 1u) >> 1;
         if (!ws.ensure_moe_tmp(M, top_k, f32_equiv_inter, 0u, err)) return false;
     } else if (use_tc_bn128) {
-        if (!ws.ensure_moe_tmp(M, top_k, layer.inter_dim, 0u, err)) return false;
+        if (!ws.ensure_moe_tmp(M, top_k, (gu_out_dim + 1u) >> 1, 0u, err)) return false;
     } else if (alias_mid_to_out) {
         if (!ws.ensure_moe_tmp(M, top_k, 0u, layer.hidden_dim, err)) return false;
     } else {
@@ -3603,12 +3802,12 @@ static bool fitq_moe_forward_chunk_f32(
                         return launch_4w_k128_mask<true, 3>(ws, cm_mask, cm_cnt, max_work, bucketed, stream, desc,
                             plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                             plan.sorted_slot, plan.sorted_tok, nullptr, N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off, err);
+                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off, err);
                     } else {
                         return launch_4w_k128_mask<true, 0>(ws, cm_mask, cm_cnt, max_work, bucketed, stream, desc,
                             plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                             plan.sorted_slot, plan.sorted_tok, nullptr, N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off, err);
+                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off, err);
                     }
                 } else {
                     const dim3 grid(max_work, (N_out + 31u) / 32u);
@@ -3617,19 +3816,19 @@ static bool fitq_moe_forward_chunk_f32(
                             desc, plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                             plan.sorted_slot, plan.sorted_tok,
                             N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off);
+                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off);
                     } else {
                         fitq_moe_tc_prefill_bm64_kernel<true, false><<<grid, 128, 0, stream>>>(
                             desc, plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                             plan.sorted_slot, plan.sorted_tok,
                             N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off);
+                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off);
                     }
                     return true;
                 }
             };
             if (layer.fused_gate_up) {
-                if (!launch_tc_gu(layer.d_gate_up, 2u * layer.inter_dim, 0u, gu_cm_mask, gu_cm_cnt)) return false;
+                if (!launch_tc_gu(layer.d_gate_up, gu_out_dim, 0u, gu_cm_mask, gu_cm_cnt)) return false;
             } else {
                 if (!launch_tc_gu(layer.d_gate, layer.inter_dim, 0u, gate_cm_mask, gate_cm_cnt)) return false;
                 if (!launch_tc_gu(layer.d_up, layer.inter_dim, layer.inter_dim, up_cm_mask, up_cm_cnt)) return false;
@@ -3645,7 +3844,7 @@ static bool fitq_moe_forward_chunk_f32(
                     fitq_moe_m1_gu_sc0_kernel<<<grid, 128, 0, stream>>>(
                         desc, d_expert_ids, layer.n_experts, top_k,
                         N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off);
+                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off);
                 }
                 if (need_gen) {
                     const dim3 grid(top_k, (nt + 1u) >> 1);
@@ -3653,16 +3852,16 @@ static bool fitq_moe_forward_chunk_f32(
                         fitq_moe_m1_gate_up_kernel<true><<<grid, 64, 0, stream>>>(
                             desc, d_expert_ids, layer.n_experts, top_k,
                             N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off, has_sc0 ? 1 : 0);
+                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off, has_sc0 ? 1 : 0);
                     } else {
                         fitq_moe_m1_gate_up_kernel<false><<<grid, 64, 0, stream>>>(
                             desc, d_expert_ids, layer.n_experts, top_k,
                             N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off, 0);
+                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off, 0);
                     }
                 }
             };
-            if (layer.fused_gate_up) launch_m1_gu(layer.d_gate_up, 2u * layer.inter_dim, 0u, gu_cm_mask);
+            if (layer.fused_gate_up) launch_m1_gu(layer.d_gate_up, gu_out_dim, 0u, gu_cm_mask);
             else { launch_m1_gu(layer.d_gate, layer.inter_dim, 0u, gate_cm_mask); launch_m1_gu(layer.d_up, layer.inter_dim, layer.inter_dim, up_cm_mask); }
             if (!cuda_check(cudaGetLastError(), "fitq_moe_m1_gate_up_kernel", err)) return false;
         } else {
@@ -3676,7 +3875,7 @@ static bool fitq_moe_forward_chunk_f32(
                         desc, plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                         plan.sorted_slot, plan.sorted_tok,
                         N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off);
+                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off);
                 }
                 if (need_gen) {
                     const dim3 grid(max_work, (nt + 1u) >> 1);
@@ -3685,17 +3884,17 @@ static bool fitq_moe_forward_chunk_f32(
                             desc, plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                             plan.sorted_slot, plan.sorted_tok,
                             N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off, has_sc0 ? 1 : 0);
+                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off, has_sc0 ? 1 : 0);
                     } else {
                         fitq_moe_dedup_gate_up_kernel<false><<<grid, 64, 0, stream>>>(
                             desc, plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                             plan.sorted_slot, plan.sorted_tok,
                             N_out, layer.hidden_dim, gu_blk, gu_nblk,
-                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, 2u * layer.inter_dim, col_off, 0);
+                            ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_mid_buf, gu_out_dim, col_off, 0);
                     }
                 }
             };
-            if (layer.fused_gate_up) launch_dedup_gu(layer.d_gate_up, 2u * layer.inter_dim, 0u, gu_cm_mask);
+            if (layer.fused_gate_up) launch_dedup_gu(layer.d_gate_up, gu_out_dim, 0u, gu_cm_mask);
             else { launch_dedup_gu(layer.d_gate, layer.inter_dim, 0u, gate_cm_mask); launch_dedup_gu(layer.d_up, layer.inter_dim, layer.inter_dim, up_cm_mask); }
             if (!cuda_check(cudaGetLastError(), "fitq_moe_dedup_gate_up_kernel", err)) return false;
         }
@@ -3711,7 +3910,7 @@ static bool fitq_moe_forward_chunk_f32(
             const int32_t eid = h_ids[s];
             if (eid < 0 || static_cast<uint32_t>(eid) >= layer.n_experts) continue;
             const float* xm = d_x_in + static_cast<size_t>(m) * layer.hidden_dim;
-            float* ym = d_mid_buf + static_cast<size_t>(s) * (2u * layer.inter_dim);
+            float* ym = d_mid_buf + static_cast<size_t>(s) * gu_out_dim;
             if (layer.fused_gate_up) {
                 if (!fitq_linear_forward_f32(layer.h_gate_up[eid], ws, xm, ym, 1u, false, false, stream, err)) return false;
             } else {
@@ -3720,57 +3919,71 @@ static bool fitq_moe_forward_chunk_f32(
             }
         }
         max_gu_rot_out = 1u;
+        any_gu_mask = false;
     }
 
     // 2. Mid-epilogue + 3. down_proj + 4. weighted reduction
     if (can_fused_mid && can_fused_down) {
-        const bool is_interleaved = (layer.fused_gate_up && layer.interleaved_gate_up);
+        const bool is_interleaved = (!is_relu2 && layer.fused_gate_up && layer.interleaved_gate_up);
         const bool can_reg_mid128 =
             (dn_blk == 128u && all_dn_rot_in_le128 && max_gu_rot_out <= 128u && (layer.inter_dim % 128u) == 0u);
+        const bool gu_epilogue_pending = can_fused_gu && (!use_tc_bn128 || use_tc_bn128_f16);
+        const FitqDeviceExpertDesc* gu_p = (gu_epilogue_pending && layer.fused_gate_up) ? layer.d_gate_up : nullptr;
+        const FitqDeviceExpertDesc* g_p  = (gu_epilogue_pending && !layer.fused_gate_up) ? layer.d_gate : nullptr;
+        const FitqDeviceExpertDesc* u_p  = (gu_epilogue_pending && !layer.fused_gate_up) ? layer.d_up : nullptr;
         if (use_tc_bn128_f16) {
             const uint32_t total_warps = slots * (layer.inter_dim >> 7);
             const uint32_t grid_m = (total_warps + 3u) >> 2;
-            const FitqDeviceExpertDesc* gu_p = layer.fused_gate_up ? layer.d_gate_up : nullptr;
-            const FitqDeviceExpertDesc* g_p  = layer.fused_gate_up ? nullptr : layer.d_gate;
-            const FitqDeviceExpertDesc* u_p  = layer.fused_gate_up ? nullptr : layer.d_up;
-            if (is_interleaved) {
-                fitq_moe_mid_unrot128_kernel<true, true><<<grid_m, 128, 0, stream>>>(
-                    gu_p, g_p, u_p, layer.d_down, d_expert_ids, plan.sorted_slot, layer.n_experts, slots,
-                    layer.inter_dim, d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+            if (is_relu2) {
+                fitq_moe_mid_relu2_unrot128_kernel<true><<<grid_m, 128, 0, stream>>>(
+                    gu_p, layer.d_down, d_expert_ids, plan.sorted_slot, layer.n_experts, slots,
+                    layer.inter_dim, relu2_clamp, relu2_inv_clamp, d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+                if (!cuda_check(cudaGetLastError(), "fitq_moe_mid_relu2_unrot128_kernel (f16)", err)) return false;
             } else {
-                fitq_moe_mid_unrot128_kernel<true, false><<<grid_m, 128, 0, stream>>>(
-                    gu_p, g_p, u_p, layer.d_down, d_expert_ids, plan.sorted_slot, layer.n_experts, slots,
-                    layer.inter_dim, d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+                if (is_interleaved) {
+                    fitq_moe_mid_unrot128_kernel<true, true><<<grid_m, 128, 0, stream>>>(
+                        gu_p, g_p, u_p, layer.d_down, d_expert_ids, plan.sorted_slot, layer.n_experts, slots,
+                        layer.inter_dim, d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+                } else {
+                    fitq_moe_mid_unrot128_kernel<true, false><<<grid_m, 128, 0, stream>>>(
+                        gu_p, g_p, u_p, layer.d_down, d_expert_ids, plan.sorted_slot, layer.n_experts, slots,
+                        layer.inter_dim, d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+                }
+                if (!cuda_check(cudaGetLastError(), "fitq_moe_mid_unrot128_kernel (f16)", err)) return false;
             }
-            if (!cuda_check(cudaGetLastError(), "fitq_moe_mid_unrot128_kernel (f16)", err)) return false;
         } else if (!use_tc_bn128 && can_reg_mid128) {
             const uint32_t total_warps = slots * (layer.inter_dim >> 7);
             // Small decode batches use 2 warps/CTA (64 threads -> up to 32 warps/SM on sm_86 without hitting CTA/SM cap).
             const uint32_t blk_m = (total_warps <= 256u) ? 64u : 128u;
             const uint32_t grid_m = (blk_m == 64u) ? ((total_warps + 1u) >> 1) : ((total_warps + 3u) >> 2);
-            const FitqDeviceExpertDesc* gu_p = layer.fused_gate_up ? layer.d_gate_up : nullptr;
-            const FitqDeviceExpertDesc* g_p  = layer.fused_gate_up ? nullptr : layer.d_gate;
-            const FitqDeviceExpertDesc* u_p  = layer.fused_gate_up ? nullptr : layer.d_up;
-            if (is_interleaved) {
-                fitq_moe_mid_unrot128_kernel<false, true><<<grid_m, blk_m, 0, stream>>>(
-                    gu_p, g_p, u_p, layer.d_down, d_expert_ids, tc_sorted_mid ? plan.sorted_slot : nullptr,
-                    layer.n_experts, slots, layer.inter_dim, d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+            if (is_relu2) {
+                fitq_moe_mid_relu2_unrot128_kernel<false><<<grid_m, blk_m, 0, stream>>>(
+                    gu_p, layer.d_down, d_expert_ids, tc_sorted_mid ? plan.sorted_slot : nullptr,
+                    layer.n_experts, slots, layer.inter_dim, relu2_clamp, relu2_inv_clamp,
+                    d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+                if (!cuda_check(cudaGetLastError(), "fitq_moe_mid_relu2_unrot128_kernel (f32)", err)) return false;
             } else {
-                fitq_moe_mid_unrot128_kernel<false, false><<<grid_m, blk_m, 0, stream>>>(
-                    gu_p, g_p, u_p, layer.d_down, d_expert_ids, tc_sorted_mid ? plan.sorted_slot : nullptr,
-                    layer.n_experts, slots, layer.inter_dim, d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+                if (is_interleaved) {
+                    fitq_moe_mid_unrot128_kernel<false, true><<<grid_m, blk_m, 0, stream>>>(
+                        gu_p, g_p, u_p, layer.d_down, d_expert_ids, tc_sorted_mid ? plan.sorted_slot : nullptr,
+                        layer.n_experts, slots, layer.inter_dim, d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+                } else {
+                    fitq_moe_mid_unrot128_kernel<false, false><<<grid_m, blk_m, 0, stream>>>(
+                        gu_p, g_p, u_p, layer.d_down, d_expert_ids, tc_sorted_mid ? plan.sorted_slot : nullptr,
+                        layer.n_experts, slots, layer.inter_dim, d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+                }
+                if (!cuda_check(cudaGetLastError(), "fitq_moe_mid_unrot128_kernel (f32)", err)) return false;
             }
-            if (!cuda_check(cudaGetLastError(), "fitq_moe_mid_unrot128_kernel (f32)", err)) return false;
         } else {
-            const size_t smem_b = static_cast<size_t>((is_interleaved ? 3u : 2u) * layer.inter_dim) * sizeof(float);
+            const size_t smem_b =
+                static_cast<size_t>(is_relu2 ? layer.inter_dim : ((is_interleaved ? 3u : 2u) * layer.inter_dim)) *
+                sizeof(float);
             fitq_moe_mid_epilogue_kernel<<<slots, 256, smem_b, stream>>>(
-                (!use_tc_bn128 && layer.fused_gate_up) ? layer.d_gate_up : nullptr,
-                (!use_tc_bn128 && !layer.fused_gate_up) ? layer.d_gate : nullptr,
-                (!use_tc_bn128 && !layer.fused_gate_up) ? layer.d_up : nullptr,
+                gu_p, g_p, u_p,
                 layer.d_down,
                 d_expert_ids, tc_sorted_mid ? plan.sorted_slot : nullptr,
                 layer.n_experts, slots, layer.inter_dim, dn_blk, dn_nblk,
-                is_interleaved ? 1 : 0,
+                is_interleaved ? 1 : 0, is_relu2 ? 1 : 0, relu2_clamp, relu2_inv_clamp,
                 d_mid_buf, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
             if (!cuda_check(cudaGetLastError(), "fitq_moe_mid_epilogue_kernel", err)) return false;
         }
@@ -3932,15 +4145,15 @@ static bool fitq_moe_forward_chunk_f32(
 
     // Generic fallback path (rot_in == 1, rot_out > 128, inter_dim > 4096, hidden_dim % 128 != 0).
     if (!ws.ensure_moe_tmp(M, top_k, layer.inter_dim, layer.hidden_dim, err)) return false;
-    if (can_fused_gu && max_gu_rot_out > 1u) {
-        const uint32_t tile_w = max_gu_rot_out;
+    if (can_fused_gu && (max_gu_rot_out > 1u || any_gu_mask)) {
+        const uint32_t tile_w = std::max<uint32_t>(max_gu_rot_out, 16u);
         const uint32_t blk = std::min<uint32_t>(256u, std::max<uint32_t>(32u, tile_w >> 1));
         const size_t smem_b = static_cast<size_t>(tile_w) * sizeof(float);
         if (layer.fused_gate_up) {
-            const dim3 ugrid(slots, (2u * layer.inter_dim) / tile_w);
+            const dim3 ugrid(slots, gu_out_dim / tile_w);
             fitq_moe_unrotate_slots_kernel<<<ugrid, blk, smem_b, stream>>>(
                 layer.d_gate_up, d_expert_ids, layer.n_experts, slots,
-                2u * layer.inter_dim, 2u * layer.inter_dim, 0u, tile_w, d_mid_buf);
+                gu_out_dim, gu_out_dim, 0u, tile_w, d_mid_buf);
         } else {
             const dim3 ugrid(slots, layer.inter_dim / tile_w);
             fitq_moe_unrotate_slots_kernel<<<ugrid, blk, smem_b, stream>>>(
@@ -3955,13 +4168,19 @@ static bool fitq_moe_forward_chunk_f32(
 
     {
         const size_t total = static_cast<size_t>(slots) * layer.inter_dim;
-        fitq_moe_swiglu_kernel<<<static_cast<uint32_t>((total + 255u) / 256u), 256, 0, stream>>>(
-            d_mid_buf, ws.d_moe_act, slots, layer.inter_dim,
-            (layer.fused_gate_up && layer.interleaved_gate_up) ? 1 : 0);
-        if (!cuda_check(cudaGetLastError(), "fitq_moe_swiglu_kernel", err)) return false;
+        if (is_relu2) {
+            fitq_moe_relu2_kernel<<<static_cast<uint32_t>((total + 255u) / 256u), 256, 0, stream>>>(
+                d_mid_buf, ws.d_moe_act, slots, layer.inter_dim, relu2_clamp, relu2_inv_clamp);
+            if (!cuda_check(cudaGetLastError(), "fitq_moe_relu2_kernel", err)) return false;
+        } else {
+            fitq_moe_swiglu_kernel<<<static_cast<uint32_t>((total + 255u) / 256u), 256, 0, stream>>>(
+                d_mid_buf, ws.d_moe_act, slots, layer.inter_dim,
+                (layer.fused_gate_up && layer.interleaved_gate_up) ? 1 : 0);
+            if (!cuda_check(cudaGetLastError(), "fitq_moe_swiglu_kernel", err)) return false;
+        }
     }
 
-    if (layer.d_down != nullptr && !all_dn_rot_in_gt1 && max_dn_rot_out <= 1u) {
+    if (layer.d_down != nullptr && !all_dn_rot_in_gt1 && max_dn_rot_out <= 1u && !any_dn_mask) {
         const uint32_t nt = layer.hidden_dim >> 4;
         const dim3 dgrid(slots, (nt + 1u) >> 1);
         fitq_moe_fallback_down_kernel<<<dgrid, 64, 0, stream>>>(
@@ -4023,12 +4242,28 @@ bool fitq_moe_forward_f32(
         err = "fitq_moe_forward_f32: invalid layer or null buffer";
         return false;
     }
-    // Prefer 4096-token chunks when workspace already holds it or free VRAM fits the 128 MiB staging buffer
-    // (avoiding synchronous cudaMemGetInfo after layer 0).
+    const bool is_relu2 = (layer.activation == FitqMoeActivation::Relu2);
+    if (is_relu2 && !layer.fused_gate_up) {
+        err = "fitq_moe_forward_f32: Relu2 activation requires fused_gate_up=true";
+        return false;
+    }
+    const size_t gu_out_dim = is_relu2 ? static_cast<size_t>(layer.inter_dim) : (2u * static_cast<size_t>(layer.inter_dim));
+    // Keep default chunk scratch within ~192 MiB (preserving 2048/4096 for smaller inter_dim while preventing
+    // large inter_dim x top_k prefill scratch spikes on tight-VRAM GPUs).
+    const size_t bytes_per_tok = static_cast<size_t>(top_k) *
+        (std::max<size_t>(gu_out_dim, layer.hidden_dim) * 2u + layer.inter_dim);
     uint32_t max_chunk = 2048u;
-    if (M > 2048u) {
+    if (bytes_per_tok > 0u) {
+        const size_t budget_toks = (192ull << 20) / bytes_per_tok;
+        if (budget_toks < max_chunk) {
+            max_chunk = std::max<uint32_t>(256u, static_cast<uint32_t>(budget_toks & ~63ull));
+        }
+    }
+    // Prefer 4096-token chunks when workspace already holds it or free VRAM fits the staging buffer
+    // (avoiding synchronous cudaMemGetInfo after layer 0).
+    if (M > 2048u && max_chunk == 2048u) {
         const size_t need_4k_elems = static_cast<size_t>(4096u) * top_k *
-                                     std::max<size_t>(layer.inter_dim, layer.hidden_dim >> 1);
+                                     std::max<size_t>(gu_out_dim >> 1, layer.hidden_dim >> 1);
         if (ws.moe_mid_cap() >= need_4k_elems || ws.moe_out_cap() >= need_4k_elems) {
             max_chunk = 4096u;
         } else {

@@ -30,7 +30,8 @@ fitq_fwht_blocks_f32_kernel(
     uint32_t len,
     uint32_t block_size,
     const uint32_t* __restrict__ signs,
-    int pre_sign) {
+    int pre_sign,
+    const uint32_t* __restrict__ output_mask) {
     extern __shared__ float smem[];
 
     const uint32_t blocks_per_row = len / block_size;
@@ -69,29 +70,102 @@ fitq_fwht_blocks_f32_kernel(
     const float inv_sqrt = rsqrtf(static_cast<float>(block_size));
     for (uint32_t i = threadIdx.x; i < block_size; i += blockDim.x) {
         float v = smem[i] * inv_sqrt;
+        const uint32_t col = col_base + i;
         if (!pre_sign && signs != nullptr) {
-            const uint32_t col = col_base + i;
             if ((signs[col >> 5] >> (col & 31u)) & 1u) v = -v;
+        }
+        if (output_mask != nullptr) {
+            if (((output_mask[col >> 5] >> (col & 31u)) & 1u) == 0u) v = 0.0f;
         }
         out[row_off + i] = v;
     }
 }
 
-// Sign-only copy/flip kernel for block_size == 1.
+// Register-only 1-warp-per-128-block output FWHT unrotation + sign_out + optional output_mask (0 smem, 0 CTA barriers).
+__global__ void __launch_bounds__(128, 8)
+fitq_unrot128_f32_kernel(
+    const float* __restrict__ in,
+    float* __restrict__ out,
+    uint32_t M,
+    uint32_t len,
+    uint32_t n_blocks,
+    const uint32_t* __restrict__ signs,
+    const uint32_t* __restrict__ output_mask) {
+    const uint32_t warp_in_blk = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t gblk = blockIdx.x * 4u + warp_in_blk;
+    if (gblk >= M * n_blocks) return;
+
+    const uint32_t row = gblk / n_blocks;
+    const uint32_t blk = gblk - row * n_blocks;
+    const uint32_t col_base = blk * 128u;
+    const uint32_t off = lane * 4u;
+    const size_t idx = static_cast<size_t>(row) * static_cast<size_t>(len) + col_base + off;
+
+    const float4 vf = *reinterpret_cast<const float4*>(in + idx);
+    float v0 = vf.x, v1 = vf.y, v2 = vf.z, v3 = vf.w;
+
+    {
+        const float a0 = v0 + v1, a1 = v0 - v1;
+        const float a2 = v2 + v3, a3 = v2 - v3;
+        v0 = a0 + a2; v2 = a0 - a2;
+        v1 = a1 + a3; v3 = a1 - a3;
+    }
+    #pragma unroll
+    for (int xb = 1; xb <= 16; xb <<= 1) {
+        const bool hi = (lane & static_cast<uint32_t>(xb)) != 0u;
+        const float o0 = __shfl_xor_sync(0xFFFFFFFFu, v0, xb);
+        const float o1 = __shfl_xor_sync(0xFFFFFFFFu, v1, xb);
+        const float o2 = __shfl_xor_sync(0xFFFFFFFFu, v2, xb);
+        const float o3 = __shfl_xor_sync(0xFFFFFFFFu, v3, xb);
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    v0 *= kInvSqrt128; v1 *= kInvSqrt128; v2 *= kInvSqrt128; v3 *= kInvSqrt128;
+
+    const uint32_t gc = col_base + off;
+    if (signs != nullptr) {
+        const uint32_t sw = signs[gc >> 5];
+        const uint32_t sh = gc & 31u;
+        if ((sw >> (sh + 0u)) & 1u) v0 = -v0;
+        if ((sw >> (sh + 1u)) & 1u) v1 = -v1;
+        if ((sw >> (sh + 2u)) & 1u) v2 = -v2;
+        if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
+    }
+    if (output_mask != nullptr) {
+        const uint32_t mw = output_mask[gc >> 5];
+        const uint32_t sh = gc & 31u;
+        if (((mw >> (sh + 0u)) & 1u) == 0u) v0 = 0.0f;
+        if (((mw >> (sh + 1u)) & 1u) == 0u) v1 = 0.0f;
+        if (((mw >> (sh + 2u)) & 1u) == 0u) v2 = 0.0f;
+        if (((mw >> (sh + 3u)) & 1u) == 0u) v3 = 0.0f;
+    }
+    *reinterpret_cast<float4*>(out + idx) = make_float4(v0, v1, v2, v3);
+}
+
+// Sign-only / mask-only copy/flip kernel for block_size == 1.
 __global__ void __launch_bounds__(256, 2)
 fitq_sign_only_f32_kernel(
     const float* __restrict__ in,
     float* __restrict__ out,
     uint32_t M,
     uint32_t len,
-    const uint32_t* __restrict__ signs) {
+    const uint32_t* __restrict__ signs,
+    const uint32_t* __restrict__ output_mask) {
     const size_t total = static_cast<size_t>(M) * static_cast<size_t>(len);
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     float v = in[idx];
+    const uint32_t col = static_cast<uint32_t>(idx % len);
     if (signs != nullptr) {
-        const uint32_t col = static_cast<uint32_t>(idx % len);
         if ((signs[col >> 5] >> (col & 31u)) & 1u) v = -v;
+    }
+    if (output_mask != nullptr) {
+        if (((output_mask[col >> 5] >> (col & 31u)) & 1u) == 0u) v = 0.0f;
     }
     out[idx] = v;
 }
@@ -413,6 +487,7 @@ static bool launch_fwht_f32(
     uint32_t block_size,
     const uint32_t* d_signs,
     bool pre_sign,
+    const uint32_t* d_output_mask,
     cudaStream_t stream,
     std::string& err) {
     if (M == 0 || len == 0 || !is_pow2_u32(block_size) || (len % block_size) != 0) {
@@ -420,12 +495,20 @@ static bool launch_fwht_f32(
         return false;
     }
     if (block_size == 1u) {
-        if (d_signs == nullptr && d_in == d_out) return true;
+        if (d_signs == nullptr && d_output_mask == nullptr && d_in == d_out) return true;
         const size_t total = static_cast<size_t>(M) * static_cast<size_t>(len);
         const uint32_t threads = 256u;
         const uint32_t grid = static_cast<uint32_t>((total + threads - 1u) / threads);
-        fitq_sign_only_f32_kernel<<<grid, threads, 0, stream>>>(d_in, d_out, M, len, d_signs);
+        fitq_sign_only_f32_kernel<<<grid, threads, 0, stream>>>(d_in, d_out, M, len, d_signs, d_output_mask);
         return cuda_check(cudaGetLastError(), "fitq_sign_only_f32_kernel", err);
+    }
+    if (!pre_sign && block_size == 128u && (len % 128u) == 0u) {
+        const uint32_t n_blocks = len >> 7;
+        const uint32_t total_blks = M * n_blocks;
+        const uint32_t grid = (total_blks + 3u) >> 2;
+        fitq_unrot128_f32_kernel<<<grid, 128, 0, stream>>>(
+            d_in, d_out, M, len, n_blocks, d_signs, d_output_mask);
+        return cuda_check(cudaGetLastError(), "fitq_unrot128_f32_kernel", err);
     }
     if (block_size > 8192u) {
         err = "fitq_fwht: block_size > 8192 not supported in single-pass shared memory";
@@ -436,7 +519,7 @@ static bool launch_fwht_f32(
     const uint32_t threads = std::min<uint32_t>(256u, std::max<uint32_t>(32u, block_size >> 1));
     const size_t smem_bytes = static_cast<size_t>(block_size) * sizeof(float);
     fitq_fwht_blocks_f32_kernel<<<grid, threads, smem_bytes, stream>>>(
-        d_in, d_out, len, block_size, d_signs, pre_sign ? 1 : 0);
+        d_in, d_out, len, block_size, d_signs, pre_sign ? 1 : 0, d_output_mask);
     return cuda_check(cudaGetLastError(), "fitq_fwht_blocks_f32_kernel", err);
 }
 
@@ -467,7 +550,7 @@ bool fitq_rotate_quantize_a8_f32(
             d_x_in, M, K, n_blocks, d_sign_in, d_x_q, d_x_scale, d_x_sum);
         return cuda_check(cudaGetLastError(), "fitq_fwht128_quantize_a8_f32_kernel", err);
     }
-    if (!launch_fwht_f32(d_x_in, d_x_rot_scratch, M, K, rot_in, d_sign_in, true, stream, err)) {
+    if (!launch_fwht_f32(d_x_in, d_x_rot_scratch, M, K, rot_in, d_sign_in, true, nullptr, stream, err)) {
         return false;
     }
     const uint32_t grid = M * n_blocks;
@@ -484,8 +567,9 @@ bool fitq_unrotate_f32(
     uint32_t rot_out,
     const uint32_t* d_sign_out,
     cudaStream_t stream,
-    std::string& err) {
-    return launch_fwht_f32(d_y_rot, d_y_out, M, N, rot_out, d_sign_out, false, stream, err);
+    std::string& err,
+    const uint32_t* d_output_mask) {
+    return launch_fwht_f32(d_y_rot, d_y_out, M, N, rot_out, d_sign_out, false, d_output_mask, stream, err);
 }
 
 }  // namespace strata::kernels::fitq

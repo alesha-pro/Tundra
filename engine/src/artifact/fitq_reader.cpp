@@ -389,9 +389,11 @@ void FitqArchive::close() {
     names_ = FitqNames{};
     model_ = FitqModelInfo{};
     drafter_ = FitqDrafterInfo{};
+    required_features_.clear();
     shards_.clear();
     source_files_.clear();
     tensors_.clear();
+    masked_stems_.clear();
     tensor_order_.clear();
     mapped_.clear();
 }
@@ -457,7 +459,8 @@ bool FitqArchive::open_v2(const std::string& manifest_file, const FitqOpenOption
     if (j_meta->get("sizes") != nullptr) { err = "meta.sizes: forbidden in FITQ 2.0 manifest"; return false; }
     if (j_meta->get("stats") != nullptr) { err = "meta.stats: forbidden in FITQ 2.0 manifest"; return false; }
 
-    // Hard-fail on any unknown required_features
+    // Hard-fail on any unknown required_features (supported v2 features: "output_mask")
+    bool has_output_mask_feature = false;
     if (const JVal* req = j_meta->get("required_features")) {
         if (!req->is_arr()) { err = "meta.required_features: must be an array"; return false; }
         std::string prev;
@@ -467,8 +470,13 @@ bool FitqArchive::open_v2(const std::string& manifest_file, const FitqOpenOption
                 return false;
             }
             prev = f.s;
-            err = "meta.required_features: unsupported required feature '" + f.s + "'";
-            return false;
+            if (f.s == "output_mask") {
+                has_output_mask_feature = true;
+                required_features_.push_back(f.s);
+            } else {
+                err = "meta.required_features: unsupported required feature '" + f.s + "'";
+                return false;
+            }
         }
     }
 
@@ -999,7 +1007,11 @@ bool FitqArchive::open_v2(const std::string& manifest_file, const FitqOpenOption
         tensors_.emplace(tname, std::move(t));
     }
 
-    // Validate sign_in references exist and match (n == K, block == rot_in)
+    // Validate sign_in references exist and match (n == K, block == rot_in), and validate output_mask pairing.
+    constexpr std::string_view kPreMaskSuffix = ".pre_mask";
+    constexpr std::string_view kOutMaskSuffix = ".output_mask";
+    std::set<std::string> pre_mask_stems;
+    std::set<std::string> out_mask_stems;
     for (const auto& [tname, t] : tensors_) {
         if ((t.kind == FitqKind::Packed || t.kind == FitqKind::Plain8) && t.rot_in > 1) {
             const FitqTensor* s = find(t.sign_in);
@@ -1009,17 +1021,116 @@ bool FitqArchive::open_v2(const std::string& manifest_file, const FitqOpenOption
                 return false;
             }
         }
+        if (tname.size() > kPreMaskSuffix.size() &&
+            std::string_view(tname).substr(tname.size() - kPreMaskSuffix.size()) == kPreMaskSuffix) {
+            pre_mask_stems.insert(tname.substr(0, tname.size() - kPreMaskSuffix.size()));
+        } else if (tname.size() > kOutMaskSuffix.size() &&
+                   std::string_view(tname).substr(tname.size() - kOutMaskSuffix.size()) == kOutMaskSuffix) {
+            out_mask_stems.insert(tname.substr(0, tname.size() - kOutMaskSuffix.size()));
+        }
+    }
+    if (!has_output_mask_feature) {
+        if (!pre_mask_stems.empty() || !out_mask_stems.empty()) {
+            err = "output_mask tensors present without \"output_mask\" in meta.required_features";
+            return false;
+        }
+    } else {
+        if (pre_mask_stems.empty() || pre_mask_stems != out_mask_stems) {
+            err = "meta.required_features \"output_mask\": .pre_mask and .output_mask stems must be non-empty and match 1-to-1";
+            return false;
+        }
+        for (const auto& stem : pre_mask_stems) {
+            if (tensors_.find(stem) != tensors_.end()) {
+                err = "output_mask collision: both unmasked '" + stem + "' and '" + stem + ".pre_mask' exist";
+                return false;
+            }
+            const std::string pre_name = stem + ".pre_mask";
+            const std::string mask_name = stem + ".output_mask";
+            auto& pre_t = tensors_.at(pre_name);
+            const auto& mask_t = tensors_.at(mask_name);
+            if ((pre_t.kind != FitqKind::Packed && pre_t.kind != FitqKind::Plain8) || pre_t.shape.size() != 2) {
+                err = "tensors." + pre_name + ": output_mask target must be 2D packed or plain8";
+                return false;
+            }
+            if (mask_t.kind != FitqKind::Exact || mask_t.dtype != "U8" ||
+                mask_t.shape.size() != 1 || mask_t.shape[0] != pre_t.shape[0]) {
+                err = "tensors." + mask_name + ": must be exact 1D U8 matching output dimension N";
+                return false;
+            }
+            pre_t.output_mask = mask_name;
+            masked_stems_.emplace(stem, pre_name);
+        }
     }
 
     if (!map_open_shards(opts.mmap_shards, err)) return false;
-    if (opts.verify_all_tensors && !verify_all_tensor_sha256(err)) return false;
+    if (opts.verify_all_tensors) {
+        if (!verify_all_tensor_sha256(err)) return false;
+        std::vector<uint32_t> mask_bits;
+        for (const auto& [stem, pre_name] : masked_stems_) {
+            (void) stem;
+            if (!read_output_mask_bits(tensors_.at(pre_name), mask_bits, err)) return false;
+        }
+    }
     if (opts.verify_source_files && !verify_source_files(err)) return false;
     return true;
+}
+
+bool FitqArchive::has_required_feature(std::string_view feat) const noexcept {
+    for (const auto& f : required_features_) {
+        if (f == feat) return true;
+    }
+    return false;
 }
 
 const FitqTensor* FitqArchive::find(const std::string& name) const noexcept {
     const auto it = tensors_.find(name);
     return it == tensors_.end() ? nullptr : &it->second;
+}
+
+const FitqTensor* FitqArchive::find_canonical(const std::string& name) const noexcept {
+    if (const FitqTensor* t = find(name)) return t;
+    const auto mit = masked_stems_.find(name);
+    if (mit == masked_stems_.end()) return nullptr;
+    return find(mit->second);
+}
+
+bool FitqArchive::read_output_mask_bits(const FitqTensor& t, std::vector<uint32_t>& out_bits, std::string& err) const {
+    out_bits.clear();
+    if (t.output_mask.empty()) return true;
+    const FitqTensor* mt = find(t.output_mask);
+    if (!mt || mt->kind != FitqKind::Exact || mt->dtype != "U8" || mt->shape.size() != 1) {
+        err = "invalid companion output_mask tensor '" + t.output_mask + "' for '" + t.name + "'";
+        return false;
+    }
+    const size_t N = static_cast<size_t>(mt->shape[0]);
+    std::vector<uint8_t> raw;
+    const uint8_t* ptr = nullptr;
+    if (!mapped_.empty() && static_cast<size_t>(mt->data.shard_idx) < mapped_.size() &&
+        mapped_[static_cast<size_t>(mt->data.shard_idx)]) {
+        ptr = part_ptr(mt->data, err);
+        if (!ptr) return false;
+    } else {
+        if (!read_part_bytes(mt->data, raw, err)) return false;
+        ptr = raw.data();
+    }
+    if (mt->data.size != N) {
+        err = "output_mask byte length mismatch for '" + mt->name + "'";
+        return false;
+    }
+    out_bits.assign((N + 31u) / 32u, 0u);
+    for (size_t i = 0; i < N; ++i) {
+        const uint8_t v = ptr[i];
+        if (v > 1u) {
+            err = "output_mask '" + mt->name + "' contains non-binary value " + std::to_string(v) +
+                  " at index " + std::to_string(i);
+            out_bits.clear();
+            return false;
+        }
+        if (v == 1u) {
+            out_bits[i >> 5] |= (1u << (i & 31u));
+        }
+    }
+    return true;
 }
 
 const uint8_t* FitqArchive::part_ptr(const FitqPartLoc& part, std::string& err) const {
@@ -1128,11 +1239,30 @@ bool FitqArchive::verify_source_files(std::string& err) const {
 }
 
 bool FitqArchive::decode_tensor_f32(const std::string& name, std::vector<float>& out, std::string& err) const {
+    bool apply_mask = false;
     const FitqTensor* t = find(name);
+    if (!t) {
+        const auto mit = masked_stems_.find(name);
+        if (mit != masked_stems_.end()) {
+            t = find(mit->second);
+            apply_mask = (t != nullptr);
+        }
+    }
     if (!t) {
         err = "tensor not found: " + name;
         return false;
     }
+    auto maybe_apply_mask = [&](size_t N, size_t K) -> bool {
+        if (!apply_mask || t->output_mask.empty()) return true;
+        std::vector<uint32_t> mask_bits;
+        if (!read_output_mask_bits(*t, mask_bits, err)) return false;
+        for (size_t r = 0; r < N; ++r) {
+            if (((mask_bits[r >> 5] >> (r & 31u)) & 1u) == 0u) {
+                std::memset(out.data() + r * K, 0, K * sizeof(float));
+            }
+        }
+        return true;
+    };
     if (t->kind == FitqKind::Packed) {
         const FitqCodeSpec* spec = strata::quant::fitq::code_spec(t->code);
         if (!spec) { err = "unsupported code for " + name; return false; }
@@ -1166,7 +1296,7 @@ bool FitqArchive::decode_tensor_f32(const std::string& name, std::vector<float>&
             err = "failed to unrotate packed tensor " + name;
             return false;
         }
-        return true;
+        return maybe_apply_mask(N, K);
     }
     if (t->kind == FitqKind::Plain8) {
         const size_t N = static_cast<size_t>(t->shape[0]);
@@ -1198,7 +1328,7 @@ bool FitqArchive::decode_tensor_f32(const std::string& name, std::vector<float>&
             err = "failed to unrotate plain8 tensor " + name;
             return false;
         }
-        return true;
+        return maybe_apply_mask(N, K);
     }
     if (t->kind == FitqKind::Int8Row) {
         const size_t R = static_cast<size_t>(t->shape[0]);

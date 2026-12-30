@@ -184,6 +184,7 @@ bool quantize_a8_f32(
 //   2. Dynamic block-A8 quantization (or A16 when rot_in == 1)
 //   3. Integer dot product (with signed-i8 q^0x80 lowering when spec.needs_s8_bias) + factored-centre epilogue
 //   4. Output unrotation V_out^T(Y_rot) (skipped when rot_out == 1)
+//   5. Optional output_mask (LSB-first uint32 bitmask [ceil(N/32)]: bit 1 = keep, bit 0 = zero)
 bool linear_forward_ref_f32(
     const FitqCodeSpec& spec,
     const void* weight_data,     // uint32_t* streams for packed, uint8_t* for plain8
@@ -199,6 +200,7 @@ bool linear_forward_ref_f32(
     const uint32_t* sign_out,
     size_t a8_block_size,        // 128 for FITQ 2.0 default, 0 for whole-token
     const float* x_in,           // [M, K]
-    float* y_out) noexcept;      // [M, N]
+    float* y_out,                // [M, N]
+    const uint32_t* output_mask = nullptr) noexcept;
 
 }  // namespace strata::quant::fitq

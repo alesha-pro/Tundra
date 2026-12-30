@@ -569,7 +569,8 @@ bool linear_forward_ref_f32(
     const uint32_t* sign_out,
     size_t a8_block_size,
     const float* x_in,
-    float* y_out) noexcept {
+    float* y_out,
+    const uint32_t* output_mask) noexcept {
     if (weight_data == nullptr || s_row_fp32 == nullptr || x_in == nullptr || y_out == nullptr) return false;
     if (M == 0 || N == 0 || K == 0 || (N % 16) != 0 || (K % 16) != 0) return false;
     if (!is_pow2_size(rot_in) || (K % rot_in) != 0) return false;
@@ -603,6 +604,12 @@ bool linear_forward_ref_f32(
                 if (!fwht_blocks_f32(y_rot.data(), y_out + m * N, N, rot_out, sign_out, false)) return false;
             } else {
                 std::memcpy(y_out + m * N, y_rot.data(), N * sizeof(float));
+            }
+            if (output_mask != nullptr) {
+                float* ym = y_out + m * N;
+                for (size_t r = 0; r < N; ++r) {
+                    if (((output_mask[r >> 5] >> (r & 31u)) & 1u) == 0u) ym[r] = 0.0f;
+                }
             }
         }
         return true;
@@ -677,6 +684,12 @@ bool linear_forward_ref_f32(
             if (!fwht_blocks_f32(y_rot.data(), y_out + m * N, N, rot_out, sign_out, false)) return false;
         } else {
             std::memcpy(y_out + m * N, y_rot.data(), N * sizeof(float));
+        }
+        if (output_mask != nullptr) {
+            float* ym = y_out + m * N;
+            for (size_t r = 0; r < N; ++r) {
+                if (((output_mask[r >> 5] >> (r & 31u)) & 1u) == 0u) ym[r] = 0.0f;
+            }
         }
     }
     return true;

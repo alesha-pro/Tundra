@@ -142,6 +142,21 @@ fitq_unrotate_cols_f32_kernel(
 }
 
 __global__ void __launch_bounds__(256, 2)
+fitq_apply_row_mask_f32_kernel(
+    float* __restrict__ mat,
+    uint32_t N,
+    uint32_t K,
+    const uint32_t* __restrict__ output_mask) {
+    const size_t total = static_cast<size_t>(N) * static_cast<size_t>(K);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const uint32_t row = static_cast<uint32_t>(idx / K);
+    if (((output_mask[row >> 5] >> (row & 31u)) & 1u) == 0u) {
+        mat[idx] = 0.0f;
+    }
+}
+
+__global__ void __launch_bounds__(256, 2)
 fitq_f32_to_bf16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, size_t n) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -195,6 +210,9 @@ size_t fitq_matrix_device_bytes(const FitqUploadMatrixDesc& desc) noexcept {
         total += align_up_256(((static_cast<size_t>(desc.K) + 31u) / 32u) * 4u);
     }
     if (desc.rot_out > 1u && desc.h_sign_out != nullptr) {
+        total += align_up_256(((static_cast<size_t>(desc.N) + 31u) / 32u) * 4u);
+    }
+    if (desc.h_output_mask != nullptr) {
         total += align_up_256(((static_cast<size_t>(desc.N) + 31u) / 32u) * 4u);
     }
     return total;
@@ -300,6 +318,18 @@ bool fitq_upload_matrix(
         off += align_up_256(sb);
     }
 
+    const uint32_t* d_omask = nullptr;
+    if (desc.h_output_mask != nullptr) {
+        const size_t mb = ((static_cast<size_t>(desc.N) + 31u) / 32u) * 4u;
+        auto* dst = reinterpret_cast<uint32_t*>(base + off);
+        if (!cuda_check(cudaMemcpyAsync(dst, desc.h_output_mask, mb, cudaMemcpyHostToDevice, stream),
+                        "fitq_upload_matrix output_mask", err)) {
+            return false;
+        }
+        d_omask = dst;
+        off += align_up_256(mb);
+    }
+
     out.code = desc.code;
     out.N = desc.N;
     out.K = desc.K;
@@ -313,6 +343,7 @@ bool fitq_upload_matrix(
     out.d_srow = d_sr;
     out.d_sign_in = d_sin;
     out.d_sign_out = d_sout;
+    out.d_output_mask = d_omask;
     return true;
 }
 
@@ -364,6 +395,14 @@ bool fitq_dequant_matrix_f32(
         fitq_unrotate_cols_f32_kernel<<<grid, threads, smem_bytes, stream>>>(
             d_out_f32, mat.N, mat.K, mat.rot_out, mat.d_sign_out);
         if (!cuda_check(cudaGetLastError(), "fitq_unrotate_cols_f32_kernel", err)) return false;
+    }
+
+    if (mat.d_output_mask != nullptr) {
+        const size_t total = static_cast<size_t>(mat.N) * static_cast<size_t>(mat.K);
+        const uint32_t grid = static_cast<uint32_t>((total + 255u) / 256u);
+        fitq_apply_row_mask_f32_kernel<<<grid, 256, 0, stream>>>(
+            d_out_f32, mat.N, mat.K, mat.d_output_mask);
+        if (!cuda_check(cudaGetLastError(), "fitq_apply_row_mask_f32_kernel", err)) return false;
     }
     return true;
 }

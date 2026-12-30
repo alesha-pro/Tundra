@@ -113,9 +113,10 @@ fitq_linear_unrotated_f32_kernel(
     }
 }
 
-// Fused zero-spill decode kernel (M <= 32, supports dynamic Split-K aligned to A8 block boundaries).
+// Fused zero-spill decode kernel (M <= 32, supports deterministic Split-K aligned to A8 block boundaries).
 // Grid: (ceil(nt / 4), nks, M) where each warp computes 16 output rows for token m over K-blocks [b_start, b_end).
-// When nks == 1: writes exact final value (no atomicAdd). When nks > 1: atomicAdd into pre-zeroed/accumulated output.
+// When nks == 1: writes exact final value directly to y_out.
+// When nks > 1: writes split partial to y_out[ks * M * N + m * N + row] for deterministic reduction (zero atomicAdd).
 __global__ void __launch_bounds__(128, 4)
 fitq_linear_decode_a8_kernel(
     uint8_t code_u8,
@@ -149,7 +150,6 @@ fitq_linear_decode_a8_kernel(
 
     const uint32_t b_start = (ks * n_blocks) / nks;
     const uint32_t b_end   = ((ks + 1u) * n_blocks) / nks;
-    if (b_start >= b_end) return;
 
     const int row_in_tile = static_cast<int>(lane >> 1);
     const int half = static_cast<int>(lane & 1u);
@@ -209,13 +209,32 @@ fitq_linear_decode_a8_kernel(
         const float val = (s_row[row] * unit) * (scaled_dot - eff_centre * scaled_sum_a);
         const size_t out_idx = static_cast<size_t>(m) * static_cast<size_t>(N) + row;
         if (nks > 1u) {
-            atomicAdd(&y_out[out_idx], val);
+            const size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+            y_out[static_cast<size_t>(ks) * total + out_idx] = val;
         } else if (accumulate) {
             y_out[out_idx] += val;
         } else {
             y_out[out_idx] = val;
         }
     }
+}
+
+// Deterministic Split-K reduction: sums partials[ks * total + idx] in strict ks = 0..nks-1 order (zero atomicAdd).
+__global__ void __launch_bounds__(256, 4)
+fitq_splitk_reduce_f32_kernel(
+    const float* __restrict__ partials,
+    float* __restrict__ y_out,
+    size_t total,
+    uint32_t nks,
+    int accumulate) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float sum = 0.0f;
+    for (uint32_t ks = 0u; ks < nks; ++ks) {
+        sum += partials[static_cast<size_t>(ks) * total + idx];
+    }
+    if (accumulate) y_out[idx] += sum;
+    else y_out[idx] = sum;
 }
 
 // Unpack a row chunk [row_begin, row_begin + chunk_n) of a packed or plain8 FITQ matrix
@@ -506,7 +525,8 @@ fitq_linear_decode_a8_fast_kernel(
         const float val = (s_row[row] * unit) * (tot_sd - eff_centre * tot_ss);
         const size_t out_idx = static_cast<size_t>(m0 + warp) * static_cast<size_t>(N) + row;
         if (nks > 1u) {
-            atomicAdd(&y_out[out_idx], val);
+            const size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+            y_out[static_cast<size_t>(ks) * total + out_idx] = val;
         } else if (accumulate) {
             y_out[out_idx] += val;
         } else {
@@ -629,7 +649,8 @@ fitq_linear_decode_plain8_fast_kernel(
         const float val = (s_row[row] * unit) * (tot_sd - eff_centre * tot_ss);
         const size_t out_idx = static_cast<size_t>(m0 + warp) * static_cast<size_t>(N) + row;
         if (nks > 1u) {
-            atomicAdd(&y_out[out_idx], val);
+            const size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+            y_out[static_cast<size_t>(ks) * total + out_idx] = val;
         } else if (accumulate) {
             y_out[out_idx] += val;
         } else {
@@ -645,7 +666,7 @@ bool launch_dense_decode_fast(
     uint32_t M,
     uint32_t eff_blk,
     uint32_t n_blocks,
-    const FitqWorkspace& ws,
+    FitqWorkspace& ws,
     float* y_rot_dst,
     bool inner_acc,
     cudaStream_t stream,
@@ -661,12 +682,11 @@ bool launch_dense_decode_fast(
         nks = std::min<uint32_t>(std::min<uint32_t>(want, 4u), n_chunks / 8u);
         if (nks == 0u) nks = 1u;
     }
-    if (nks > 1u && !inner_acc) {
-        if (!cuda_check(cudaMemsetAsync(y_rot_dst, 0,
-                                        static_cast<size_t>(M) * mat.N * sizeof(float), stream),
-                        "fitq_linear_fast split-K zero", err)) {
-            return false;
-        }
+    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(mat.N);
+    float* split_dst = y_rot_dst;
+    if (nks > 1u) {
+        if (!ws.ensure_gemm_i32(static_cast<size_t>(nks) * total, err)) return false;
+        split_dst = reinterpret_cast<float*>(ws.d_acc_i32);
     }
 
     const dim3 grid(nt, nks, m_groups);
@@ -676,41 +696,47 @@ bool launch_dense_decode_fast(
     if (mat.code == FitqCode::Plain8) {
         fitq_linear_decode_plain8_fast_kernel<T_CNT><<<grid, 256, 0, stream>>>(
             static_cast<const uint8_t*>(mat.d_weights), mat.d_srow, mat.unit, eff_centre,
-            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
-        return cuda_check(cudaGetLastError(), "fitq_linear_decode_plain8_fast_kernel", err);
-    }
-
-    const auto* w32 = static_cast<const uint32_t*>(mat.d_weights);
-    if (fq2_8tile) {
-        fitq_linear_decode_a8_fast_kernel<T_CNT, 0><<<grid, 256, 0, stream>>>(
-            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
-            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
-    } else if (mat.code == FitqCode::Fq4) {
-        fitq_linear_decode_a8_fast_kernel<T_CNT, 1><<<grid, 256, 0, stream>>>(
-            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
-            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
-    } else if (mat.code == FitqCode::Fq3p5) {
-        fitq_linear_decode_a8_fast_kernel<T_CNT, 2><<<grid, 256, 0, stream>>>(
-            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
-            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
-    } else if (mat.code == FitqCode::Fq3) {
-        fitq_linear_decode_a8_fast_kernel<T_CNT, 3><<<grid, 256, 0, stream>>>(
-            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
-            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
-    } else if (mat.code == FitqCode::Fq2p5 || mat.code == FitqCode::Fq4p5) {
-        fitq_linear_decode_a8_fast_kernel<T_CNT, 4><<<grid, 256, 0, stream>>>(
-            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
-            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
-    } else if (mat.code == FitqCode::Fq5 || mat.code == FitqCode::Fq5p5 || mat.code == FitqCode::Fq6) {
-        fitq_linear_decode_a8_fast_kernel<T_CNT, 5><<<grid, 256, 0, stream>>>(
-            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
-            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        if (!cuda_check(cudaGetLastError(), "fitq_linear_decode_plain8_fast_kernel", err)) return false;
     } else {
-        fitq_linear_decode_a8_fast_kernel<T_CNT, 6><<<grid, 256, 0, stream>>>(
-            code_u8, w32, mat.d_srow, mat.unit, eff_centre,
-            M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, acc_i);
+        const auto* w32 = static_cast<const uint32_t*>(mat.d_weights);
+        if (fq2_8tile) {
+            fitq_linear_decode_a8_fast_kernel<T_CNT, 0><<<grid, 256, 0, stream>>>(
+                code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+                M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        } else if (mat.code == FitqCode::Fq4) {
+            fitq_linear_decode_a8_fast_kernel<T_CNT, 1><<<grid, 256, 0, stream>>>(
+                code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+                M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        } else if (mat.code == FitqCode::Fq3p5) {
+            fitq_linear_decode_a8_fast_kernel<T_CNT, 2><<<grid, 256, 0, stream>>>(
+                code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+                M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        } else if (mat.code == FitqCode::Fq3) {
+            fitq_linear_decode_a8_fast_kernel<T_CNT, 3><<<grid, 256, 0, stream>>>(
+                code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+                M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        } else if (mat.code == FitqCode::Fq2p5 || mat.code == FitqCode::Fq4p5) {
+            fitq_linear_decode_a8_fast_kernel<T_CNT, 4><<<grid, 256, 0, stream>>>(
+                code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+                M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        } else if (mat.code == FitqCode::Fq5 || mat.code == FitqCode::Fq5p5 || mat.code == FitqCode::Fq6) {
+            fitq_linear_decode_a8_fast_kernel<T_CNT, 5><<<grid, 256, 0, stream>>>(
+                code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+                M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        } else {
+            fitq_linear_decode_a8_fast_kernel<T_CNT, 6><<<grid, 256, 0, stream>>>(
+                code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+                M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        }
+        if (!cuda_check(cudaGetLastError(), "fitq_linear_decode_a8_fast_kernel", err)) return false;
     }
-    return cuda_check(cudaGetLastError(), "fitq_linear_decode_a8_fast_kernel", err);
+    if (nks > 1u) {
+        fitq_splitk_reduce_f32_kernel<<<static_cast<uint32_t>((total + 255u) / 256u), 256, 0, stream>>>(
+            split_dst, y_rot_dst, total, nks, acc_i);
+        return cuda_check(cudaGetLastError(), "fitq_splitk_reduce_f32_kernel", err);
+    }
+    return true;
 }
 
 __device__ __forceinline__ void dense_fwht128_warp(float& v0, float& v1, float& v2, float& v3) {
@@ -825,6 +851,44 @@ fitq_convert_16_to_f32_kernel(
     }
 }
 
+// Convert compact FP32 [M, N] to FP16 or BF16 [M, ldy] (with optional accumulation).
+template <int IS_BF16>
+__global__ void __launch_bounds__(256, 2)
+fitq_convert_f32_to_16_kernel(
+    const float* __restrict__ y_in,
+    uint16_t* __restrict__ y_out,
+    uint32_t M,
+    uint32_t N,
+    uint32_t ldy,
+    int accumulate) {
+    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const uint32_t m = static_cast<uint32_t>(idx / N);
+    const uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(m) * N);
+    const size_t dst_idx = static_cast<size_t>(m) * ldy + c;
+    float v = y_in[idx];
+    if constexpr (IS_BF16 != 0) {
+        if (accumulate) {
+            const uint16_t prev = y_out[dst_idx];
+            v += __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&prev));
+        }
+        const __nv_bfloat16 b = __float2bfloat16(v);
+        uint16_t bits = 0;
+        memcpy(&bits, &b, 2);
+        y_out[dst_idx] = bits;
+    } else {
+        if (accumulate) {
+            const uint16_t prev = y_out[dst_idx];
+            v += __half2float(*reinterpret_cast<const __half*>(&prev));
+        }
+        const __half h = __float2half_rn(v);
+        uint16_t bits = 0;
+        memcpy(&bits, &h, 2);
+        y_out[dst_idx] = bits;
+    }
+}
+
 // 4-warp 2x2 BN=128 BM=64 4-stage K32 Ampere INT8 Tensor Core dense kernel.
 // Zero spills, 3 CTAs/SM (25,856 B smem), exact block-128 (or whole-token) A8 rescaling in registers,
 // and optional fused rot_out == 128 FWHT + sign_out in the shared-memory epilogue.
@@ -849,6 +913,7 @@ fitq_linear_prefill_i8_tc_kernel(
     float unit,
     float eff_centre,
     const uint32_t* __restrict__ sign_out,
+    const uint32_t* __restrict__ output_mask,
     const int8_t* __restrict__ x_q,
     const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum,
@@ -1008,6 +1073,14 @@ fitq_linear_prefill_i8_tc_kernel(
             if ((s_word >> (s_sh + 3u)) & 1u) s3 = -1.0f;
         }
     }
+    if (output_mask != nullptr) {
+        const uint32_t m_word = output_mask[(col0 + lane * 4u) >> 5];
+        const uint32_t m_sh = (lane * 4u) & 31u;
+        if (((m_word >> (m_sh + 0u)) & 1u) == 0u) s0 = 0.0f;
+        if (((m_word >> (m_sh + 1u)) & 1u) == 0u) s1 = 0.0f;
+        if (((m_word >> (m_sh + 2u)) & 1u) == 0u) s2 = 0.0f;
+        if (((m_word >> (m_sh + 3u)) & 1u) == 0u) s3 = 0.0f;
+    }
     #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
         const int pb = pass * 32;
@@ -1037,6 +1110,8 @@ fitq_linear_prefill_i8_tc_kernel(
             if constexpr (FUSED_ROT_OUT != 0) {
                 dense_fwht128_warp(v.x, v.y, v.z, v.w);
                 v.x *= s0; v.y *= s1; v.z *= s2; v.w *= s3;
+            } else if (output_mask != nullptr) {
+                v.x *= s0; v.y *= s1; v.z *= s2; v.w *= s3;
             }
             float4* dst = reinterpret_cast<float4*>(
                 y_out + static_cast<size_t>(m0_blk + pb + r) * ldy + col0 + lane * 4u);
@@ -1049,7 +1124,7 @@ fitq_linear_prefill_i8_tc_kernel(
         if (pass == 0) __syncthreads();
     }
 #else
-    (void) w_i8; (void) s_row; (void) unit; (void) eff_centre; (void) sign_out;
+    (void) w_i8; (void) s_row; (void) unit; (void) eff_centre; (void) sign_out; (void) output_mask;
     (void) x_q; (void) x_scale; (void) x_sum; (void) M; (void) N; (void) K;
     (void) n_a8_blk; (void) ldy; (void) accumulate; (void) y_out;
 #endif
@@ -1090,12 +1165,12 @@ bool launch_dense_prefill_i8_tc(
     const size_t smem = sizeof(FitqDenseTcSmem);
     if (fused_rot_out) {
         fitq_linear_prefill_i8_tc_kernel<1><<<grid, 128, smem, stream>>>(
-            ws.d_w_i8, mat.d_srow, mat.unit, eff_centre, mat.d_sign_out,
+            ws.d_w_i8, mat.d_srow, mat.unit, eff_centre, mat.d_sign_out, mat.d_output_mask,
             ws.d_x_q, ws.d_x_scale, ws.d_x_sum, M, mat.N, mat.K,
             n_blocks, ldy, accumulate ? 1 : 0, d_y_out);
     } else {
         fitq_linear_prefill_i8_tc_kernel<0><<<grid, 128, smem, stream>>>(
-            ws.d_w_i8, mat.d_srow, mat.unit, eff_centre, nullptr,
+            ws.d_w_i8, mat.d_srow, mat.unit, eff_centre, nullptr, mat.d_output_mask,
             ws.d_x_q, ws.d_x_scale, ws.d_x_sum, M, mat.N, mat.K,
             n_blocks, ldy, accumulate ? 1 : 0, d_y_out);
     }
@@ -1183,9 +1258,9 @@ bool fitq_linear_forward_f32(
         (mat.rot_out == 1u || mat.rot_out == 128u) &&
         (eff_blk == 128u || eff_blk == mat.K);
 
-    // Output destination before optional rot_out unrotation (fused directly when use_tc_prefill handles rot_out=128)
+    // Output destination before optional rot_out unrotation / output_mask (fused directly when use_tc_prefill runs)
     float* y_rot_dst = d_y_out;
-    bool need_out_tmp = (mat.rot_out > 1u && accumulate && !use_tc_prefill);
+    bool need_out_tmp = ((mat.rot_out > 1u || mat.d_output_mask != nullptr) && accumulate && !use_tc_prefill);
     if (need_out_tmp) {
         if (!ws.ensure_out_tmp(static_cast<size_t>(M) * static_cast<size_t>(mat.N), err)) return false;
         y_rot_dst = ws.d_y_tmp;
@@ -1235,19 +1310,23 @@ bool fitq_linear_forward_f32(
                     nks = std::min<uint32_t>(n_blocks, std::max<uint32_t>(1u, 82u / std::max<uint32_t>(1u, row_ctas * M)));
                     nks = std::min<uint32_t>(nks, 8u);
                 }
-                if (nks > 1u && !inner_acc) {
-                    if (!cuda_check(cudaMemsetAsync(y_rot_dst, 0,
-                                                    static_cast<size_t>(M) * mat.N * sizeof(float), stream),
-                                    "fitq_linear split-K zero", err)) {
-                        return false;
-                    }
+                const size_t total = static_cast<size_t>(M) * static_cast<size_t>(mat.N);
+                float* split_dst = y_rot_dst;
+                if (nks > 1u) {
+                    if (!ws.ensure_gemm_i32(static_cast<size_t>(nks) * total, err)) return false;
+                    split_dst = reinterpret_cast<float*>(ws.d_acc_i32);
                 }
                 const dim3 grid(row_ctas, nks, M);
                 fitq_linear_decode_a8_kernel<<<grid, 128, 0, stream>>>(
                     static_cast<uint8_t>(mat.code), w_words, xor_mask, mat.d_weights, mat.d_srow,
                     mat.unit, eff_centre, M, mat.N, mat.K, eff_blk, n_blocks, nks,
-                    ws.d_x_q, ws.d_x_scale, ws.d_x_sum, y_rot_dst, inner_acc ? 1 : 0);
+                    ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, inner_acc ? 1 : 0);
                 if (!cuda_check(cudaGetLastError(), "fitq_linear_decode_a8_kernel", err)) return false;
+                if (nks > 1u) {
+                    fitq_splitk_reduce_f32_kernel<<<static_cast<uint32_t>((total + 255u) / 256u), 256, 0, stream>>>(
+                        split_dst, y_rot_dst, total, nks, inner_acc ? 1 : 0);
+                    if (!cuda_check(cudaGetLastError(), "fitq_splitk_reduce_f32_kernel", err)) return false;
+                }
             }
         } else if (use_tc_prefill) {
             return launch_dense_prefill_i8_tc(
@@ -1307,8 +1386,10 @@ bool fitq_linear_forward_f32(
         }
     }
 
-    if (mat.rot_out > 1u) {
-        if (!fitq_unrotate_f32(y_rot_dst, y_rot_dst, M, mat.N, mat.rot_out, mat.d_sign_out, stream, err)) {
+    if (mat.rot_out > 1u || mat.d_output_mask != nullptr) {
+        if (!fitq_unrotate_f32(y_rot_dst, y_rot_dst, M, mat.N, mat.rot_out,
+                               mat.rot_out > 1u ? mat.d_sign_out : nullptr,
+                               stream, err, mat.d_output_mask)) {
             return false;
         }
         if (need_out_tmp) {
@@ -1375,6 +1456,24 @@ bool fitq_linear_forward_f16_to_f32(
             mat.rot_out == 128u, accumulate, ws, d_y_out, stream, err);
     }
 
+    // Fast fused decode path (M <= 32): fuse BF16/FP16 -> FWHT-128 + A8 directly (eliminates FP32 activation round-trip).
+    if (M <= 32u && mat.rot_in == 128u && eff_blk == 128u &&
+        (mat.K & 127u) == 0u && (eff_ldx & 3u) == 0u && eff_ldy == mat.N) {
+        const uint32_t n_blocks = mat.K >> 7;
+        if (!ws.ensure_act(M, mat.K, 128u, err)) return false;
+        const uint32_t total_blks = M * n_blocks;
+        const uint32_t rgrid = (total_blks + 3u) / 4u;
+        if (x_is_bf16) {
+            fitq_rot128_a8_16_kernel<1><<<rgrid, 128, 0, stream>>>(
+                d_x_in, mat.d_sign_in, M, mat.K, eff_ldx, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+        } else {
+            fitq_rot128_a8_16_kernel<0><<<rgrid, 128, 0, stream>>>(
+                d_x_in, mat.d_sign_in, M, mat.K, eff_ldx, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+        }
+        if (!cuda_check(cudaGetLastError(), "fitq_rot128_a8_16_kernel(decode)", err)) return false;
+        return fitq_linear_forward_f32(mat, ws, nullptr, d_y_out, M, true, accumulate, stream, err);
+    }
+
     // Fallback for whole-token A8, non-128 rotations, small M, or unaligned strides.
     if (eff_ldy != mat.N) {
         err = "fitq_linear_forward_f16_to_f32: strided ldy unsupported on fallback path";
@@ -1391,6 +1490,42 @@ bool fitq_linear_forward_f16_to_f32(
     }
     if (!cuda_check(cudaGetLastError(), "fitq_convert_16_to_f32_kernel", err)) return false;
     return fitq_linear_forward_f32(mat, ws, ws.d_x_rot, d_y_out, M, false, accumulate, stream, err);
+}
+
+bool fitq_linear_forward_f16_to_f16(
+    const FitqDeviceMatrix& mat,
+    FitqWorkspace& ws,
+    const uint16_t* d_x_in,
+    uint16_t* d_y_out,
+    uint32_t M,
+    uint32_t ldx,
+    uint32_t ldy,
+    bool is_bf16,
+    bool accumulate,
+    cudaStream_t stream,
+    std::string& err) {
+    if (M == 0u) return true;
+    if (mat.d_weights == nullptr || mat.d_srow == nullptr || d_x_in == nullptr || d_y_out == nullptr) {
+        err = "fitq_linear_forward_f16_to_f16: null pointer";
+        return false;
+    }
+    const uint32_t eff_ldx = (ldx > 0u) ? ldx : mat.K;
+    const uint32_t eff_ldy = (ldy > 0u) ? ldy : mat.N;
+    const size_t total = static_cast<size_t>(M) * static_cast<size_t>(mat.N);
+    if (!ws.ensure_out_tmp(total, err)) return false;
+    // Always compute into ws.d_y_tmp with accumulate=false (so fitq_linear_forward_f32 never aliases ws.d_y_tmp).
+    if (!fitq_linear_forward_f16_to_f32(mat, ws, d_x_in, ws.d_y_tmp, M, eff_ldx, mat.N, is_bf16, false, stream, err)) {
+        return false;
+    }
+    const uint32_t grid = static_cast<uint32_t>((total + 255u) / 256u);
+    if (is_bf16) {
+        fitq_convert_f32_to_16_kernel<1><<<grid, 256, 0, stream>>>(
+            ws.d_y_tmp, d_y_out, M, mat.N, eff_ldy, accumulate ? 1 : 0);
+    } else {
+        fitq_convert_f32_to_16_kernel<0><<<grid, 256, 0, stream>>>(
+            ws.d_y_tmp, d_y_out, M, mat.N, eff_ldy, accumulate ? 1 : 0);
+    }
+    return cuda_check(cudaGetLastError(), "fitq_convert_f32_to_16_kernel", err);
 }
 
 }  // namespace strata::kernels::fitq

@@ -39,6 +39,7 @@ struct FitqDeviceMatrix {
     const float*    d_srow        = nullptr; // unified FP32 [N] row scales on device
     const uint32_t* d_sign_in     = nullptr; // [ceil(K/32)] u32 on device (nullptr iff rot_in == 1)
     const uint32_t* d_sign_out    = nullptr; // [ceil(N/32)] u32 on device (nullptr iff rot_out == 1)
+    const uint32_t* d_output_mask = nullptr; // [ceil(N/32)] u32 on device (bit 1=keep, 0=zero; nullptr=all 1s)
 };
 
 // Host upload descriptor for one FITQ 2.0 matrix (InputMajor on disk or OutputMajor pre-repacked).
@@ -57,6 +58,7 @@ struct FitqUploadMatrixDesc {
     const uint32_t* h_sign_in     = nullptr; // optional: if d_sign_in_shared is null, uploaded into allocation
     const uint32_t* h_sign_out    = nullptr; // optional: uploaded when rot_out > 1
     const uint32_t* d_sign_in_shared = nullptr; // optional pre-uploaded shared sign_in vector on device
+    const uint32_t* h_output_mask = nullptr; // optional: LSB-first [ceil(N/32)] u32 output mask (bit 1=keep, 0=zero)
 };
 
 // Device-side per-expert descriptor for model-agnostic grouped MoE execution.
@@ -73,6 +75,12 @@ struct FitqDeviceExpertDesc {
     const float*    d_srow        = nullptr;
     const uint32_t* d_sign_in     = nullptr;
     const uint32_t* d_sign_out    = nullptr;
+    const uint32_t* d_output_mask = nullptr; // optional [ceil(N/32)] u32 output mask (bit 1=keep, 0=zero)
+};
+
+enum class FitqMoeActivation : uint8_t {
+    SwiGLU = 0,  // SiLU(gate) * up (fused_gate_up [2*I, H] or separate gate/up [I, H])
+    Relu2  = 1,  // single-branch w1 [I, H] in d_gate_up/h_gate_up -> (clamped) ReLU^2 -> w2 [H, I] in d_down/h_down
 };
 
 struct FitqMoeLayerDevice {
@@ -80,9 +88,11 @@ struct FitqMoeLayerDevice {
     uint32_t hidden_dim    = 0;
     uint32_t inter_dim     = 0;
     uint32_t a8_block_size = 128;
-    bool     fused_gate_up = true;           // true: gate_up is [2*inter_dim, hidden_dim]; false: separate gate & up
-    bool     interleaved_gate_up = false;    // true: even=gate, odd=up; false: [gate 0..I-1; up I..2I-1]
-    uint32_t shared_gu_rot_in = 1;           // shared input rotation across gate/up experts (1 = none or per-expert)
+    bool     fused_gate_up = true;           // true: gate_up is [2*inter_dim, hidden_dim] (or [inter_dim, hidden_dim] for Relu2)
+    bool     interleaved_gate_up = false;    // SwiGLU only: true: even=gate, odd=up; false: [gate 0..I-1; up I..2I-1]
+    FitqMoeActivation activation = FitqMoeActivation::SwiGLU;
+    float    relu2_clamp_scale   = 0.0f;     // Relu2 only: >0 => (clamp * tanh(x / clamp))^2 for x > 0; <=0 => relu(x)^2
+    uint32_t shared_gu_rot_in = 1;           // shared input rotation across gate/up or w1 experts (1 = none or per-expert)
     const uint32_t* d_shared_gu_sign_in = nullptr;
 
     // Device arrays of length n_experts
@@ -187,7 +197,7 @@ bool fitq_rotate_quantize_a8_f32(
     cudaStream_t stream,
     std::string& err);
 
-// GPU output FWHT unrotation: y_rot [M, N] FP32 -> y_out [M, N] FP32 (in-place allowed).
+// GPU output FWHT unrotation + optional output_mask: y_rot [M, N] FP32 -> y_out [M, N] FP32 (in-place allowed).
 bool fitq_unrotate_f32(
     const float* d_y_rot,
     float* d_y_out,
@@ -196,7 +206,8 @@ bool fitq_unrotate_f32(
     uint32_t rot_out,
     const uint32_t* d_sign_out,
     cudaStream_t stream,
-    std::string& err);
+    std::string& err,
+    const uint32_t* d_output_mask = nullptr);
 
 // GPU dequantization of any FITQ matrix into row-major FP32 [N, K] or BF16 [N, K] (with full unrotation).
 bool fitq_dequant_matrix_f32(
@@ -248,6 +259,20 @@ bool fitq_linear_forward_f16_to_f32(
     uint32_t ldx,
     uint32_t ldy,
     bool x_is_bf16,
+    bool accumulate,
+    cudaStream_t stream,
+    std::string& err);
+
+// GPU native FITQ dense linear forward from FP16 or BF16 activations [M, ldx] to FP16 or BF16 [M, ldy].
+bool fitq_linear_forward_f16_to_f16(
+    const FitqDeviceMatrix& mat,
+    FitqWorkspace& ws,
+    const uint16_t* d_x_in,
+    uint16_t* d_y_out,
+    uint32_t M,
+    uint32_t ldx,
+    uint32_t ldy,
+    bool is_bf16,
     bool accumulate,
     cudaStream_t stream,
     std::string& err);

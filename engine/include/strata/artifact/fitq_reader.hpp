@@ -86,6 +86,7 @@ struct FitqTensor {
     uint32_t                  block         = 0;     // signs only
     uint64_t                  n_signs       = 0;     // signs only
     std::string               sign_in;
+    std::string               output_mask;   // companion "<stem>.output_mask" tensor name when masked, else empty
     float                     unit          = 1.0f;  // exact FP32 unit from manifest
     std::string               tensor_sha256;
 
@@ -144,11 +145,19 @@ public:
     const FitqDrafterInfo& drafter() const noexcept { return drafter_; }
     const std::vector<FitqShardInfo>& shards() const noexcept { return shards_; }
     const std::unordered_map<std::string, FitqSourceFileInfo>& source_files() const noexcept { return source_files_; }
+    const std::vector<std::string>& required_features() const noexcept { return required_features_; }
+    bool has_required_feature(std::string_view feat) const noexcept;
     const std::unordered_map<std::string, FitqTensor>& tensors() const noexcept { return tensors_; }
     const std::vector<std::string>& tensor_order() const noexcept { return tensor_order_; }
 
     const FitqTensor* find(const std::string& name) const noexcept;
+    // Canonical tensor lookup: returns exact match if present, or "<name>.pre_mask" when output_mask is active.
+    const FitqTensor* find_canonical(const std::string& name) const noexcept;
     bool has(const std::string& name) const noexcept { return find(name) != nullptr; }
+
+    // Read & validate companion output_mask tensor (U8 bytes strictly in {0, 1}) as LSB-first uint32 bitmask
+    // [ceil(N / 32)] (bit 1 = keep row, bit 0 = zero row). Clears out_bits and returns true when unmasked.
+    bool read_output_mask_bits(const FitqTensor& t, std::vector<uint32_t>& out_bits, std::string& err) const;
 
     // Zero-copy pointer into mmap'd shard (returns nullptr if mmap disabled or out of bounds).
     const uint8_t* part_ptr(const FitqPartLoc& part, std::string& err) const;
@@ -187,9 +196,11 @@ private:
     FitqNames names_{};
     FitqModelInfo model_{};
     FitqDrafterInfo drafter_{};
+    std::vector<std::string> required_features_;
     std::vector<FitqShardInfo> shards_;
     std::unordered_map<std::string, FitqSourceFileInfo> source_files_;
     std::unordered_map<std::string, FitqTensor> tensors_;
+    std::unordered_map<std::string, std::string> masked_stems_;  // canonical stem -> "<stem>.pre_mask"
     std::vector<std::string> tensor_order_;
     std::vector<std::unique_ptr<MappedShard>> mapped_;
 };

@@ -770,6 +770,256 @@ void test_synthetic_v2_archive_rowtable_and_errors() {
     }
 }
 
+void test_output_mask_feature() {
+    UniqueTempDir tmp_guard("tundra_fitq2_outmask_test");
+    CHECK(!tmp_guard.path.empty(), "create unique output_mask temp dir");
+    if (tmp_guard.path.empty()) return;
+    const fs::path& tmp_dir = tmp_guard.path;
+
+    const FitqCodeSpec* fq4 = code_spec(FitqCode::Fq4);
+    CHECK(fq4 != nullptr, "fq4 spec present for output_mask test");
+    if (!fq4) return;
+
+    static constexpr size_t N = 32, K = 128;
+    const uint32_t sign_in_words[4] = {0xA55A3C19u, 0x13579BDFu, 0x2468ACE0u, 0xF0E1D2C3u};
+    const uint32_t sign_out_word[1] = {0x5A3C96F1u};
+    const size_t n_tiles = (N / 16) * (K / 16);
+    std::vector<uint32_t> packed_streams;
+    packed_streams.reserve(n_tiles * static_cast<size_t>(fq4->W));
+    for (size_t t = 0; t < n_tiles; ++t) {
+        auto tw = det_words(*fq4, 256, static_cast<uint32_t>(500 + t));
+        packed_streams.insert(packed_streams.end(), tw.begin(), tw.end());
+    }
+    std::vector<float> srow(N);
+    for (size_t r = 0; r < N; ++r) srow[r] = 0.04f + 0.01f * static_cast<float>(r);
+    const float unit_val = 0.125f;
+
+    std::vector<uint8_t> mask_u8(N, 1u);
+    uint32_t expected_mask_word = 0u;
+    for (size_t r = 0; r < N; ++r) {
+        mask_u8[r] = ((r % 3 == 0) || (r == 17) || (r == 31)) ? 0u : 1u;
+        if (mask_u8[r]) expected_mask_word |= (1u << r);
+    }
+
+    auto as_bytes = [](const auto* ptr, size_t count) {
+        std::vector<uint8_t> b(count * sizeof(*ptr));
+        std::memcpy(b.data(), ptr, b.size());
+        return b;
+    };
+    auto hash_concat = [](const std::vector<std::vector<uint8_t>>& vecs) {
+        std::vector<uint8_t> all;
+        for (const auto& v : vecs) all.insert(all.end(), v.begin(), v.end());
+        return sha256_hex(all.data(), all.size());
+    };
+
+    std::vector<SynthStPart> parts;
+    parts.push_back({"L0.in.bits", "U32", {4}, as_bytes(sign_in_words, 4)});
+    parts.push_back({"model.layers.0.mlp.w1.pre_mask.out_signs", "U32", {1}, as_bytes(sign_out_word, 1)});
+    parts.push_back({"model.layers.0.mlp.w1.pre_mask.s_row", "F32", {N}, as_bytes(srow.data(), N)});
+    parts.push_back({"model.layers.0.mlp.w1.pre_mask.streams", "U32", {K / 16, N / 16, static_cast<uint64_t>(fq4->W)},
+                     as_bytes(packed_streams.data(), packed_streams.size())});
+    parts.push_back({"model.layers.0.mlp.w1.output_mask.data", "U8", {N}, mask_u8});
+
+    const BuiltShard sh = write_aligned_safetensors(tmp_dir, "model-00001-of-00001.safetensors", parts, true);
+    const std::string h_signs = hash_concat({parts[0].bytes});
+    const std::string h_w1 = hash_concat({parts[1].bytes, parts[2].bytes, parts[3].bytes});
+    const std::string h_mask = hash_concat({parts[4].bytes});
+    const std::string unit_hex = f32_be_hex_str(unit_val);
+    const std::string w_preimage =
+        "{\"tensor_sha256\":{"
+        "\"L0.in\":\"" + h_signs + "\","
+        "\"model.layers.0.mlp.w1.output_mask\":\"" + h_mask + "\","
+        "\"model.layers.0.mlp.w1.pre_mask\":\"" + h_w1 + "\""
+        "},\"tensors\":{"
+        "\"L0.in\":{\"block\":128,\"kind\":\"signs\",\"layer\":0,\"n\":128,\"role\":\"signs\",\"shape\":[128]},"
+        "\"model.layers.0.mlp.w1.output_mask\":{\"dtype\":\"U8\",\"kind\":\"exact\",\"layer\":0,\"role\":\"mlp\",\"shape\":[32]},"
+        "\"model.layers.0.mlp.w1.pre_mask\":{\"code\":\"fq4\",\"effort\":\"1x\",\"kind\":\"packed\",\"layer\":0,\"role\":\"mlp\",\"rot_in\":128,\"rot_out\":32,\"shape\":[32,128],\"sign_in\":\"L0.in\",\"tile_order\":\"input_major\",\"unit\":\"" + unit_hex + "\"}"
+        "}}";
+    const std::string weights_sha = sha256_hex(w_preimage.data(), w_preimage.size());
+    const std::string zero_sig(64, '0');
+
+    auto make_mask_manifest = [&](const std::string& sig, const std::string& req_feat_json,
+                                  bool include_mask_tensor, bool include_pre_mask,
+                                  bool include_collision, uint64_t mask_shape_n = 32) {
+        std::ostringstream m;
+        m << "{"
+          << "\"format\":\"FITQ\","
+          << "\"meta\":{"
+          << "\"a8_block_size\":128,"
+          << "\"model\":{\"model_type\":\"fitq_mask_test\"},"
+          << "\"names\":{\"embedding\":\"model.embed.weight\",\"experts\":\"mlp.experts\",\"head\":\"lm_head.weight\",\"layers\":\"model.layers.\"},"
+          << "\"partial\":null,";
+        if (!req_feat_json.empty()) {
+            m << "\"required_features\":" << req_feat_json << ",";
+        }
+        m << "\"shards\":[{\"bytes\":" << sh.total_bytes
+          << ",\"data_offset\":" << sh.data_offset
+          << ",\"file\":\"" << sh.filename
+          << "\",\"sha256\":\"" << sh.sha256 << "\"}],"
+          << "\"signature\":\"" << sig << "\","
+          << "\"snapshot\":\"2.0\","
+          << "\"tensor_sha256\":{"
+          << "\"L0.in\":\"" << h_signs << "\"";
+        if (include_collision) {
+            m << ",\"model.layers.0.mlp.w1\":\"" << h_w1 << "\"";
+        }
+        if (include_mask_tensor) {
+            m << ",\"model.layers.0.mlp.w1.output_mask\":\"" << h_mask << "\"";
+        }
+        if (include_pre_mask) {
+            m << ",\"model.layers.0.mlp.w1.pre_mask\":\"" << h_w1 << "\"";
+        }
+        m << "},"
+          << "\"weights_sha256\":\"" << weights_sha << "\""
+          << "},"
+          << "\"tensors\":{"
+          << "\"L0.in\":{\"block\":128,\"kind\":\"signs\",\"layer\":0,\"n\":128,\"parts\":{\"bits\":\"L0.in.bits\"},\"role\":\"signs\",\"shape\":[128],\"shard\":0}";
+        if (include_collision) {
+            m << ",\"model.layers.0.mlp.w1\":{\"code\":\"fq4\",\"effort\":\"1x\",\"kind\":\"packed\",\"layer\":0,"
+              << "\"parts\":{\"out_signs\":\"model.layers.0.mlp.w1.pre_mask.out_signs\",\"s_row\":\"model.layers.0.mlp.w1.pre_mask.s_row\",\"streams\":\"model.layers.0.mlp.w1.pre_mask.streams\"},"
+              << "\"role\":\"mlp\",\"rot_in\":128,\"rot_out\":32,\"shape\":[32,128],\"shard\":0,\"sign_in\":\"L0.in\",\"tile_order\":\"input_major\",\"unit\":0.125}";
+        }
+        if (include_mask_tensor) {
+            m << ",\"model.layers.0.mlp.w1.output_mask\":{\"dtype\":\"U8\",\"kind\":\"exact\",\"layer\":0,"
+              << "\"parts\":{\"data\":\"model.layers.0.mlp.w1.output_mask.data\"},\"role\":\"mlp\",\"shape\":[" << mask_shape_n << "],\"shard\":0}";
+        }
+        if (include_pre_mask) {
+            m << ",\"model.layers.0.mlp.w1.pre_mask\":{\"code\":\"fq4\",\"effort\":\"1x\",\"kind\":\"packed\",\"layer\":0,"
+              << "\"parts\":{\"out_signs\":\"model.layers.0.mlp.w1.pre_mask.out_signs\",\"s_row\":\"model.layers.0.mlp.w1.pre_mask.s_row\",\"streams\":\"model.layers.0.mlp.w1.pre_mask.streams\"},"
+              << "\"role\":\"mlp\",\"rot_in\":128,\"rot_out\":32,\"shape\":[32,128],\"shard\":0,\"sign_in\":\"L0.in\",\"tile_order\":\"input_major\",\"unit\":0.125}";
+        }
+        m << "},\"tile_order\":\"input_major\",\"version\":2}";
+        return m.str();
+    };
+
+    const std::string u_mf = make_mask_manifest(zero_sig, "[\"output_mask\"]", true, true, false);
+    const std::string sig = sha256_hex(u_mf.data(), u_mf.size());
+    const std::string s_mf = make_mask_manifest(sig, "[\"output_mask\"]", true, true, false);
+    const fs::path mf_path = tmp_dir / "fitq_manifest.json";
+    {
+        std::ofstream f(mf_path, std::ios::binary);
+        f.write(s_mf.data(), static_cast<std::streamsize>(s_mf.size()));
+    }
+
+    FitqArchive ar;
+    FitqOpenOptions opts;
+    opts.verify_signature = true;
+    opts.verify_weights_sha256 = true;
+    opts.verify_alignment = true;
+    opts.verify_all_tensors = true;
+    std::string err;
+    if (!ar.open(tmp_dir.string(), err, opts)) {
+        std::fprintf(stderr, "FAIL output_mask valid open: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+    CHECK(ar.has_required_feature("output_mask"), "has_required_feature(output_mask)");
+    const FitqTensor* tc = ar.find_canonical("model.layers.0.mlp.w1");
+    CHECK(tc != nullptr && tc->name == "model.layers.0.mlp.w1.pre_mask", "find_canonical resolves .pre_mask");
+    CHECK(tc != nullptr && tc->output_mask == "model.layers.0.mlp.w1.output_mask", "tensor.output_mask linked");
+
+    std::vector<uint32_t> mask_bits;
+    CHECK(tc != nullptr && ar.read_output_mask_bits(*tc, mask_bits, err), "read_output_mask_bits succeeds");
+    CHECK(mask_bits.size() == 1u && mask_bits[0] == expected_mask_word, "mask_bits exact LSB-first match");
+
+    // Canonical decode_tensor_f32 applies output_mask to zero masked rows; raw .pre_mask returns unmasked weights
+    std::vector<float> w_canon, w_pre, w_unmasked_rot(N * K), w_unmasked(N * K);
+    CHECK(ar.decode_tensor_f32("model.layers.0.mlp.w1", w_canon, err), "decode_tensor_f32 canonical");
+    CHECK(ar.decode_tensor_f32("model.layers.0.mlp.w1.pre_mask", w_pre, err), "decode_tensor_f32 pre_mask");
+    CHECK(decode_packed_matrix_rotated_f32(*fq4, packed_streams.data(), srow.data(), unit_val,
+                                           TileOrder::InputMajor, N, K, w_unmasked_rot.data()), "raw rotated decode");
+    CHECK(unrotate_matrix_f32(w_unmasked_rot.data(), N, K, 128, sign_in_words, 32, sign_out_word, w_unmasked.data()),
+          "raw unrotate");
+    CHECK(w_pre == w_unmasked, "raw .pre_mask decode matches unmasked weights identically");
+    for (size_t r = 0; r < N; ++r) {
+        for (size_t c = 0; c < K; ++c) {
+            const float expected = mask_u8[r] ? w_unmasked[r * K + c] : 0.0f;
+            CHECK(w_canon[r * K + c] == expected, "decode_tensor_f32 masked row exact match");
+        }
+    }
+
+    // linear_forward_ref_f32 with output_mask matches unmasked * mask for both rot_in=128 and rot_in=1
+    for (size_t rot_in : {size_t(128), size_t(1)}) {
+        const size_t M = 3;
+        std::vector<float> X(M * K), Y_unmasked(M * N), Y_masked(M * N);
+        for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin(static_cast<float>(i) * 0.23f + 0.1f);
+        CHECK(linear_forward_ref_f32(*fq4, packed_streams.data(), srow.data(), unit_val, TileOrder::InputMajor,
+                                     M, N, K, rot_in, (rot_in > 1) ? sign_in_words : nullptr,
+                                     32, sign_out_word, 128, X.data(), Y_unmasked.data(), nullptr),
+              "linear_forward_ref_f32 unmasked");
+        CHECK(linear_forward_ref_f32(*fq4, packed_streams.data(), srow.data(), unit_val, TileOrder::InputMajor,
+                                     M, N, K, rot_in, (rot_in > 1) ? sign_in_words : nullptr,
+                                     32, sign_out_word, 128, X.data(), Y_masked.data(), mask_bits.data()),
+              "linear_forward_ref_f32 masked");
+        for (size_t m = 0; m < M; ++m) {
+            for (size_t r = 0; r < N; ++r) {
+                const float want = mask_u8[r] ? Y_unmasked[m * N + r] : 0.0f;
+                CHECK(Y_masked[m * N + r] == want, "linear_forward_ref_f32 output_mask exact");
+            }
+        }
+    }
+    ar.close();
+
+    // Error paths for output_mask validation
+    FitqOpenOptions nsig_opts;
+    nsig_opts.verify_signature = false;
+    nsig_opts.verify_weights_sha256 = false;
+    nsig_opts.verify_alignment = false;
+    nsig_opts.verify_all_tensors = false;
+
+    auto expect_open_fails = [&](const std::string& mf_txt, const char* label) {
+        std::ofstream f(mf_path, std::ios::binary | std::ios::trunc);
+        f.write(mf_txt.data(), static_cast<std::streamsize>(mf_txt.size()));
+        f.close();
+        FitqArchive bad;
+        std::string berr;
+        CHECK(!bad.open(tmp_dir.string(), berr, nsig_opts), label);
+    };
+
+    expect_open_fails(make_mask_manifest(zero_sig, "", true, true, false),
+                      "output_mask tensors without required_features refused");
+    expect_open_fails(make_mask_manifest(zero_sig, "[\"output_mask\"]", false, false, false),
+                      "required_features=[output_mask] with zero masked pairs refused");
+    expect_open_fails(make_mask_manifest(zero_sig, "[\"output_mask\"]", false, true, false),
+                      "unpaired .pre_mask without .output_mask refused");
+    expect_open_fails(make_mask_manifest(zero_sig, "[\"output_mask\"]", true, false, false),
+                      "unpaired .output_mask without .pre_mask refused");
+    expect_open_fails(make_mask_manifest(zero_sig, "[\"output_mask\"]", true, true, true),
+                      "canonical stem collision with .pre_mask refused");
+    expect_open_fails(make_mask_manifest(zero_sig, "[\"output_mask\"]", true, true, false, N - 1),
+                      "mismatched .output_mask shape refused");
+    expect_open_fails(make_mask_manifest(zero_sig, "[\"output_mask\",\"unknown_ext\"]", true, true, false),
+                      "unknown required_features entry refused");
+
+    // Non-binary mask byte (2) refused by read_output_mask_bits and verify_all_tensors
+    {
+        std::vector<uint8_t> bad_mask = mask_u8;
+        bad_mask[5] = 2u;
+        parts[4].bytes = bad_mask;
+        const BuiltShard bad_sh = write_aligned_safetensors(tmp_dir, "model-00001-of-00001.safetensors", parts, true);
+        const std::string bad_h_mask = hash_concat({bad_mask});
+        std::string mf_nonbin = make_mask_manifest(zero_sig, "[\"output_mask\"]", true, true, false);
+        const size_t p_sha = mf_nonbin.find(sh.sha256);
+        if (p_sha != std::string::npos) mf_nonbin.replace(p_sha, sh.sha256.size(), bad_sh.sha256);
+        const size_t p_hm = mf_nonbin.find(h_mask);
+        if (p_hm != std::string::npos) mf_nonbin.replace(p_hm, h_mask.size(), bad_h_mask);
+        std::ofstream f(mf_path, std::ios::binary | std::ios::trunc);
+        f.write(mf_nonbin.data(), static_cast<std::streamsize>(mf_nonbin.size()));
+        f.close();
+
+        FitqArchive ar_nonbin;
+        std::string berr;
+        FitqOpenOptions v_opts = nsig_opts;
+        v_opts.verify_all_tensors = true;
+        CHECK(!ar_nonbin.open(tmp_dir.string(), berr, v_opts), "non-binary output_mask refused by verify_all_tensors");
+        CHECK(ar_nonbin.open(tmp_dir.string(), berr, nsig_opts), "lazy open succeeds before reading non-binary mask");
+        const FitqTensor* bt = ar_nonbin.find_canonical("model.layers.0.mlp.w1");
+        std::vector<uint32_t> bits;
+        CHECK(bt != nullptr && !ar_nonbin.read_output_mask_bits(*bt, bits, berr),
+              "non-binary output_mask byte refused by read_output_mask_bits");
+    }
+}
+
 void test_external_vectors_v2(const std::string& vec_dir) {
     const fs::path base(vec_dir);
     for (const char* sub : {"single", "sharded"}) {
@@ -863,6 +1113,7 @@ int main(int argc, char** argv) {
     test_block128_a8_and_fwht();
     test_normative_v2_weights_sha256();
     test_synthetic_v2_archive_rowtable_and_errors();
+    test_output_mask_feature();
 
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--vectors-v2") == 0) {

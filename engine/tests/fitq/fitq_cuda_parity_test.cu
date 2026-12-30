@@ -905,7 +905,486 @@ void bench_dense_decode_m1(FitqWorkspace& ws, cudaStream_t stream) {
     cudaFree(d_y);
 }
 
+void test_output_mask_and_f16_io_parity(FitqWorkspace& ws, cudaStream_t stream) {
+    const uint32_t N = 256u, K = 256u;
+    const uint32_t ldx = K + 16u, ldy = N + 16u;
+    const FitqCode code = FitqCode::Fq4;
+    const FitqCodeSpec* spec = code_spec(code);
+    CHECK(spec != nullptr, "mask/f16 code_spec");
+    if (!spec) return;
+
+    for (uint32_t rot_in : {128u, 1u}) {
+        for (uint32_t rot_out : {128u, 1u}) {
+            uint32_t seed = 0x4A5B0001u ^ (rot_in << 4) ^ rot_out;
+            const size_t w_bytes = static_cast<size_t>(N / 16u) * (K / 16u) * static_cast<size_t>(spec->W) * 4u;
+            std::vector<uint8_t> h_w(w_bytes);
+            for (auto& b : h_w) b = static_cast<uint8_t>(xorshift32(seed) & 0xFFu);
+            std::vector<float> h_srow(N);
+            for (uint32_t r = 0; r < N; ++r) {
+                h_srow[r] = 0.04f + 0.08f * static_cast<float>(xorshift32(seed) & 255u) / 255.0f;
+            }
+            auto h_sin = rand_words(K / 32u, seed ^ 0x1111u);
+            auto h_sout = rand_words(N / 32u, seed ^ 0x2222u);
+            std::vector<uint32_t> h_mask(N / 32u, 0u);
+            for (uint32_t r = 0; r < N; ++r) {
+                if ((r % 3u) != 0u && (r % 11u) != 0u) h_mask[r >> 5] |= (1u << (r & 31u));
+            }
+            const float unit = 0.125f;
+
+            FitqUploadMatrixDesc ud{};
+            ud.code = code; ud.src_order = TileOrder::InputMajor;
+            ud.N = N; ud.K = K; ud.rot_in = rot_in; ud.rot_out = rot_out;
+            ud.a8_block_size = 128u; ud.unit = unit;
+            ud.h_weights = h_w.data(); ud.weight_bytes = h_w.size();
+            ud.h_srow_fp32 = h_srow.data();
+            ud.h_sign_in = (rot_in > 1u) ? h_sin.data() : nullptr;
+            ud.h_sign_out = (rot_out > 1u) ? h_sout.data() : nullptr;
+            ud.h_output_mask = h_mask.data();
+
+            const size_t dbytes = fitq_matrix_device_bytes(ud);
+            void* d_buf = nullptr;
+            CHECK(cudaMalloc(&d_buf, dbytes) == cudaSuccess, "mask malloc mat");
+            FitqDeviceMatrix dmat{};
+            std::string err;
+            CHECK(fitq_upload_matrix(ud, d_buf, dbytes, dmat, stream, err), ("mask upload: " + err).c_str());
+            CHECK(dmat.d_output_mask != nullptr, "dmat.d_output_mask populated");
+
+            // 1. Dequantization with output_mask
+            {
+                std::vector<float> cpu_rot(static_cast<size_t>(N) * K), cpu_w(static_cast<size_t>(N) * K);
+                CHECK(decode_packed_matrix_rotated_f32(*spec, reinterpret_cast<const uint32_t*>(h_w.data()),
+                                                       h_srow.data(), unit, TileOrder::InputMajor, N, K, cpu_rot.data()),
+                      "mask deq cpu rot");
+                CHECK(unrotate_matrix_f32(cpu_rot.data(), N, K, rot_in, ud.h_sign_in, rot_out, ud.h_sign_out, cpu_w.data()),
+                      "mask deq cpu unrot");
+                for (uint32_t r = 0; r < N; ++r) {
+                    if (((h_mask[r >> 5] >> (r & 31u)) & 1u) == 0u) {
+                        std::fill(cpu_w.begin() + static_cast<size_t>(r) * K,
+                                  cpu_w.begin() + static_cast<size_t>(r + 1u) * K, 0.0f);
+                    }
+                }
+                float* d_deq = nullptr;
+                CHECK(cudaMalloc(&d_deq, cpu_w.size() * sizeof(float)) == cudaSuccess, "mask malloc deq");
+                CHECK(fitq_dequant_matrix_f32(dmat, d_deq, stream, err), "mask fitq_dequant_matrix_f32");
+                std::vector<float> gpu_w(cpu_w.size());
+                CHECK(cudaMemcpyAsync(gpu_w.data(), d_deq, cpu_w.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                      "mask deq d2h");
+                CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "mask deq sync");
+                cudaFree(d_deq);
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "mask dequant (rot_in=%u rot_out=%u)", rot_in, rot_out);
+                check_parity_f32(cpu_w.data(), gpu_w.data(), cpu_w.size(), 0.0, 2e-4, lbl);
+                for (uint32_t r = 0; r < N; ++r) {
+                    if (((h_mask[r >> 5] >> (r & 31u)) & 1u) == 0u) {
+                        for (uint32_t c = 0; c < K; ++c) CHECK(gpu_w[static_cast<size_t>(r) * K + c] == 0.0f, "masked deq row strictly zero");
+                    }
+                }
+            }
+
+            // 2. FP32 linear (M={1,4,64}, accumulate={false,true}) with output_mask
+            for (uint32_t M : {1u, 4u, 64u}) {
+                for (bool acc : {false, true}) {
+                    auto h_x = rand_f32(static_cast<size_t>(M) * K, seed ^ (M * 17u) ^ (acc ? 3u : 0u));
+                    auto h_init = rand_f32(static_cast<size_t>(M) * N, seed ^ (M * 29u) ^ 7u, 0.8f);
+                    std::vector<float> cpu_y(static_cast<size_t>(M) * N);
+                    CHECK(linear_forward_ref_f32(*spec, h_w.data(), h_srow.data(), unit, TileOrder::InputMajor,
+                                                 M, N, K, rot_in, ud.h_sign_in, rot_out, ud.h_sign_out, 128u,
+                                                 h_x.data(), cpu_y.data(), h_mask.data()),
+                          "mask linear cpu ref");
+                    if (acc) {
+                        for (size_t i = 0; i < cpu_y.size(); ++i) cpu_y[i] += h_init[i];
+                    }
+                    float *d_x = nullptr, *d_y = nullptr;
+                    CHECK(cudaMalloc(&d_x, h_x.size() * 4u) == cudaSuccess, "mask lin d_x");
+                    CHECK(cudaMalloc(&d_y, cpu_y.size() * 4u) == cudaSuccess, "mask lin d_y");
+                    CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * 4u, cudaMemcpyHostToDevice, stream) == cudaSuccess, "mask lin copy x");
+                    if (acc) {
+                        CHECK(cudaMemcpyAsync(d_y, h_init.data(), h_init.size() * 4u, cudaMemcpyHostToDevice, stream) == cudaSuccess, "mask lin copy y");
+                    } else {
+                        CHECK(cudaMemsetAsync(d_y, 0x7F, cpu_y.size() * 4u, stream) == cudaSuccess, "mask lin poison y");
+                    }
+                    CHECK(fitq_linear_forward_f32(dmat, ws, d_x, d_y, M, false, acc, stream, err), ("mask linear: " + err).c_str());
+                    std::vector<float> gpu_y(cpu_y.size());
+                    CHECK(cudaMemcpyAsync(gpu_y.data(), d_y, gpu_y.size() * 4u, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "mask lin d2h");
+                    CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "mask lin sync");
+                    cudaFree(d_x); cudaFree(d_y);
+                    char lbl[160];
+                    std::snprintf(lbl, sizeof(lbl), "mask linear M=%u acc=%d rot_in=%u rot_out=%u", M, acc ? 1 : 0, rot_in, rot_out);
+                    check_parity_f32(cpu_y.data(), gpu_y.data(), cpu_y.size(), 1e-3, 5e-4, lbl);
+                    for (uint32_t m = 0; m < M; ++m) {
+                        for (uint32_t r = 0; r < N; ++r) {
+                            if (((h_mask[r >> 5] >> (r & 31u)) & 1u) == 0u) {
+                                const float want = acc ? h_init[static_cast<size_t>(m) * N + r] : 0.0f;
+                                CHECK(gpu_y[static_cast<size_t>(m) * N + r] == want, "masked linear output exact");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. BF16/FP16 I/O (fitq_linear_forward_f16_to_f32 & fitq_linear_forward_f16_to_f16) with output_mask
+            if (rot_in == 128u) {
+                for (uint32_t M : {1u, 4u, 64u}) {
+                    for (int is_bf16 : {0, 1}) {
+                        for (bool acc : {false, true}) {
+                            std::vector<uint16_t> h_x16(static_cast<size_t>(M) * ldx, 0u);
+                            std::vector<float> h_xf(static_cast<size_t>(M) * K, 0.0f);
+                            std::vector<uint16_t> h_init16(static_cast<size_t>(M) * ldy, 0u);
+                            std::vector<float> h_initf(static_cast<size_t>(M) * N, 0.0f);
+                            for (uint32_t m = 0; m < M; ++m) {
+                                for (uint32_t c = 0; c < K; ++c) {
+                                    const float raw = (static_cast<float>(static_cast<int>(xorshift32(seed) & 2047u) - 1024)) / 1024.0f;
+                                    if (is_bf16) {
+                                        const uint16_t b = f32_to_bf16_bits(raw);
+                                        h_x16[static_cast<size_t>(m) * ldx + c] = b;
+                                        h_xf[static_cast<size_t>(m) * K + c] = bf16_bits_to_f32(b);
+                                    } else {
+                                        const uint16_t h = f32_to_f16(raw);
+                                        h_x16[static_cast<size_t>(m) * ldx + c] = h;
+                                        h_xf[static_cast<size_t>(m) * K + c] = f16_to_f32(h);
+                                    }
+                                }
+                                for (uint32_t r = 0; r < N; ++r) {
+                                    const float raw = (static_cast<float>(static_cast<int>(xorshift32(seed) & 1023u) - 512)) / 512.0f;
+                                    if (is_bf16) {
+                                        const uint16_t b = f32_to_bf16_bits(raw);
+                                        h_init16[static_cast<size_t>(m) * ldy + r] = b;
+                                        h_initf[static_cast<size_t>(m) * N + r] = bf16_bits_to_f32(b);
+                                    } else {
+                                        const uint16_t h = f32_to_f16(raw);
+                                        h_init16[static_cast<size_t>(m) * ldy + r] = h;
+                                        h_initf[static_cast<size_t>(m) * N + r] = f16_to_f32(h);
+                                    }
+                                }
+                            }
+                            std::vector<float> cpu_y(static_cast<size_t>(M) * N);
+                            CHECK(linear_forward_ref_f32(*spec, h_w.data(), h_srow.data(), unit, TileOrder::InputMajor,
+                                                         M, N, K, rot_in, ud.h_sign_in, rot_out, ud.h_sign_out, 128u,
+                                                         h_xf.data(), cpu_y.data(), h_mask.data()),
+                                  "f16_to_f16 cpu ref");
+                            if (acc) {
+                                for (size_t i = 0; i < cpu_y.size(); ++i) cpu_y[i] += h_initf[i];
+                            }
+
+                            uint16_t *d_x16 = nullptr, *d_y16 = nullptr;
+                            CHECK(cudaMalloc(&d_x16, h_x16.size() * 2u) == cudaSuccess, "f16io d_x16");
+                            CHECK(cudaMalloc(&d_y16, h_init16.size() * 2u) == cudaSuccess, "f16io d_y16");
+                            CHECK(cudaMemcpyAsync(d_x16, h_x16.data(), h_x16.size() * 2u, cudaMemcpyHostToDevice, stream) == cudaSuccess, "f16io copy x");
+                            CHECK(cudaMemcpyAsync(d_y16, h_init16.data(), h_init16.size() * 2u, cudaMemcpyHostToDevice, stream) == cudaSuccess, "f16io copy y");
+                            CHECK(fitq_linear_forward_f16_to_f16(dmat, ws, d_x16, d_y16, M, ldx, ldy, is_bf16 != 0, acc, stream, err),
+                                  ("fitq_linear_forward_f16_to_f16: " + err).c_str());
+                            std::vector<uint16_t> h_y16(h_init16.size());
+                            CHECK(cudaMemcpyAsync(h_y16.data(), d_y16, h_y16.size() * 2u, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "f16io d2h");
+                            CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "f16io sync");
+                            cudaFree(d_x16); cudaFree(d_y16);
+
+                            std::vector<float> gpu_yf(static_cast<size_t>(M) * N);
+                            for (uint32_t m = 0; m < M; ++m) {
+                                for (uint32_t r = 0; r < N; ++r) {
+                                    const uint16_t raw = h_y16[static_cast<size_t>(m) * ldy + r];
+                                    gpu_yf[static_cast<size_t>(m) * N + r] = is_bf16 ? bf16_bits_to_f32(raw) : f16_to_f32(raw);
+                                }
+                            }
+                            char lbl[160];
+                            std::snprintf(lbl, sizeof(lbl), "f16_to_f16 M=%u bf16=%d acc=%d rot_out=%u", M, is_bf16, acc ? 1 : 0, rot_out);
+                            check_parity_f32(cpu_y.data(), gpu_yf.data(), cpu_y.size(), is_bf16 ? 2e-2 : 5e-3, is_bf16 ? 2e-2 : 5e-3, lbl);
+                        }
+                    }
+                }
+            }
+            cudaFree(d_buf);
+        }
+    }
+}
+
+void test_relu2_moe_with_output_mask_parity(FitqWorkspace& ws, cudaStream_t stream) {
+    constexpr uint32_t kExperts = 8;
+    constexpr uint32_t kTopK = 4;
+    constexpr uint32_t kHidden = 256;
+    static constexpr FitqCode kSc0Codes[kExperts] = {
+        FitqCode::Fq2p5, FitqCode::Fq3, FitqCode::Fq3p5, FitqCode::Fq4,
+        FitqCode::Fq3, FitqCode::Fq3p5, FitqCode::Fq4, FitqCode::Fq2p5
+    };
+    static constexpr FitqCode kMixedCodes[kExperts] = {
+        FitqCode::Fq2, FitqCode::Fq3, FitqCode::Fq4, FitqCode::Fq6,
+        FitqCode::Plain8, FitqCode::Fq3p5, FitqCode::Fq2p5, FitqCode::Fq5
+    };
+
+    auto run_relu2_suite = [&](const FitqCode* codes, uint32_t kInter, uint32_t a8_blk,
+                               uint32_t rot_in, uint32_t rot_out, float clamp_scale, const char* tag) {
+        uint32_t seed = 0x7E100001u ^ (kInter << 3) ^ (a8_blk << 1) ^ rot_in ^ (rot_out << 2) ^
+                        (clamp_scale > 0.0f ? 0x55u : 0xAAu);
+        auto h_w1_sin = rand_words(kHidden / 32u, seed ^ 0x1111u);
+        uint32_t* d_w1_sin = nullptr;
+        if (rot_in > 1u) {
+            CHECK(cudaMalloc(&d_w1_sin, h_w1_sin.size() * 4u) == cudaSuccess, "malloc relu2 w1_sin");
+            CHECK(cudaMemcpyAsync(d_w1_sin, h_w1_sin.data(), h_w1_sin.size() * 4u, cudaMemcpyHostToDevice, stream) == cudaSuccess,
+                  "copy relu2 w1_sin");
+        }
+
+        FitqMoeLayerDevice layer{};
+        layer.n_experts = kExperts;
+        layer.hidden_dim = kHidden;
+        layer.inter_dim = kInter;
+        layer.a8_block_size = a8_blk;
+        layer.fused_gate_up = true;
+        layer.interleaved_gate_up = false;
+        layer.activation = FitqMoeActivation::Relu2;
+        layer.relu2_clamp_scale = clamp_scale;
+        layer.shared_gu_rot_in = rot_in;
+        layer.d_shared_gu_sign_in = d_w1_sin;
+        layer.h_gate_up.resize(kExperts);
+        layer.h_down.resize(kExperts);
+
+        std::vector<void*> allocs;
+        std::vector<std::vector<uint8_t>> w1_w(kExperts), w2_w(kExperts);
+        std::vector<std::vector<float>> w1_sr(kExperts), w2_sr(kExperts);
+        std::vector<std::vector<uint32_t>> w1_sout(kExperts), w1_mask(kExperts);
+        std::vector<std::vector<uint32_t>> w2_sin(kExperts), w2_sout(kExperts), w2_mask(kExperts);
+        std::vector<FitqDeviceExpertDesc> h_dw1(kExperts), h_dw2(kExperts);
+        std::string err;
+
+        for (uint32_t e = 0; e < kExperts; ++e) {
+            const FitqCodeSpec* sp = code_spec(codes[e]);
+            const bool is_p8 = (codes[e] == FitqCode::Plain8);
+            const float unit = is_p8 ? 1.0f : 0.125f;
+            auto build = [&](uint32_t N, uint32_t K, std::vector<uint8_t>& w, std::vector<float>& sr,
+                             std::vector<uint32_t>& sin, std::vector<uint32_t>& sout, std::vector<uint32_t>& mask,
+                             bool with_mask, const uint32_t* shared_sin,
+                             FitqDeviceMatrix& dm, FitqDeviceExpertDesc& desc) {
+                w.resize(is_p8 ? (static_cast<size_t>(N) * K)
+                               : (static_cast<size_t>(N / 16u) * (K / 16u) * static_cast<size_t>(sp->W) * 4u));
+                for (auto& b : w) b = static_cast<uint8_t>(xorshift32(seed) & 0xFFu);
+                sr.resize(N);
+                for (auto& v : sr) v = 0.05f + 0.1f * (static_cast<float>(xorshift32(seed) & 255u) / 255.0f);
+                sin = rand_words(K / 32u, xorshift32(seed));
+                sout = rand_words(N / 32u, xorshift32(seed));
+                mask.clear();
+                if (with_mask) {
+                    mask.assign(N / 32u, 0u);
+                    for (uint32_t r = 0; r < N; ++r) {
+                        if (((r + e) % 3u) != 0u) mask[r >> 5] |= (1u << (r & 31u));
+                    }
+                }
+                FitqUploadMatrixDesc ud{};
+                ud.code = codes[e]; ud.src_order = TileOrder::InputMajor;
+                ud.N = N; ud.K = K; ud.rot_in = rot_in; ud.rot_out = rot_out;
+                ud.a8_block_size = a8_blk; ud.unit = unit;
+                ud.h_weights = w.data(); ud.weight_bytes = w.size(); ud.h_srow_fp32 = sr.data();
+                ud.h_sign_in = (rot_in > 1u && shared_sin == nullptr) ? sin.data() : nullptr;
+                ud.d_sign_in_shared = (rot_in > 1u) ? shared_sin : nullptr;
+                ud.h_sign_out = (rot_out > 1u) ? sout.data() : nullptr;
+                ud.h_output_mask = mask.empty() ? nullptr : mask.data();
+                const size_t nb = fitq_matrix_device_bytes(ud);
+                void* buf = nullptr;
+                CHECK(cudaMalloc(&buf, nb) == cudaSuccess, "malloc relu2 mat");
+                allocs.push_back(buf);
+                CHECK(fitq_upload_matrix(ud, buf, nb, dm, stream, err), ("upload relu2 mat: " + err).c_str());
+                desc.code = static_cast<uint8_t>(dm.code);
+                desc.needs_s8_bias = dm.needs_s8_bias ? 1u : 0u;
+                desc.w_words = static_cast<uint16_t>(sp->W);
+                desc.rot_in = dm.rot_in; desc.rot_out = dm.rot_out;
+                desc.unit = dm.unit; desc.centre = dm.centre;
+                desc.d_weights = dm.d_weights; desc.d_srow = dm.d_srow;
+                desc.d_sign_in = dm.d_sign_in; desc.d_sign_out = dm.d_sign_out;
+                desc.d_output_mask = dm.d_output_mask;
+            };
+            // Half of experts have w1 output_mask; every 3rd expert also has w2 output_mask
+            build(kInter, kHidden, w1_w[e], w1_sr[e], w2_sin[e], w1_sout[e], w1_mask[e], (e % 2u) == 0u, d_w1_sin,
+                  layer.h_gate_up[e], h_dw1[e]);
+            build(kHidden, kInter, w2_w[e], w2_sr[e], w2_sin[e], w2_sout[e], w2_mask[e], (e % 3u) == 0u, nullptr,
+                  layer.h_down[e], h_dw2[e]);
+        }
+
+        FitqDeviceExpertDesc *dw1 = nullptr, *dw2 = nullptr;
+        CHECK(cudaMalloc(&dw1, kExperts * sizeof(FitqDeviceExpertDesc)) == cudaSuccess, "malloc relu2 dw1");
+        CHECK(cudaMalloc(&dw2, kExperts * sizeof(FitqDeviceExpertDesc)) == cudaSuccess, "malloc relu2 dw2");
+        CHECK(cudaMemcpyAsync(dw1, h_dw1.data(), kExperts * sizeof(FitqDeviceExpertDesc), cudaMemcpyHostToDevice, stream) == cudaSuccess, "copy dw1");
+        CHECK(cudaMemcpyAsync(dw2, h_dw2.data(), kExperts * sizeof(FitqDeviceExpertDesc), cudaMemcpyHostToDevice, stream) == cudaSuccess, "copy dw2");
+        layer.d_gate_up = dw1;
+        layer.d_down = dw2;
+
+        for (uint32_t M : {1u, 4u, 64u}) {
+            auto hx = rand_f32(M * kHidden, seed ^ (M * 19u), 0.45f);
+            auto hinit = rand_f32(M * kHidden, seed ^ (M * 37u), 0.25f);
+            std::vector<int32_t> hids(M * kTopK);
+            std::vector<float> hw(M * kTopK, 0.25f);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t k = 0; k < kTopK; ++k) hids[m * kTopK + k] = static_cast<int32_t>((m + k * 2u) % kExperts);
+            }
+            const bool acc = (M == 4u);
+            std::vector<float> cpu_y(M * kHidden, 0.0f);
+            if (acc) cpu_y = hinit;
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t k = 0; k < kTopK; ++k) {
+                    const uint32_t e = static_cast<uint32_t>(hids[m * kTopK + k]);
+                    const FitqCodeSpec* sp = code_spec(codes[e]);
+                    const float unit = (codes[e] == FitqCode::Plain8) ? 1.0f : 0.125f;
+                    std::vector<float> mid(kInter), act(kInter), out_e(kHidden);
+                    CHECK(linear_forward_ref_f32(*sp, w1_w[e].data(), w1_sr[e].data(), unit, TileOrder::InputMajor,
+                                                 1, kInter, kHidden, rot_in, (rot_in > 1u) ? h_w1_sin.data() : nullptr,
+                                                 rot_out, (rot_out > 1u) ? w1_sout[e].data() : nullptr, a8_blk,
+                                                 hx.data() + m * kHidden, mid.data(),
+                                                 w1_mask[e].empty() ? nullptr : w1_mask[e].data()),
+                          "cpu relu2 w1");
+                    for (uint32_t i = 0; i < kInter; ++i) {
+                        const float v = mid[i];
+                        if (v <= 0.0f) {
+                            act[i] = 0.0f;
+                        } else {
+                            const float c = (clamp_scale > 0.0f) ? (clamp_scale * std::tanh(v / clamp_scale)) : v;
+                            act[i] = (c > 0.0f) ? (c * c) : 0.0f;
+                        }
+                    }
+                    CHECK(linear_forward_ref_f32(*sp, w2_w[e].data(), w2_sr[e].data(), unit, TileOrder::InputMajor,
+                                                 1, kHidden, kInter, rot_in, (rot_in > 1u) ? w2_sin[e].data() : nullptr,
+                                                 rot_out, (rot_out > 1u) ? w2_sout[e].data() : nullptr, a8_blk,
+                                                 act.data(), out_e.data(),
+                                                 w2_mask[e].empty() ? nullptr : w2_mask[e].data()),
+                          "cpu relu2 w2");
+                    for (uint32_t j = 0; j < kHidden; ++j) cpu_y[m * kHidden + j] += hw[m * kTopK + k] * out_e[j];
+                }
+            }
+
+            float *dx = nullptr, *dy = nullptr, *dw = nullptr;
+            int32_t* dids = nullptr;
+            CHECK(cudaMalloc(&dx, hx.size() * 4u) == cudaSuccess, "relu2 malloc dx");
+            CHECK(cudaMalloc(&dy, cpu_y.size() * 4u) == cudaSuccess, "relu2 malloc dy");
+            CHECK(cudaMalloc(&dw, hw.size() * 4u) == cudaSuccess, "relu2 malloc dw");
+            CHECK(cudaMalloc(&dids, hids.size() * 4u) == cudaSuccess, "relu2 malloc dids");
+            CHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * 4u, cudaMemcpyHostToDevice, stream) == cudaSuccess, "relu2 copy dx");
+            if (acc) {
+                CHECK(cudaMemcpyAsync(dy, hinit.data(), hinit.size() * 4u, cudaMemcpyHostToDevice, stream) == cudaSuccess, "relu2 copy y init");
+            }
+            CHECK(cudaMemcpyAsync(dw, hw.data(), hw.size() * 4u, cudaMemcpyHostToDevice, stream) == cudaSuccess, "relu2 copy dw");
+            CHECK(cudaMemcpyAsync(dids, hids.data(), hids.size() * 4u, cudaMemcpyHostToDevice, stream) == cudaSuccess, "relu2 copy dids");
+
+            if (!fitq_moe_forward_f32(layer, ws, dx, dids, dw, dy, M, kTopK, acc, stream, err)) {
+                std::fprintf(stderr, "FAIL relu2 MoE(%s, M=%u): %s\n", tag, M, err.c_str());
+                ++g_failures;
+            }
+            std::vector<float> gpu_y(cpu_y.size());
+            CHECK(cudaMemcpyAsync(gpu_y.data(), dy, gpu_y.size() * 4u, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "relu2 copy dy");
+            CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "relu2 sync");
+
+            char lbl[160];
+            std::snprintf(lbl, sizeof(lbl), "relu2 MoE %s (M=%u, acc=%d)", tag, M, acc ? 1 : 0);
+            check_parity_f32(cpu_y.data(), gpu_y.data(), cpu_y.size(), 5e-3, 1e-3, lbl);
+
+            // Bitwise determinism across repeated runs on zero-atomic paths
+            if (!acc && (M <= 16u || a8_blk == 128u)) {
+                CHECK(cudaMemsetAsync(dy, 0, gpu_y.size() * 4u, stream) == cudaSuccess, "relu2 det zero");
+                CHECK(fitq_moe_forward_f32(layer, ws, dx, dids, dw, dy, M, kTopK, false, stream, err), "relu2 det repeat");
+                std::vector<float> gpu_y2(cpu_y.size());
+                CHECK(cudaMemcpyAsync(gpu_y2.data(), dy, gpu_y2.size() * 4u, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "relu2 det d2h");
+                CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "relu2 det sync");
+                CHECK(std::memcmp(gpu_y.data(), gpu_y2.data(), gpu_y.size() * sizeof(float)) == 0,
+                      "relu2 MoE bitwise determinism across repeated runs");
+            }
+
+            cudaFree(dx); cudaFree(dy); cudaFree(dw); cudaFree(dids);
+        }
+
+        cudaFree(dw1); cudaFree(dw2);
+        if (d_w1_sin) cudaFree(d_w1_sin);
+        for (void* p : allocs) cudaFree(p);
+    };
+
+    // 1. SC0 fast path (decode M=1 k_splits=2, M=4 dedup, M=64 FP16-staged 4w_k128 TC), clamped ReLU^2 (scale=16)
+    run_relu2_suite(kSc0Codes, 512u, 128u, 128u, 128u, 16.0f, "sc0-clamped16-a8_128");
+    // 2. Mixed V4 + non-V4 (Plain8/Fq2/Fq6) + unclamped ReLU^2 (scale=0)
+    run_relu2_suite(kMixedCodes, 256u, 128u, 128u, 128u, 0.0f, "mixed-unclamped-a8_128");
+    // 3. Whole-token A8 (a8_blk=0 -> EPILOGUE_MODE=0/1 + fitq_moe_mid_epilogue_kernel with ReLU^2 & output_mask)
+    run_relu2_suite(kSc0Codes, 256u, 0u, 128u, 128u, 16.0f, "sc0-clamped16-a8_0");
+    // 4. Unrotated fallback path (rot_in=1, rot_out=1 -> fitq_moe_relu2_kernel + output_mask)
+    run_relu2_suite(kMixedCodes, 128u, 128u, 1u, 1u, 16.0f, "fallback-unrot-clamped16");
+}
+
 }  // namespace
+
+void test_narrow_splitk_determinism(FitqWorkspace& ws, cudaStream_t stream) {
+    struct Case {
+        FitqCode code;
+        uint32_t N;
+        uint32_t K;
+        uint32_t rot_out;
+    };
+    const Case cases[] = {
+        {FitqCode::Fq6, 256u, 3072u, 128u},
+        {FitqCode::Plain8, 768u, 3072u, 128u},
+        {FitqCode::Fq4, 256u, 2048u, 1u},
+    };
+    uint32_t seed = 0x51A7BEEFu;
+    for (const auto& tc : cases) {
+        const FitqCodeSpec* spec = code_spec(tc.code);
+        CHECK(spec != nullptr, "splitk det spec");
+        if (!spec) continue;
+        const size_t w_bytes = (tc.code == FitqCode::Plain8)
+            ? (static_cast<size_t>(tc.N) * tc.K)
+            : (static_cast<size_t>(tc.N / 16u) * (tc.K / 16u) * static_cast<size_t>(spec->W) * 4u);
+        std::vector<uint8_t> h_w(w_bytes);
+        for (auto& b : h_w) b = static_cast<uint8_t>(xorshift32(seed) & 0xFFu);
+        std::vector<float> h_srow(tc.N);
+        for (uint32_t r = 0; r < tc.N; ++r) {
+            h_srow[r] = 0.03f + 0.06f * static_cast<float>(xorshift32(seed) & 255u) / 255.0f;
+        }
+        auto h_sin = rand_words(tc.K / 32u, seed ^ 0x1357u);
+        auto h_sout = rand_words(tc.N / 32u, seed ^ 0x2468u);
+        const float unit = (tc.code == FitqCode::Plain8) ? 1.0f : 0.08f;
+
+        FitqUploadMatrixDesc ud{};
+        ud.code = tc.code; ud.src_order = TileOrder::InputMajor;
+        ud.N = tc.N; ud.K = tc.K; ud.rot_in = 128u; ud.rot_out = tc.rot_out;
+        ud.a8_block_size = 128u; ud.unit = unit;
+        ud.h_weights = h_w.data(); ud.weight_bytes = h_w.size();
+        ud.h_srow_fp32 = h_srow.data();
+        ud.h_sign_in = h_sin.data();
+        ud.h_sign_out = (tc.rot_out > 1u) ? h_sout.data() : nullptr;
+
+        const size_t dbytes = fitq_matrix_device_bytes(ud);
+        void* d_buf = nullptr;
+        CHECK(cudaMalloc(&d_buf, dbytes) == cudaSuccess, "splitk det malloc");
+        FitqDeviceMatrix dmat{};
+        std::string err;
+        CHECK(fitq_upload_matrix(ud, d_buf, dbytes, dmat, stream, err), ("splitk det upload: " + err).c_str());
+
+        for (uint32_t M : {1u, 4u}) {
+            auto h_x = rand_f32(static_cast<size_t>(M) * tc.K, seed ^ (M * 41u));
+            std::vector<float> cpu_y(static_cast<size_t>(M) * tc.N);
+            CHECK(linear_forward_ref_f32(*spec, h_w.data(), h_srow.data(), unit, TileOrder::InputMajor,
+                                         M, tc.N, tc.K, 128u, h_sin.data(), tc.rot_out,
+                                         (tc.rot_out > 1u) ? h_sout.data() : nullptr, 128u,
+                                         h_x.data(), cpu_y.data()),
+                  "splitk det cpu ref");
+            float *d_x = nullptr, *d_y = nullptr;
+            CHECK(cudaMalloc(&d_x, h_x.size() * 4u) == cudaSuccess, "splitk det d_x");
+            CHECK(cudaMalloc(&d_y, cpu_y.size() * 4u) == cudaSuccess, "splitk det d_y");
+            CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * 4u, cudaMemcpyHostToDevice, stream) == cudaSuccess, "splitk det h2d");
+
+            std::vector<float> ref_gpu(cpu_y.size()), cur_gpu(cpu_y.size());
+            for (int iter = 0; iter < 16; ++iter) {
+                CHECK(cudaMemsetAsync(d_y, 0x7F, cpu_y.size() * 4u, stream) == cudaSuccess, "splitk det poison");
+                CHECK(fitq_linear_forward_f32(dmat, ws, d_x, d_y, M, false, false, stream, err),
+                      ("splitk det fwd: " + err).c_str());
+                CHECK(cudaMemcpyAsync(cur_gpu.data(), d_y, cur_gpu.size() * 4u, cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                      "splitk det d2h");
+                CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "splitk det sync");
+                if (iter == 0) {
+                    ref_gpu = cur_gpu;
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "splitk det parity %s N=%u K=%u M=%u", spec->name, tc.N, tc.K, M);
+                    check_parity_f32(cpu_y.data(), ref_gpu.data(), ref_gpu.size(), 1e-3, 1e-3, lbl);
+                } else {
+                    CHECK(std::memcmp(ref_gpu.data(), cur_gpu.data(), ref_gpu.size() * 4u) == 0,
+                          "narrow-N Split-K output must be bit-exact deterministic across repeated runs");
+                }
+            }
+            cudaFree(d_x);
+            cudaFree(d_y);
+        }
+        cudaFree(d_buf);
+    }
+}
 
 int main(int argc, char** argv) {
     bool run_bench = false;
@@ -957,6 +1436,11 @@ int main(int argc, char** argv) {
 
     // 5. Native FITQ INT8 TC dense prefill (FP16 + BF16 + strided ldx/ldy + fused rot_out=128)
     test_dense_prefill_tc_f16_bf16_parity(ws, stream);
+
+    // 6. output_mask + BF16/FP16 I/O + Relu2 MoE (clamped & unclamped, SC0 + mixed + whole-token A8 + fallback)
+    test_output_mask_and_f16_io_parity(ws, stream);
+    test_relu2_moe_with_output_mask_parity(ws, stream);
+    test_narrow_splitk_determinism(ws, stream);
 
     ws.release();
     cudaStreamDestroy(stream);
