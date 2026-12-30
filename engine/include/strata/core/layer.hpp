@@ -595,13 +595,14 @@ bool embed_row(const WeightTable& tables, const ModelGeometry& g, int64_t token,
 ///
 /// `R` is read from `bb.R` and the result goes to `logits`, which the caller sizes at `output.weight`'s `ne1`
 /// (the vocabulary).  `bb.head_q8k` and `bb.mixed` are scratch.
+/// Optional diagnostic: copy n_embd floats to host before quantization or projection.
 bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb, float* logits,
-             void* stream, std::string& err);
+             void* stream, std::string& err, float* pre_head = nullptr);
 
 /// Compute the final residual mix in bb.mixed, before the output projection. This is shared by the
 /// canonical and experimental native head so only the projection's arithmetic changes in their A/B test.
 bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
-                 void* stream, std::string& err);
+                 void* stream, std::string& err, float* pre_head = nullptr);
 
 /// THE PER-LAYER OP ORDER of `phases/phase-2-correct-engine.md` P2.S5, architecture Ă„â€šĂ˘â‚¬ĹľÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ‹ÂÄ‚ËĂ˘â‚¬ĹˇĂ‚Â¬Ă„Ä…Ă‹â€ˇÄ‚â€žĂ˘â‚¬ĹˇÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ˘â‚¬ĹˇÄ‚â€šĂ‚Â§6.1, for ONE layer:
 ///

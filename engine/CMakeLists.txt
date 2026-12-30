@@ -707,6 +707,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(rope_q64_test PRIVATE include)
   add_test(NAME rope_q64_test COMMAND rope_q64_test)
 
+  add_executable(kld_cert_test tests/core/kld_cert_test.cpp)
+  target_include_directories(kld_cert_test PRIVATE include)
+  add_test(NAME kld_cert_test COMMAND kld_cert_test)
+
   # #4870 mid-coverage adaptive defaults (every 2 / 192 swaps / decay 0.92) are opt-in (STRATA_ADAPT_MID=1): header-only rule, no GPU
   add_executable(adapt_coverage_rules_test src/core/adapt_coverage_rules_test.cpp)
   target_include_directories(adapt_coverage_rules_test PRIVATE include)

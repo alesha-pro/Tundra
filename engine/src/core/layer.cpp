@@ -2271,7 +2271,7 @@ bool embed_row(const WeightTable& tables, const ModelGeometry& g, int64_t token,
     return true;
 }
 bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
-                 void* stream, std::string& err) {
+                 void* stream, std::string& err, float* pre_head) {
     const WeightRef* wn = tables.find("output_hc_norm.weight");
     const WeightRef* wd = tables.find("output_hc_down.weight");
     const WeightRef* wu = tables.find("output_hc_up.weight");
@@ -2288,11 +2288,17 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
     strata::kernels::gr_read(bb.R, (const float*) wn->data, (const uint16_t*) wd->data,
                             (const uint16_t*) wu->data, nullptr, RMS_EPS, gs, bb.gr,
                             bb.mixed, bb.inject, stream);
+    if (pre_head && (cudaMemcpyAsync(pre_head, bb.mixed, (size_t) g.n_embd * sizeof(float),
+                                     cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess ||
+                     cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess)) {
+        err = "lm_head: pre-head readback failed";
+        return false;
+    }
     return true;
 }
 
 bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
-             float* logits, void* stream, std::string& err) {
+             float* logits, void* stream, std::string& err, float* pre_head) {
     const WeightRef* wo = tables.find("output.weight");
     if (!wo) { err = "output.weight is missing"; return false; }
     strata::kernels::SForm form;
@@ -2303,7 +2309,7 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
         err = "lm_head: n_embd is not a multiple of 256";
         return false;
     }
-    if (!lm_head_mix(tables, g, bb, stream, err)) return false;
+    if (!lm_head_mix(tables, g, bb, stream, err, pre_head)) return false;
     strata::kernels::quantize_q8_K(bb.mixed, bb.head_q8k, g.n_embd, stream);
     return gemv_quantized(*wo, planes, form, bb.head_q8k, bb.head_q8k, logits,
                           g.n_embd, wo->ne1, "output.weight", stream, err);

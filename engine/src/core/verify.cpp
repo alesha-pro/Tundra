@@ -215,6 +215,7 @@ bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::Se
 bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err);
 bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
+bool window_copy_pre_head(void* w, int t, float* host);
 void window_set_sampling(void* w, const strata::kernels::SamplerParams* sp, const int32_t* hist, int hist_len);
 void window_set_token_mask(void* w, const uint32_t* words, int64_t n_words, int rows);
 const float* window_logits(void* w, int t);   // row t of the last window's head logits, null past its rows (#879)
@@ -10940,6 +10941,19 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
     split_logits_materialized_ = true;
+#endif
+}
+
+bool Verifier::copy_pre_head(int t, float* host) const {
+#if defined(STRATA_GPU_METAL)
+    return strata::metal_engine::window_copy_pre_head(metal_, t, host);
+#else
+    if (next_) return next_->copy_pre_head(t, host);
+    if (!host || !head_mixed_ || t < 0 || t >= last_t_) return false;
+    const OnDevice on_device(device_);
+    const size_t n = (size_t) g_->n_embd;
+    return cudaMemcpyAsync(host, head_mixed_ + (size_t) t * n, n * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs_) == cudaSuccess && cudaStreamSynchronize(cs_) == cudaSuccess;
 #endif
 }
 

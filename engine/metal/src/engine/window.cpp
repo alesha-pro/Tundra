@@ -353,6 +353,11 @@ public:
     bool sample_slot_row(int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);   // one slot's row of a batch window, its own params
     bool sample_run(int row0, int n, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hl, std::string& err);   // after run(): replaces out[0..Tn) (and tokout_) by the sampled tokens
     bool copy_logits(int t, float* host) const;
+    bool copy_pre_head(int t, float* host) const {
+        if (!host || t < 0 || t >= last_head_T_) return false;
+        std::memcpy(host, XA_.b.as<float>() + (size_t) t * N, N * sizeof(float));
+        return true;
+    }
     // row t of the last window's head logits, in place; null past the window's rows (#879 host-side scan)
     const float* logits_row(int t) const {
         return t >= 0 && t < head_rows_ ? lm_.as<float>() + (size_t) t * (size_t) n_vocab_ : nullptr;
@@ -6318,6 +6323,7 @@ void window_mtp_reset_slot(void* w, int b) {
 bool window_mtp_ready(void* w) {
     return w != nullptr && ((Window*) w)->mtp_ready();
 }
+bool window_copy_pre_head(void* w, int t, float* host) { return ((Window*) w)->copy_pre_head(t, host); }
 bool window_copy_logits(void* w, int t, float* host) { return ((Window*) w)->copy_logits(t, host); }
 const float* window_logits(void* w, int t) { return ((Window*) w)->logits_row(t); }
 

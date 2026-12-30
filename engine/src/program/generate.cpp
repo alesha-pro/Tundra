@@ -4,6 +4,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/core/pre_head_tap.hpp"
 #include "../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -1165,9 +1166,9 @@ struct Options {
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
-    /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
-    /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
-    std::string dump_mixed;
+    /// dump_mixed is the last writer of reused scratch. Only dump_pre_head
+    /// associates an output mixer row with the position that produced it.
+    std::string dump_mixed, dump_pre_head;
     /// One residual snapshot per layer per position: `n_layers * hc * n_embd` floats per position, appended in
     /// position order.  This is the C1 BISECTION LADDER - it is what `llama-debug --tensor-filter l_last` prints
     /// for the reference, so the first layer whose `sum` diverges is the layer that holds the bug.  It needs the
@@ -1817,7 +1818,8 @@ void usage() {
                  "  --sync-every-layer   debug: synchronise after every layer\n"
                  "  --ple-gguf PATH      the n-gram/PLE shard.  WITHOUT IT LAYER 1's PLE IS SILENTLY SKIPPED,\n"
                  "                       which changes every number downstream - pass it for any real run\n"
-                 "  --dump-mixed PATH    write the post-attention residual (n_embd, f32)\n"
+                 "  --dump-mixed PATH    write end-of-run mixed scratch (n_embd, f32)\n"
+                 "  --dump-pre-head PATH  standalone final mixer rows before projection, one per prediction\n"
                  "  --stage-timing       per-stage KERNEL-COUNT shares.  NOT a time profile: an uncaptured\n"
                  "                       event interval includes host gaps, so run with --gpu-only-full first\n"
                  "  --graph-only         MEASURE: replay the 48 `pre` graphs only.  OMITS the 48 `post` graphs\n"
@@ -4752,6 +4754,7 @@ int main(int argc, char** argv) {
             have_logits_stride = true;
         }
         else if (a == "--dump-residual") o.dump_residual = next("--dump-residual");
+        else if (a == "--dump-pre-head") o.dump_pre_head = next("--dump-pre-head");
         else if (a == "--dump-mixed") o.dump_mixed = next("--dump-mixed");
         else if (a == "--dump-layers") o.dump_layers = next("--dump-layers");
         else if (a == "--dump-halves") o.dump_halves = next("--dump-halves");
@@ -14967,10 +14970,10 @@ int main(int argc, char** argv) {
 
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
-    auto run_head = [&](void* stream) -> bool {
+    auto run_head = [&](void* stream, float* pre_head = nullptr) -> bool {
         if (!native_head.loaded())
-            return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
-        return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
+            return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err, pre_head);
+        return strata::core::lm_head_mix(wt, g, ss.block, stream, err, pre_head) &&
                native_head.run(ss.block.mixed, d_logits, stream, err);
     };
     float* d_emb = nullptr;
@@ -38230,6 +38233,18 @@ int main(int argc, char** argv) {
     }
     // Opt-in standalone diagnostic. Write only the full rows that emit tokens.
     // The ordinary --dump-logits path omits verify rows on native packs.
+    std::ofstream pre_head;
+    strata::core::PreHeadRow tap_row;
+    if (!o.dump_pre_head.empty()) {
+        pre_head.open(o.dump_pre_head);
+        if (!pre_head) {
+            std::fprintf(stderr, "strata generate: cannot open %s\n", o.dump_pre_head.c_str());
+            return 1;
+        }
+        tap_row.weights = o.native_head_gguf.empty() ? o.pack : o.native_head_gguf;
+        tap_row.temperature = o.temperature;
+        tap_row.hidden.resize((size_t) g.n_embd);
+    }
     std::ofstream gate_rows;
     if (const char* path = std::getenv("STRATA_GATE_ROWS"); path && *path) {
         gate_rows.open(path, std::ios::binary | std::ios::trunc);
@@ -38249,7 +38264,8 @@ int main(int argc, char** argv) {
         if (native_pack) { spec_pos = pos; break; }
         if (g_q4_add_cvec_loaded) {
             const bool is_pf = (pos < n_prompt);
-            strata::kernels::cvec_set_uniform_scale(cli_cvec_gate.current_scale(is_pf), nullptr);
+            tap_row.scale = cli_cvec_gate.current_scale(is_pf);
+            strata::kernels::cvec_set_uniform_scale(tap_row.scale, nullptr);
             if (!is_pf) cli_cvec_gate.note_decode_step(false);
         }
         if (pos >= o.max_context) {
@@ -38351,9 +38367,16 @@ int main(int argc, char** argv) {
         if (half_dump != nullptr) {
             std::fwrite(half_stage, sizeof(float), (size_t) g.n_layers * (size_t) half_stride, half_dump);
         }
-        if (!run_head(token_stream)) {
+        const bool tap = pre_head.is_open() && pos >= n_prompt - 1;
+        if (!run_head(token_stream, tap ? tap_row.hidden.data() : nullptr)) {
             std::fprintf(stderr, "strata generate: lm_head: %s\n", err.c_str());
             return 1;
+        }
+        if (tap) {
+            tap_row.pos = pos;
+            tap_row.token = tok;
+            tap_row.branch = native_head.loaded() ? "native" : "q8_K";
+            if (!tap_row.write(pre_head)) return 1;
         }
         // **A CHECKPOINT AFTER THE HEAD, BECAUSE AN ASYNC FAULT IS STICKY AND LIES ABOUT WHERE IT HAPPENED.**
         // Measured, and it cost an hour: without this, `embed_row`'s D2H on the NEXT token reported "an illegal
@@ -39779,8 +39802,8 @@ int main(int argc, char** argv) {
                     DraftControl::source(from_sfx,sfx_cached_src,!first_window && use_mtp,!first_window && spec_uses_df2),window.data(),T,0,chain_n);
                 if(!cli_ticket.id){std::fprintf(stderr,"invalid standalone draft reservation\n");return 1;}
             }
+            float vscales[strata::kernels::kVerifyMaxT] = {};
             if (g_q4_add_cvec_loaded) {
-                float vscales[strata::kernels::kVerifyMaxT] = {};
                 cli_cvec_gate.fill_verify_scales(window.data(), T, vscales, first_window);
                 strata::kernels::cvec_set_row_scales(vscales, T, nullptr);
             }
@@ -39838,6 +39861,23 @@ int main(int argc, char** argv) {
             } else {
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
                 if (ubtree_mode > 0 && !first_window && !from_sfx) ++ub_lin_rounds;
+            }
+            // The verifier owns one final mix per input row. Copy only the
+            // accepted path while the completed window still owns the buffer.
+            if (pre_head.is_open()) {
+                for (int i = 0; i <= a && (int64_t) produced.size() + i < max_new; ++i) {
+                    const int t = round_is_tree ? tree_path[i] : i;
+                    tap_row.pos = p + i;
+                    tap_row.token = window[(size_t) t];
+                    tap_row.scale = vscales[t];
+#if defined(STRATA_GPU_METAL)
+                    tap_row.branch = "verify-metal";
+#else
+                    tap_row.branch = native_head.loaded() ? "verify-native" : "verify-q8_K";
+#endif
+                    if (!ver.copy_pre_head(t, tap_row.hidden.data()) || !tap_row.write(pre_head)) return 1;
+                    if (o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), outv[(size_t) i]) != o.eos_ids.end()) break;
+                }
             }
             if (gate_rows.is_open()) {
                 std::vector<float> row((size_t) ver.vocab());
@@ -40145,6 +40185,10 @@ int main(int argc, char** argv) {
     }
     if (o.stage_timing) strata::core::stage_timing_report(g.n_layers);
 
+    if (pre_head.is_open()) {
+        pre_head.close();
+        if (!pre_head) return 1;
+    }
     if (gate_rows.is_open()) {
         gate_rows.close();
         if (!gate_rows) return 1;
