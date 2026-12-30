@@ -71,6 +71,7 @@ struct ExecutionConfig {
     bool cvec_gate_explicit = false;
     bool cvec_deadline_explicit = false;
     std::vector<LoraSpec> lora_adapters;
+    std::string fitq_path;              // opt-in --fitq PATH (FITQ 2.0 checkpoint dir or fitq_manifest.json)
 };
 
 struct ModelCapabilities {

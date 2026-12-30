@@ -229,7 +229,7 @@ ParseResult parse_cli(std::span<const std::string_view> args, const EnvLookup& e
     bool have_mode = false, have_tp = false, have_ep = false, have_offload = false, have_predictor = false;
     bool have_cvec = false, have_cvec_start = false, have_cvec_gate = false, have_cvec_deadline = false;
     bool have_lora = false;
-    bool have_specdec = false, have_router = false, have_looped = false, have_context = false;
+    bool have_specdec = false, have_router = false, have_looped = false, have_context = false, have_fitq = false;
     bool no_vision = false, no_prompt_cache = false, no_tools = false, no_thinking = false;
     std::string profile_save;
 
@@ -291,6 +291,8 @@ ParseResult parse_cli(std::span<const std::string_view> args, const EnvLookup& e
             if (value(text)) have_offload = set.offload("--offload", text) || have_offload;
         } else if (flag == "--specdec") {
             if (value(text)) have_specdec = set.specdec("--specdec", text) || have_specdec;
+        } else if (flag == "--fitq") {
+            path_value(config.fitq_path, have_fitq);
         } else if (flag == "--expert-predictor") {
             path_value(config.expert_predictor_path, have_predictor);
         } else if (flag == "--looped-adapter") {
@@ -608,6 +610,7 @@ std::vector<std::string> to_argv(const ExecutionConfig& config) {
     if (!config.router_plugin_spec.empty()) add("--router-plugin", config.router_plugin_spec);
     if (!config.looped_adapter_path.empty()) add("--looped-adapter", config.looped_adapter_path);
     if (!config.expert_profile_path.empty()) add("--expert-profile", config.expert_profile_path);
+    if (!config.fitq_path.empty()) add("--fitq", config.fitq_path);
     if (config.max_context > 0) add("--max-context", std::to_string(config.max_context));
     if (!config.defaults.vision) argv.emplace_back("--no-vision");
     if (!config.defaults.prompt_cache) argv.emplace_back("--no-prompt-cache");
@@ -700,6 +703,7 @@ std::string_view unified_flags_help() noexcept {
            "                               speculative decoding (TUNDRA_SPECDEC, default auto)\n"
            "  --router-plugin NAME[:ARG]   a custom expert router hook (TUNDRA_ROUTER_PLUGIN)\n"
            "  --looped-adapter FILE.gguf   a recurrent depth-looping adapter (TUNDRA_LOOPED_ADAPTER)\n"
+           "  --fitq PATH                  opt-in: load a FITQ 2.0 checkpoint dir or fitq_manifest.json\n"
            "  --max-context N              the context in tokens (TUNDRA_MAX_CONTEXT); --context N is the\n"
            "                               same; 0 or not given: the model's own default\n"
            "  --no-vision --no-prompt-cache --no-tools --no-thinking\n"

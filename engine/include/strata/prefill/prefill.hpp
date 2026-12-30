@@ -483,7 +483,11 @@ private:
     bool ring_room_active_ = false;                  ///< the room is this prompt's (survives `reset` with it)
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
+    using RunImplFn = bool (Prefill::*)(const int64_t*, int64_t, int64_t, std::string&);
+    template <bool kFitqProvider>
+    bool run_impl_t(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    RunImplFn run_impl_fn_ = nullptr;
     bool drain_pipeline(std::string& err);
 
     int64_t stage_lb_ = 0, stage_le_ = -1;

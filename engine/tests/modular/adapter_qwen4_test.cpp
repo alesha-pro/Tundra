@@ -465,6 +465,94 @@ void host() {
               "P2-G scale underflow :-1e-400 rejected");
         check(!translate({"--serve", "--native", m_bare.string(), "--lora", (root / "missing.lora.gguf").string()}, {}, q36_out),
               "missing lora file rejected");
+
+        // FITQ 2.0 complete modular route: directory AND manifest -> route_session -> qwen4_plan -> qwen4_native_args & qwen4_translate_entry_args
+        const fs::path fitq_dir = root / "qwen4_fitq2_ckpt";
+        const fs::path fitq_manifest = fitq_dir / "fitq_manifest.json";
+        fs::create_directories(fitq_dir);
+        {
+            std::ofstream out(fitq_manifest, std::ios::binary);
+            out << "{\"format\":\"FITQ\",\"meta\":{\"model\":{\"model_type\":\"qwen4_moe\"},"
+                   "\"snapshot\":\"2.0\"},\"tensors\":{},\"tile_order\":\"input_major\",\"version\":2}";
+        }
+        const fs::path fitq_df2 = fitq_dir / "DFlash2" / "dflash2-q4_0-sel4.pack";
+        write_df2p(fitq_df2, 2048);
+
+        auto has_arg = [](const std::vector<std::string>& v, std::string_view k) {
+            return std::find(v.begin(), v.end(), k) != v.end();
+        };
+        auto arg_val = [](const std::vector<std::string>& v, std::string_view k) -> std::string {
+            for (std::size_t i = 0; i + 1 < v.size(); ++i) {
+                if (v[i] == k) return v[i + 1];
+            }
+            return {};
+        };
+
+        // 1. Complete route via qwen4_plan + qwen4_native_args for BOTH directory and manifest path:
+        //    must emit --fitq <path>, NEVER --pack, --native, --expert-cache, --expert-profile, --mmap-experts, or --prefill auto!
+        for (const fs::path& fpath : {fitq_dir, fitq_manifest}) {
+            core::ExecutionConfig fc;
+            fc.fitq_path = fpath.string();
+            fc.offload_tier = core::OffloadTier::NVMe;
+            fc.nvme_direct_io = true;
+            fc.max_context = 16384;
+            fc.control_vectors = {{f_steer.string(), 0.5f, 1, 39, true}};
+            auto fp = qwen4_plan(fc);
+            check(fp.shape == Qwen4Shape::Lite && fp.config.specdec_kind == Kind::DFlash2, "fitq plan shape + sidecar");
+            auto fa = qwen4_native_args(fp, {"--serve"});
+            check(arg_val(fa, "--fitq") == fpath.string(), "fitq emits --fitq path");
+            check(!has_arg(fa, "--pack") && !has_arg(fa, "--native"), "fitq never emits --pack or --native");
+            check(!has_arg(fa, "--expert-cache") && !has_arg(fa, "--expert-profile") && !has_arg(fa, "--mmap-experts"),
+                  "fitq never emits pack-only flags");
+            check(!has_arg(fa, "--prefill"), "fitq does not inject --prefill auto");
+            check(arg_val(fa, "--ple-io") == "direct", "fitq nvme emits --ple-io direct");
+            check(arg_val(fa, "--draft") == "dflash2" && arg_val(fa, "--spec") == "8", "fitq preserves DFlash2 draft");
+            check(arg_val(fa, "--max-context") == "16384", "fitq preserves max-context");
+
+            // Complete route via qwen4_translate_entry_args (serve + modular flags)
+            std::vector<std::string> tr_out;
+            check(translate({"--serve", "--fitq", fpath.string(), "--offload", "nvme", "--max-context", "8192"}, {}, tr_out),
+                  "fitq translate_entry_args ok");
+            check(arg_val(tr_out, "--fitq") == fpath.string(), "fitq entry emits --fitq");
+            check(!has_arg(tr_out, "--pack") && !has_arg(tr_out, "--native") &&
+                  !has_arg(tr_out, "--expert-cache") && !has_arg(tr_out, "--mmap-experts") &&
+                  !has_arg(tr_out, "--expert-profile") && !has_arg(tr_out, "--prefill"),
+                  "fitq entry omits pack-only flags");
+            check(arg_val(tr_out, "--ple-io") == "direct", "fitq entry nvme -> direct");
+
+            // Direct non-modular --fitq call preserves explicit compatible settings (--adapt-every 0, --ple-io mmap, --prefill 1024)
+            std::vector<std::string> raw_out;
+            check(translate({"--fitq=" + fpath.string(), "--spec", "2", "--adapt-every", "0", "--ple-io", "mmap", "--prefill", "1024"}, {}, raw_out),
+                  "fitq raw compatible args ok");
+            check(arg_val(raw_out, "--fitq") == fpath.string() && arg_val(raw_out, "--ple-io") == "mmap",
+                  "fitq raw args preserved");
+        }
+
+        // 2. Reject conflicting weight sources early in qwen4_translate_entry_args and qwen4_plan
+        std::vector<std::string> bad_out;
+        check(!translate({"--fitq", fitq_dir.string(), "--pack", "/p/pack"}, {}, bad_out), "fitq + pack rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--native", m_bare.string()}, {}, bad_out), "fitq + native rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--ple-gguf", m_bare.string()}, {}, bad_out), "fitq + ple-gguf rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--embd-gguf", m_bare.string()}, {}, bad_out), "fitq + embd-gguf rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--expert-profile", "p.bin"}, {}, bad_out), "fitq + expert-profile rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--mmap-experts"}, {}, bad_out), "fitq + mmap-experts rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--lora", f_lora1.string()}, {}, bad_out), "fitq + lora rejected");
+        {
+            core::ExecutionConfig fc;
+            fc.fitq_path = fitq_dir.string();
+            fc.model_path = m_bare.string();
+            rejects([&]{ qwen4_plan(fc); });
+        }
+
+        // 3. Reject unsupported explicit settings instead of silently replacing them
+        check(!translate({"--fitq", fitq_dir.string(), "--adapt-every", "4"}, {}, bad_out), "fitq adapt-every 4 rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--ple-io", "anon"}, {}, bad_out), "fitq ple-io anon rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--ple-io", "ram"}, {}, bad_out), "fitq ple-io ram rejected");
+        check(!translate({"--serve", "--fitq", fitq_dir.string(), "--offload", "ram"}, {}, bad_out), "fitq offload ram rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--expert-cache", "64"}, {}, bad_out), "fitq expert-cache 64 rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--expert-cache", "auto"}, {}, bad_out), "fitq expert-cache auto rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--spec", "1"}, {}, bad_out), "fitq spec 1 rejected");
+        check(!translate({"--fitq", fitq_dir.string(), "--prefill", "0"}, {}, bad_out), "fitq prefill 0 rejected");
     }
 }
 } // namespace

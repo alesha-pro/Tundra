@@ -112,7 +112,8 @@ void settle(SessionRoute& route) {
     if (!route.enabled.vision)
         config.vision_path.clear();
     else if (config.vision_path.empty())
-        config.vision_path = discover_vision_companion(config.model_path);
+        config.vision_path = discover_vision_companion(
+            !config.fitq_path.empty() ? config.fitq_path : config.model_path);
 }
 
 // The checks that need no adapter. The mode follows the degrees when the caller
@@ -162,8 +163,19 @@ SessionRoute route_session(const ExecutionConfig& requested, std::string_view fa
                            const AdapterRegistry& registry) {
     SessionRoute route;
     prepare(route, requested);
-    if (const auto arch = read_gguf_architecture(route.config.model_path)) route.gguf_arch = *arch;
-    else if (const auto farch = read_fitq_architecture(route.config.model_path)) route.gguf_arch = *farch;
+    const bool fitq_opt_in = !route.config.fitq_path.empty();
+    const std::string& target_path = fitq_opt_in ? route.config.fitq_path : route.config.model_path;
+    if (fitq_opt_in) {
+        if (const auto farch = read_fitq_architecture(route.config.fitq_path)) {
+            route.gguf_arch = *farch;
+        } else {
+            route.errors.push_back("--fitq path '" + route.config.fitq_path +
+                                   "' is not a valid FITQ 2.0 checkpoint (expected fitq_manifest.json with version 2)");
+            return route;
+        }
+    } else if (const auto arch = read_gguf_architecture(route.config.model_path)) {
+        route.gguf_arch = *arch;
+    }
 
     if (!family_hint.empty()) {
         route.adapter = registry.find_by_family(family_hint);
@@ -172,17 +184,17 @@ SessionRoute route_session(const ExecutionConfig& requested, std::string_view fa
                                    "' (registered: " + join(registry.families()) + ")");
             return route;
         }
-        if (!route.config.model_path.empty() && !route.adapter->probe_gguf(route.gguf_arch, route.config.model_path))
+        if (!target_path.empty() && !route.adapter->probe_gguf(route.gguf_arch, target_path))
             route.warnings.push_back("the '" + std::string(family_hint) + "' adapter does not recognise " +
-                                     route.config.model_path + ": it is used because it was named");
+                                     target_path + ": it is used because it was named");
     } else {
-        if (route.config.model_path.empty()) {
+        if (target_path.empty()) {
             route.errors.emplace_back("no model is named, so no adapter can be chosen");
             return route;
         }
-        const std::vector<IModelAdapter*> matches = registry.probe_all(route.gguf_arch, route.config.model_path);
+        const std::vector<IModelAdapter*> matches = registry.probe_all(route.gguf_arch, target_path);
         if (matches.empty()) {
-            route.errors.push_back("no adapter recognises " + route.config.model_path +
+            route.errors.push_back("no adapter recognises " + target_path +
                                    (route.gguf_arch.empty() ? std::string() : " (architecture '" + route.gguf_arch + "')") +
                                    " (registered: " + join(registry.families()) + ")");
             return route;
@@ -191,7 +203,7 @@ SessionRoute route_session(const ExecutionConfig& requested, std::string_view fa
         if (matches.size() > 1) {
             std::vector<std::string> names;
             for (IModelAdapter* adapter : matches) names.emplace_back(adapter->capabilities().family_id);
-            route.warnings.push_back("several adapters recognise " + route.config.model_path + " (" + join(names) +
+            route.warnings.push_back("several adapters recognise " + target_path + " (" + join(names) +
                                      "): the first is used");
         }
     }
@@ -202,8 +214,17 @@ SessionRoute route_session(const ExecutionConfig& requested, std::string_view fa
 SessionRoute route_session(const ExecutionConfig& requested, IModelAdapter& adapter) {
     SessionRoute route;
     prepare(route, requested);
-    if (const auto arch = read_gguf_architecture(route.config.model_path)) route.gguf_arch = *arch;
-    else if (const auto farch = read_fitq_architecture(route.config.model_path)) route.gguf_arch = *farch;
+    if (!route.config.fitq_path.empty()) {
+        if (const auto farch = read_fitq_architecture(route.config.fitq_path)) {
+            route.gguf_arch = *farch;
+        } else {
+            route.errors.push_back("--fitq path '" + route.config.fitq_path +
+                                   "' is not a valid FITQ 2.0 checkpoint (expected fitq_manifest.json with version 2)");
+            return route;
+        }
+    } else if (const auto arch = read_gguf_architecture(route.config.model_path)) {
+        route.gguf_arch = *arch;
+    }
     route.adapter = &adapter;
     settle(route);
     return route;

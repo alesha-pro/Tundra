@@ -229,6 +229,25 @@ std::vector<std::string> validate(const ExecutionConfig& config, bool check_file
             errors.push_back("--expert-profile is read-only: --expert-profile-save cannot write to the same file (" +
                              config.expert_profile_path + ")");
     }
+    if (!config.fitq_path.empty()) {
+        if (!config.model_path.empty())
+            errors.push_back("conflicting weight sources: --fitq cannot be combined with model_path / --native / --pack");
+        if (!config.expert_profile_path.empty())
+            errors.push_back("--fitq cannot be combined with --expert-profile");
+        if (!config.lora_adapters.empty())
+            errors.push_back("--fitq does not support --lora");
+        if (!config.looped_adapter_path.empty())
+            errors.push_back("--fitq does not support --looped-adapter");
+        if (config.vram_hot_slots > 0)
+            errors.push_back("--fitq keeps routed experts in compressed FITQ VRAM storage (--expert-cache must be 0)");
+        if (config.offload_tier == OffloadTier::RAM)
+            errors.push_back("--fitq does not support --offload ram (--ple-io ram); use vram or nvme");
+        if (check_files) {
+            std::error_code ec;
+            if (!fs::exists(to_path(config.fitq_path), ec) || ec)
+                errors.push_back("--fitq: path not found: " + config.fitq_path);
+        }
+    }
     if (check_files) {
         if (!config.vision_path.empty() && !file_exists(to_path(config.vision_path)))
             errors.push_back("the picture reader file is not found: " + config.vision_path);

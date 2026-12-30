@@ -1154,6 +1154,7 @@ struct Options {
     /// <=256-token attention adapter. It becomes the default once P0 shows it is not slower.
     std::string native_preset;
     std::string fitq;                  // opt-in --fitq PATH (FITQ 2.0 checkpoint directory or fitq_manifest.json)
+    bool pack_given = false;
     bool expert_cache_given = false;
     bool prefill_given = false;
     bool spec_given = false;
@@ -4717,7 +4718,7 @@ int main(int argc, char** argv) {
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
-        else if (a == "--pack") o.pack = next("--pack");
+        else if (a == "--pack") { o.pack = next("--pack"); o.pack_given = true; }
         else if (a == "--fitq") o.fitq = next("--fitq");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
@@ -6632,6 +6633,15 @@ int main(int argc, char** argv) {
     if (fitq_mode) {
         strata::core::FitqCliState fcs;
         fcs.fitq_path = o.fitq;
+        fcs.pack_given = o.pack_given;
+        fcs.native_given = !o.native_preset.empty() || !o.native_dense_gguf.empty() || !o.native_head_gguf.empty();
+        fcs.ple_gguf_given = !o.ple_gguf.empty();
+        fcs.embd_gguf_given = !o.embd_gguf.empty();
+        fcs.expert_profile_given = !o.expert_profile.empty() || !o.expert_profile_save.empty();
+        fcs.mmap_experts_given = o.mmap_experts;
+        fcs.lora_given = !o.lora_files.empty();
+        fcs.ple_io_explicit = o.ple_io_explicit;
+        fcs.ple_io = o.ple_io;
         fcs.spec_given = o.spec_given;
         fcs.spec = o.spec;
         fcs.expert_cache_given = o.expert_cache_given;
@@ -7490,18 +7500,19 @@ int main(int argc, char** argv) {
 #else
     constexpr bool metal_window_slim = false;
 #endif
-    strata::artifact::fitq::FitqArchive fitq_archive;
+    std::unique_ptr<strata::artifact::fitq::FitqArchive> fitq_archive;
     if (fitq_mode) {
         const auto ft0 = std::chrono::steady_clock::now();
-        if (!fitq_archive.open(o.fitq, err)) {
+        fitq_archive = std::make_unique<strata::artifact::fitq::FitqArchive>();
+        if (!fitq_archive->open(o.fitq, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
         std::fprintf(stderr, "strata generate: FITQ v%u opened %s (%zu tensors, a8_block=%zu, %.0f ms)\n",
-                     fitq_archive.version(), o.fitq.c_str(), fitq_archive.tensors().size(),
-                     fitq_archive.a8_block_size(),
+                     fitq_archive->version(), o.fitq.c_str(), fitq_archive->tensors().size(),
+                     fitq_archive->a8_block_size(),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ft0).count());
-        if (!strata::core::fitq_read_ple_consts(fitq_archive, ple_consts_run, err)) {
+        if (!strata::core::fitq_read_ple_consts(*fitq_archive, ple_consts_run, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -7595,7 +7606,7 @@ int main(int argc, char** argv) {
     strata::core::NativeEmbed native_embed;
     if (fitq_mode) {
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load_fitq(fitq_archive, g.n_embd, g.n_vocab, err)) {
+        if (!native_embed.load_fitq(*fitq_archive, g.n_embd, g.n_vocab, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -7871,7 +7882,7 @@ int main(int argc, char** argv) {
         return seconds;
     };
     if (fitq_mode) {
-        if (!strata::core::WeightTable::fitq_pool_bytes(fitq_archive, g, pool_bytes, err)) {
+        if (!strata::core::WeightTable::fitq_pool_bytes(*fitq_archive, g, pool_bytes, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -7881,7 +7892,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         load_t0 = std::chrono::steady_clock::now();
-        if (!wt.load_fitq(fitq_archive, g, arena, pool_bytes, err)) {
+        if (!wt.load_fitq(*fitq_archive, g, arena, pool_bytes, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -8352,13 +8363,13 @@ int main(int argc, char** argv) {
             pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
             if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
-        if (fitq_mode && o.ple_gguf.empty()) {
+        if (fitq_mode) {
             std::vector<std::string> ple_shards;
-            if (!strata::core::fitq_find_ple_shards(fitq_archive, ple_shards)) {
-                std::fprintf(stderr, "strata generate: no PLE table tensors found in FITQ archive (pass --no-ple or --ple-gguf)\n");
+            if (!strata::core::fitq_find_ple_shards(*fitq_archive, ple_shards)) {
+                std::fprintf(stderr, "strata generate: no PLE table tensors found in FITQ archive (pass --no-ple to run without PLE)\n");
                 return 1;
             }
-            if (!ple_table.open_fitq(fitq_archive, ple_shards, err, pio)) {
+            if (!ple_table.open_fitq(*fitq_archive, ple_shards, err, pio)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
@@ -11955,7 +11966,7 @@ int main(int argc, char** argv) {
     strata::core::NativeHead native_head;
     if (fitq_mode) {
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load_fitq(fitq_archive, g.n_embd, n_vocab, err)) {
+        if (!native_head.load_fitq(*fitq_archive, g.n_embd, n_vocab, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -12276,9 +12287,10 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    strata::core::FitqMoeStore fitq_moe;
+    std::unique_ptr<strata::core::FitqMoeStore> fitq_moe;
     if (fitq_mode) {
-        if (!fitq_moe.load(fitq_archive, g, 0, static_cast<int>(g.n_layers), err)) {
+        fitq_moe = std::make_unique<strata::core::FitqMoeStore>();
+        if (!fitq_moe->load(*fitq_archive, g, 0, static_cast<int>(g.n_layers), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -18205,7 +18217,7 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
-            if (fitq_mode) sp.set_fitq_moe(&fitq_moe);
+            if (fitq_mode) sp.set_fitq_moe(fitq_moe.get());
             if (!sp.init(wt, g, ss, prefill_src, fitq_mode ? nullptr : &xcache,
                          host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
@@ -18644,7 +18656,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                     ver_same.bind_providers(cuda_providers);
 #endif
-                    if (fitq_mode) ver_same.set_fitq_moe(&fitq_moe);
+                    if (fitq_mode) ver_same.set_fitq_moe(fitq_moe.get());
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
@@ -18748,7 +18760,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
             ver_b.bind_providers(cuda_providers);
 #endif
-            if (fitq_mode) ver_b.set_fitq_moe(&fitq_moe);
+            if (fitq_mode) ver_b.set_fitq_moe(fitq_moe.get());
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -18791,7 +18803,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
 #endif
-        if (fitq_mode) ver.set_fitq_moe(&fitq_moe);
+        if (fitq_mode) ver.set_fitq_moe(fitq_moe.get());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -22493,15 +22505,16 @@ int main(int argc, char** argv) {
         };
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
-            if (fitq_mode && fitq_archive.is_open()) {
+            if (fitq_mode && fitq_archive && fitq_archive->is_open()) {
                 if (!multi_gpu) {
                     std::string derr;
                     const uint64_t rbytes = static_cast<uint64_t>(std::max(o.vram_reserve_mib, 304)) << 20;
-                    if (!fitq_moe.load_dense_prefill(fitq_archive, g, wt, rbytes, derr, 0, static_cast<int>(g.n_layers))) {
+                    if (!fitq_moe->load_dense_prefill(*fitq_archive, g, wt, rbytes, derr, 0, static_cast<int>(g.n_layers))) {
                         std::fprintf(stderr, "strata serve: FITQ dense prefill cache skipped: %s\n", derr.c_str());
                     }
                 }
-                fitq_archive.close();
+                fitq_archive->close();
+                fitq_archive.reset();
             }
             // and a page-in while the verify graph spins on a host flag stalls the request for good
             size_t free_b = 0, total_b = 0;
@@ -38211,23 +38224,24 @@ int main(int argc, char** argv) {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
-        if (fitq_mode) prefill.set_fitq_moe(&fitq_moe);
+        if (fitq_mode) prefill.set_fitq_moe(fitq_moe.get());
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        if (fitq_mode && fitq_archive.is_open()) {
+        if (fitq_mode && fitq_archive && fitq_archive->is_open()) {
             if (!multi_gpu) {
                 std::string derr;
                 const uint64_t base_res = static_cast<uint64_t>(std::max(o.vram_reserve_mib, 256));
                 const uint64_t post_mib = base_res + ((o.draft == "dflash2") ? 800ULL : 128ULL);
-                if (!fitq_moe.load_dense_prefill(fitq_archive, g, wt, post_mib << 20, derr, 0, static_cast<int>(g.n_layers))) {
+                if (!fitq_moe->load_dense_prefill(*fitq_archive, g, wt, post_mib << 20, derr, 0, static_cast<int>(g.n_layers))) {
                     std::fprintf(stderr, "strata generate: FITQ dense prefill cache skipped: %s\n", derr.c_str());
                 }
             }
-            fitq_archive.close();
+            fitq_archive->close();
+            fitq_archive.reset();
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
         mem_mark("the prompt path's buffers");
@@ -38681,7 +38695,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
 #endif
-        if (fitq_mode) ver.set_fitq_moe(&fitq_moe);
+        if (fitq_mode) ver.set_fitq_moe(fitq_moe.get());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;

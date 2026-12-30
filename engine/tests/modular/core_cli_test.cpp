@@ -1119,13 +1119,16 @@ void test_fitq_architecture_and_policy(const TempDir& tmp) {
     // FITQ 2.0 checkpoint folder (fitq_manifest.json)
     const fs::path v2_dir = tmp.path / "fitq_v2_model";
     fs::create_directories(v2_dir);
+    const fs::path v2_manifest = v2_dir / "fitq_manifest.json";
     {
-        std::ofstream f(v2_dir / "fitq_manifest.json", std::ios::binary);
+        std::ofstream f(v2_manifest, std::ios::binary);
         f << "{\"format\":\"FITQ\",\"meta\":{\"model\":{\"model_type\":\"qwen4_moe\"},"
              "\"snapshot\":\"2.0\"},\"tensors\":{},\"tile_order\":\"input_major\",\"version\":2}";
     }
     const auto a2 = read_fitq_architecture(v2_dir.string());
     CHECK(a2.has_value() && *a2 == "qwen4_moe");
+    const auto a2m = read_fitq_architecture(v2_manifest.string());
+    CHECK(a2m.has_value() && *a2m == "qwen4_moe");
 
     // Deprecated FITQ 1.0 binary container (.fitq) must be refused
     const fs::path v1_file = tmp.path / "legacy_v1.fitq";
@@ -1143,14 +1146,53 @@ void test_fitq_architecture_and_policy(const TempDir& tmp) {
     }
     CHECK(!read_fitq_architecture(v1_file.string()).has_value());
 
-    // Route FITQ 2.0 through AdapterRegistry without affecting GGUF routing
+    // CLI parser parses --fitq into ExecutionConfig::fitq_path and round-trips via to_argv
+    {
+        const std::string v2_dir_s = v2_dir.string();
+        const std::vector<std::string_view> argv = {"--fitq", v2_dir_s, "--max-context", "8192"};
+        const ParseResult pr = parse_cli(argv, EnvLookup{}, ParseOptions{false, false});
+        CHECK(pr.ok() && pr.config.fitq_path == v2_dir_s && pr.config.model_path.empty());
+        const auto rt = to_argv(pr.config);
+        CHECK(std::find(rt.begin(), rt.end(), "--fitq") != rt.end() &&
+              std::find(rt.begin(), rt.end(), v2_dir_s) != rt.end());
+    }
+
+    // Strict opt-in: ordinary model_path MUST NOT implicitly probe FITQ checkpoints!
     AdapterRegistry registry;
     registry.register_adapter(std::make_shared<FakeAdapter>(family_caps("qwen4"), "qwen4_moe"));
+    {
+        ExecutionConfig implicit_cfg;
+        implicit_cfg.model_path = v2_dir.string();
+        const SessionRoute r_imp = route_session(implicit_cfg, {}, registry);
+        CHECK(!r_imp.ok() && r_imp.gguf_arch.empty());
+    }
 
-    ExecutionConfig c2;
-    c2.model_path = v2_dir.string();
-    const SessionRoute r2 = route_session(c2, {}, registry);
-    CHECK(r2.ok() && r2.gguf_arch == "qwen4_moe" && r2.capabilities.family_id == "qwen4");
+    // Explicit opt-in via fitq_path (directory AND manifest path) routes cleanly through AdapterRegistry
+    {
+        ExecutionConfig c_dir;
+        c_dir.fitq_path = v2_dir.string();
+        const SessionRoute r_dir = route_session(c_dir, {}, registry);
+        CHECK(r_dir.ok() && r_dir.gguf_arch == "qwen4_moe" && r_dir.capabilities.family_id == "qwen4");
+
+        ExecutionConfig c_man;
+        c_man.fitq_path = v2_manifest.string();
+        const SessionRoute r_man = route_session(c_man, {}, registry);
+        CHECK(r_man.ok() && r_man.gguf_arch == "qwen4_moe" && r_man.capabilities.family_id == "qwen4");
+    }
+
+    // Conflicting model_path + fitq_path or invalid/FITQ1 fitq_path must be rejected early
+    {
+        ExecutionConfig c_conflict;
+        c_conflict.model_path = (tmp.path / "other.gguf").string();
+        c_conflict.fitq_path = v2_dir.string();
+        const SessionRoute r_conflict = route_session(c_conflict, {}, registry);
+        CHECK(!r_conflict.ok() && has_text(r_conflict.errors, "conflicting weight sources"));
+
+        ExecutionConfig c_v1;
+        c_v1.fitq_path = v1_file.string();
+        const SessionRoute r_v1 = route_session(c_v1, {}, registry);
+        CHECK(!r_v1.ok() && has_text(r_v1.errors, "FITQ 2.0"));
+    }
 
     // Non-FITQ policy must be an exact no-op (no forced spec=2 or expert_cache changes)
     {
@@ -1160,9 +1202,12 @@ void test_fitq_architecture_and_policy(const TempDir& tmp) {
         st.prefill_chunk = 0;
         st.no_pool = false;
         st.adapt_every = 8;
+        st.ple_io = "ram";
+        st.ple_io_explicit = true;
         std::string err;
         CHECK(strata::core::apply_fitq_cli_policy(st, err));
-        CHECK(st.spec == 0 && st.expert_cache == -1 && st.prefill_chunk == 0 && !st.no_pool && st.adapt_every == 8);
+        CHECK(st.spec == 0 && st.expert_cache == -1 && st.prefill_chunk == 0 &&
+              !st.no_pool && st.adapt_every == 8 && st.ple_io == "ram");
     }
 
     // Opt-in --fitq populates unset defaults and preserves explicit compatible flags
@@ -1173,35 +1218,45 @@ void test_fitq_architecture_and_policy(const TempDir& tmp) {
         st.spec = 6;
         st.prefill_given = true;
         st.prefill_chunk = 4096;
+        st.adapt_every_given = true;
+        st.adapt_every = 0;
+        st.ple_io_explicit = true;
+        st.ple_io = "mmap";
         std::string err;
         CHECK(strata::core::apply_fitq_cli_policy(st, err));
-        CHECK(st.spec == 6 && st.prefill_chunk == 4096 && st.expert_cache == 0 && st.no_pool);
+        CHECK(st.spec == 6 && st.prefill_chunk == 4096 && st.expert_cache == 0 && st.no_pool && st.adapt_every == 0);
     }
     {
         strata::core::FitqCliState st;
         st.fitq_path = "/models/qwen4-fitq2";
         std::string err;
         CHECK(strata::core::apply_fitq_cli_policy(st, err));
-        CHECK(st.spec == 2 && st.prefill_chunk == 2048 && st.expert_cache == 0 && st.no_pool);
+        CHECK(st.spec == 2 && st.prefill_chunk == 2048 && st.expert_cache == 0 && st.no_pool && st.adapt_every == 0);
     }
 
-    // Opt-in --fitq refuses conflicting explicit user flags instead of silently overriding them
-    {
+    // Opt-in --fitq rejects conflicting weight sources early
+    auto check_policy_reject = [&](auto mutator, std::string_view expected_substr) {
         strata::core::FitqCliState st;
         st.fitq_path = "/models/qwen4-fitq2";
-        st.expert_cache_given = true;
-        st.expert_cache = 64;
+        mutator(st);
         std::string err;
-        CHECK(!strata::core::apply_fitq_cli_policy(st, err) && err.find("--expert-cache") != std::string::npos);
-    }
-    {
-        strata::core::FitqCliState st;
-        st.fitq_path = "/models/qwen4-fitq2";
-        st.spec_given = true;
-        st.spec = 1;
-        std::string err;
-        CHECK(!strata::core::apply_fitq_cli_policy(st, err) && err.find("--spec") != std::string::npos);
-    }
+        CHECK(!strata::core::apply_fitq_cli_policy(st, err) && err.find(expected_substr) != std::string::npos);
+    };
+    check_policy_reject([](auto& s) { s.pack_given = true; }, "--pack");
+    check_policy_reject([](auto& s) { s.native_given = true; }, "--native");
+    check_policy_reject([](auto& s) { s.ple_gguf_given = true; }, "--ple-gguf");
+    check_policy_reject([](auto& s) { s.embd_gguf_given = true; }, "--embd-gguf");
+    check_policy_reject([](auto& s) { s.expert_profile_given = true; }, "--expert-profile");
+    check_policy_reject([](auto& s) { s.mmap_experts_given = true; }, "--mmap-experts");
+    check_policy_reject([](auto& s) { s.lora_given = true; }, "--lora");
+
+    // Opt-in --fitq rejects unsupported explicit settings instead of silently replacing them
+    check_policy_reject([](auto& s) { s.expert_cache_given = true; s.expert_cache = 64; }, "--expert-cache");
+    check_policy_reject([](auto& s) { s.adapt_every_given = true; s.adapt_every = 4; }, "--adapt-every");
+    check_policy_reject([](auto& s) { s.ple_io_explicit = true; s.ple_io = "anon"; }, "--ple-io");
+    check_policy_reject([](auto& s) { s.ple_io_explicit = true; s.ple_io = "ram"; }, "--ple-io");
+    check_policy_reject([](auto& s) { s.spec_given = true; s.spec = 1; }, "--spec");
+    check_policy_reject([](auto& s) { s.prefill_given = true; s.prefill_chunk = 0; }, "--prefill");
 }
 
 } // namespace

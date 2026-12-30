@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "qwen4_adapter.hpp"
+#include "strata/artifact/fitq_probe.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/fitq_provider_policy.hpp"
 #include "tundra/core/adapter_registry.hpp"
 #include "tundra/core/additive_cvec.hpp"
 #ifdef TUNDRA_QWEN4_REGISTRY
@@ -159,10 +161,113 @@ bool Qwen4Adapter::probe_gguf(std::string_view arch, std::string_view path) cons
     }
 }
 
+Qwen4Shape shape_of_fitq(const fs::path& path) {
+    strata::artifact::fitq::FitqProbeResult probe;
+    if (!strata::artifact::fitq::probe_fitq_path(path.string(), probe) || !probe.is_fitq) {
+        throw std::invalid_argument("Qwen4: --fitq path is not a valid FITQ 2.0 checkpoint");
+    }
+    const std::string arch = lower(probe.model_type);
+    if (!arch.empty() && !supported(arch)) {
+        throw std::invalid_argument("Qwen4: unsupported FITQ model_type '" + probe.model_type + "'");
+    }
+    if (arch == "flash_next" || flash(model_name(path))) return Qwen4Shape::FlashNext;
+    return Qwen4Shape::Lite;
+}
+
+bool validate_fitq_native_args(std::string_view fitq_path,
+                               const std::vector<std::string>& words,
+                               bool has_loras,
+                               std::string& err) {
+    auto flag_val = [&](std::string_view key, bool& present) -> std::string_view {
+        present = false;
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            if (words[i] == "--") break;
+            if (words[i] == key) {
+                present = true;
+                return (i + 1 < words.size()) ? std::string_view(words[i + 1]) : std::string_view{};
+            }
+            const auto eq = words[i].find('=');
+            if (eq != std::string::npos && std::string_view(words[i]).substr(0, eq) == key) {
+                present = true;
+                return std::string_view(words[i]).substr(eq + 1);
+            }
+        }
+        return {};
+    };
+    auto has_flag = [&](std::string_view key) {
+        bool present = false;
+        (void) flag_val(key, present);
+        return present;
+    };
+
+    strata::core::FitqCliState fcs;
+    fcs.fitq_path = fitq_path;
+    fcs.pack_given = has_flag("--pack");
+    fcs.native_given = has_flag("--native") || has_flag("--native-dense-gguf") ||
+                       has_flag("--native-head-gguf") || has_flag("--model");
+    fcs.ple_gguf_given = has_flag("--ple-gguf");
+    fcs.embd_gguf_given = has_flag("--embd-gguf");
+    fcs.expert_profile_given = has_flag("--expert-profile") || has_flag("--expert-profile-save");
+    fcs.mmap_experts_given = has_flag("--mmap-experts");
+    fcs.lora_given = has_loras || has_flag("--lora");
+
+    bool ple_io_seen = false;
+    const auto ple_io_v = flag_val("--ple-io", ple_io_seen);
+    if (ple_io_seen) {
+        fcs.ple_io_explicit = true;
+        fcs.ple_io = ple_io_v;
+    }
+    bool ec_seen = false;
+    const auto ec_v = flag_val("--expert-cache", ec_seen);
+    if (ec_seen) {
+        fcs.expert_cache_given = true;
+        fcs.expert_cache = (ec_v == "0") ? 0 : -1;
+    }
+    bool ae_seen = false;
+    const auto ae_v = flag_val("--adapt-every", ae_seen);
+    if (ae_seen) {
+        fcs.adapt_every_given = true;
+        fcs.adapt_every = (ae_v == "0") ? 0 : 1;
+    }
+    bool sp_seen = false;
+    const auto sp_v = flag_val("--spec", sp_seen);
+    if (sp_seen) {
+        fcs.spec_given = true;
+        fcs.spec = std::atoi(std::string(sp_v).c_str());
+    }
+    bool pf_seen = false;
+    const auto pf_v = flag_val("--prefill", pf_seen);
+    if (pf_seen) {
+        fcs.prefill_given = true;
+        if (pf_v == "auto" || pf_v.starts_with("auto:")) {
+            fcs.prefill_chunk = 8192;
+        } else {
+            fcs.prefill_chunk = std::atoll(std::string(pf_v).c_str());
+        }
+    }
+    return strata::core::apply_fitq_cli_policy(fcs, err);
+}
+
 Qwen4Plan qwen4_plan(const core::ExecutionConfig& input) {
-    if (input.model_path.empty()) throw std::invalid_argument("Qwen4 needs a model path");
-    fs::path model(input.model_path);
-    Qwen4Plan p{shape_of(model), input, {}, {}};
+    const bool fitq_opt_in = !input.fitq_path.empty();
+    if (fitq_opt_in) {
+        if (!input.model_path.empty())
+            throw std::invalid_argument("Qwen4: conflicting weight sources (--fitq cannot be combined with model_path)");
+        if (!input.expert_profile_path.empty())
+            throw std::invalid_argument("Qwen4: --fitq cannot be combined with --expert-profile");
+        if (!input.lora_adapters.empty())
+            throw std::invalid_argument("Qwen4: --fitq does not support --lora");
+        if (!input.looped_adapter_path.empty())
+            throw std::invalid_argument("Qwen4: --fitq does not support --looped-adapter");
+        if (input.vram_hot_slots > 0)
+            throw std::invalid_argument("Qwen4: --fitq keeps routed experts in compressed FITQ VRAM storage (--expert-cache must be 0)");
+        if (input.offload_tier == Tier::RAM)
+            throw std::invalid_argument("Qwen4: --fitq does not support --offload ram (--ple-io ram); use vram or nvme");
+    } else if (input.model_path.empty()) {
+        throw std::invalid_argument("Qwen4 needs a model path");
+    }
+    const fs::path model(fitq_opt_in ? input.fitq_path : input.model_path);
+    Qwen4Plan p{fitq_opt_in ? shape_of_fitq(model) : shape_of(model), input, {}, {}};
     auto& c = p.config;
     const auto order = model.extension() == ".strata" ? GdnOrder::Grouped : GdnOrder::Tiled;
     const int tp = c.tp_degree, ep = c.ep_degree;
@@ -206,17 +311,28 @@ Qwen4Plan qwen4_plan(const core::ExecutionConfig& input) {
 
 std::vector<std::string> qwen4_native_args(const Qwen4Plan& p, std::vector<std::string> a) {
     const auto& c = p.config;
+    const bool fitq_opt_in = !c.fitq_path.empty();
+    if (fitq_opt_in) {
+        std::string ferr;
+        if (!validate_fitq_native_args(c.fitq_path, a, !c.lora_adapters.empty(), ferr)) {
+            throw std::invalid_argument("Qwen4: " + ferr);
+        }
+    }
     auto has = [&](std::string_view key) { return std::find(a.begin(), a.end(), key) != a.end(); };
     auto put = [&](std::string key, std::string value) {
         if (!value.empty() && !has(key)) { a.push_back(std::move(key)); a.push_back(std::move(value)); }
     };
-    const fs::path model(c.model_path);
-    if (fs::is_directory(model)) {
-        put("--pack", c.model_path);
-        if (!has("--native")) put("--native", pack_model(model).string());
-    } else put("--native", c.model_path);
-    if (!has("--pack") && model.extension() == ".gguf") put("--pack", find_pack(model).string());
-    put("--prefill", "auto");
+    const fs::path model(fitq_opt_in ? c.fitq_path : c.model_path);
+    if (fitq_opt_in) {
+        put("--fitq", c.fitq_path);
+    } else {
+        if (fs::is_directory(model)) {
+            put("--pack", c.model_path);
+            if (!has("--native")) put("--native", pack_model(model).string());
+        } else put("--native", c.model_path);
+        if (!has("--pack") && model.extension() == ".gguf") put("--pack", find_pack(model).string());
+        put("--prefill", "auto");
+    }
     [&]<class Config>(const Config& config) {
         if constexpr (requires { config.max_context; })
             if (config.max_context > 0) put("--max-context", std::to_string(config.max_context));
@@ -231,20 +347,24 @@ std::vector<std::string> qwen4_native_args(const Qwen4Plan& p, std::vector<std::
         put("--prompt-cache", c.defaults.prompt_cache ? "6" : "0");
     }
     if (!c.device_ids.empty()) put("--gpu", std::to_string(c.device_ids.front()));
-    if (!has("--expert-profile")) {
-        auto profile = c.expert_profile_path;
-        if (profile.empty() && !has("--expert-profile-save")) profile = p.shape == Qwen4Shape::Lite
-            ? sidecar(model, {"expert-profile-40x256.bin"})
-            : sidecar(model, {"expert-profile-48x512.bin"});
-        put("--expert-profile", profile);
-    }
-    put("--loop-adapter", c.looped_adapter_path);
-    if (c.cpu_lane_threads > 0) put("--pool-workers", std::to_string(c.cpu_lane_threads));
-    put("--expert-cache", c.vram_hot_slots ? std::to_string(c.vram_hot_slots) : "auto");
-    if (c.offload_tier == Tier::RAM) put("--ple-io", "ram");
-    if (c.offload_tier == Tier::NVMe) {
+    if (!fitq_opt_in) {
+        if (!has("--expert-profile")) {
+            auto profile = c.expert_profile_path;
+            if (profile.empty() && !has("--expert-profile-save")) profile = p.shape == Qwen4Shape::Lite
+                ? sidecar(model, {"expert-profile-40x256.bin"})
+                : sidecar(model, {"expert-profile-48x512.bin"});
+            put("--expert-profile", profile);
+        }
+        put("--loop-adapter", c.looped_adapter_path);
+        if (c.cpu_lane_threads > 0) put("--pool-workers", std::to_string(c.cpu_lane_threads));
+        put("--expert-cache", c.vram_hot_slots ? std::to_string(c.vram_hot_slots) : "auto");
+        if (c.offload_tier == Tier::RAM) put("--ple-io", "ram");
+        if (c.offload_tier == Tier::NVMe) {
+            put("--ple-io", c.nvme_direct_io ? "direct" : "mmap");
+            if (!has("--mmap-experts")) a.emplace_back("--mmap-experts");
+        }
+    } else if (c.offload_tier == Tier::NVMe) {
         put("--ple-io", c.nvme_direct_io ? "direct" : "mmap");
-        if (!has("--mmap-experts")) a.emplace_back("--mmap-experts");
     }
     if (!has("--draft") && !has("--mtp")) {
         if (c.specdec_kind == Kind::DFlash2) {
@@ -253,7 +373,7 @@ std::vector<std::string> qwen4_native_args(const Qwen4Plan& p, std::vector<std::
             if (p.shape == Qwen4Shape::Lite) put("--draft-tap", "block-input");
             put("--mtp-draft-vocab", p.draft_vocab);
         } else if (c.specdec_kind == Kind::MTP) {
-            auto dense = sidecar(c.model_path, {"MTP/rt-q4_0/dense.bin", "mtp/rt/dense.bin"});
+            auto dense = sidecar(model, {"MTP/rt-q4_0/dense.bin", "mtp/rt/dense.bin"});
             put("--mtp", c.drafter_path.empty() ? fs::path(dense).parent_path().string() : c.drafter_path);
             if (!has("--mtp")) throw std::invalid_argument("Qwen4: MTP needs a runtime pack");
             put("--draft", "mtp");
@@ -352,7 +472,7 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
         }
         const auto eq = word.find('=');
         const auto key = word.substr(0, eq);
-        if (eq != word.npos && (key == "--native" || key == "--pack" || key == "--max-context" ||
+        if (eq != word.npos && (key == "--native" || key == "--pack" || key == "--fitq" || key == "--max-context" ||
                                 key == "--context" || key == "--draft-model" || key == "--expert-profile" ||
                                 key == "--kv" || key == "--kv-type")) {
             words.emplace_back(key);
@@ -412,7 +532,14 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
         return a == "hy_v4_flash" || a == "hy41" || a == "hy_v4_1_flash" ||
                a == "hy4flash" || a == "hy4-flash";
     };
-    const auto model = value("--native"), pack = value("--pack"), draft = value("--draft-model");
+    const auto model = value("--native"), pack = value("--pack"), fitq = value("--fitq"), draft = value("--draft-model");
+    if (!fitq.empty()) {
+        std::string ferr;
+        if (!validate_fitq_native_args(fitq, words, !loras.empty(), ferr)) {
+            errors.emplace_back(std::move(ferr));
+            return false;
+        }
+    }
     if (!loras.empty()) {
         if (has("--hy41-direct")) {
             if (!pack.empty()) {
@@ -460,7 +587,7 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
         }
     };
 
-    if ((model.empty() && pack.empty()) || has("--hy41-direct")) {
+    if ((model.empty() && pack.empty() && fitq.empty()) || has("--hy41-direct")) {
         out_args = std::move(words);
         append_loras(out_args);
         return true;
@@ -498,7 +625,12 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
             return false;
         }
         auto& c = parsed.config;
-        c.model_path = model.empty() ? pack : model;
+        if (!fitq.empty()) {
+            c.fitq_path = std::string(fitq);
+            c.model_path.clear();
+        } else {
+            c.model_path = model.empty() ? pack : model;
+        }
         if (!draft.empty()) c.drafter_path = draft;
         if (c.tp_degree > 1 || c.ep_degree > 1)
             throw std::invalid_argument("only --tp 1 and --ep 1 are supported by the native runner");

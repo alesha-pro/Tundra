@@ -466,7 +466,7 @@ struct FitqMoeStore::Impl {
     mutable strata::kernels::fitq::FitqWorkspace ws_prefill;
 };
 
-FitqMoeStore::FitqMoeStore() : impl_(std::make_unique<Impl>()) {}
+FitqMoeStore::FitqMoeStore() = default;
 FitqMoeStore::~FitqMoeStore() { unload(); }
 
 void FitqMoeStore::unload() noexcept {
@@ -513,6 +513,7 @@ bool FitqMoeStore::prepare_workspace(uint32_t max_tokens, uint32_t top_k, std::s
 bool FitqMoeStore::load(const FitqArchive& archive, const ModelGeometry& g, int layer_lo, int layer_hi, std::string& err) {
     unload();
     if (!archive.is_open()) { err = "FitqMoeStore::load: archive not open"; return false; }
+    if (!impl_) impl_ = std::make_unique<Impl>();
     if (layer_lo < 0) layer_lo = 0;
     if (layer_hi <= 0 || layer_hi > g.n_layers) layer_hi = static_cast<int>(g.n_layers);
 

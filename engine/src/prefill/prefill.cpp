@@ -1891,6 +1891,15 @@ struct Prefill::Impl {
     int upload_depth=0;
     const core::WeightTable* wt = nullptr;
     const core::FitqMoeStore* fitq_moe = nullptr;
+    using DenseProjFn = bool (*)(Impl&, const core::WeightRef*, const uint16_t*, float*, int64_t,
+                                 const std::string&, std::string&, int64_t, int64_t, const uint16_t*, cudaStream_t);
+    static bool dense_proj_gguf(Impl& m, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T,
+                                const std::string& name, std::string& err, int64_t ldy, int64_t ldx,
+                                const uint16_t* X_bf16, cudaStream_t);
+    static bool dense_proj_fitq(Impl& m, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T,
+                                const std::string& name, std::string& err, int64_t ldy, int64_t ldx,
+                                const uint16_t* X_bf16, cudaStream_t stream);
+    DenseProjFn dense_proj = &Impl::dense_proj_gguf;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
     core::ExpertSource* src = nullptr;
@@ -2177,8 +2186,14 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
 }
 }  // namespace
 
-Prefill::Prefill() : impl_(new Impl) {}
-void Prefill::set_fitq_moe(const core::FitqMoeStore* m) { impl_->fitq_moe = m; }
+Prefill::Prefill() : impl_(new Impl), run_impl_fn_(&Prefill::run_impl_t<false>) {
+    impl_->dense_proj = &Impl::dense_proj_gguf;
+}
+void Prefill::set_fitq_moe(const core::FitqMoeStore* m) {
+    impl_->fitq_moe = m;
+    impl_->dense_proj = (m != nullptr) ? &Impl::dense_proj_fitq : &Impl::dense_proj_gguf;
+    run_impl_fn_ = (m != nullptr) ? &Prefill::run_impl_t<true> : &Prefill::run_impl_t<false>;
+}
 Prefill::~Prefill() {
     clear_taps();
     release();
@@ -4985,23 +5000,37 @@ struct ColdTrace {
 };
 ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr,
-                 const core::FitqMoeStore* fitq_moe = nullptr, void* stream = nullptr) {
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
-    if (fitq_moe && T > 32 && fitq_moe->has_dense_prefill(w->native_data)) {
-        const bool ct = g_cold.begin();
-        const bool x_is_bf16 = (X_bf16 != nullptr && X_bf16 == X);
-        if (!fitq_moe->dense_prefill_16_to_f32(w->native_data, X, Y, static_cast<uint32_t>(T),
-                                               static_cast<uint32_t>(ldx), static_cast<uint32_t>(ldy),
-                                               x_is_bf16, stream, err)) return false;
-        if (ct) g_cold.end("fitq_dense", name, T, w->ne1, w->ne0);
-        return true;
-    }
     const bool ct = g_cold.begin();
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, X_bf16);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
+}  // namespace
+
+bool Prefill::Impl::dense_proj_gguf(Impl& m, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T,
+                                    const std::string& name, std::string& err, int64_t ldy, int64_t ldx,
+                                    const uint16_t* X_bf16, cudaStream_t) {
+    return native_proj(m.gemm, w, X, Y, T, name, err, ldy, ldx, X_bf16);
+}
+bool Prefill::Impl::dense_proj_fitq(Impl& m, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T,
+                                    const std::string& name, std::string& err, int64_t ldy, int64_t ldx,
+                                    const uint16_t* X_bf16, cudaStream_t stream) {
+    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    if (T > 32 && m.fitq_moe->has_dense_prefill(w->native_data)) {
+        const bool ct = g_cold.begin();
+        const bool x_is_bf16 = (X_bf16 != nullptr && X_bf16 == X);
+        if (!m.fitq_moe->dense_prefill_16_to_f32(w->native_data, X, Y, static_cast<uint32_t>(T),
+                                                 static_cast<uint32_t>(ldx), static_cast<uint32_t>(ldy),
+                                                 x_is_bf16, stream, err)) return false;
+        if (ct) g_cold.end("fitq_dense", name, T, w->ne1, w->ne0);
+        return true;
+    }
+    return native_proj(m.gemm, w, X, Y, T, name, err, ldy, ldx, X_bf16);
+}
+
+namespace {
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
@@ -5274,6 +5303,11 @@ bool Prefill::route_override_done(std::string& err) {
 }
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    return (this->*run_impl_fn_)(tokens, n, pos0, err);
+}
+
+template <bool kFitqProvider>
+bool Prefill::run_impl_t(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     // force_chunk is for this run only: taken before any early return can leave it to the next one
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
@@ -6955,7 +6989,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
                     if (!qkvz_cat_done) {
-                        if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf, m.fitq_moe, m.cs)) return false;
+                        if (!qkv_is_bf16 && !m.dense_proj(m, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf, m.cs)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) g.ssm_conv_channels, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
 #endif
@@ -6969,7 +7003,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
 #endif
                         if (!z_is_bf16 && (!kva_state_only || kva_gdn_norm) &&
-                            !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf, m.fitq_moe, m.cs)) return false;
+                            !m.dense_proj(m, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf, m.cs)) return false;
                     }
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && (!kva_state_only || kva_gdn_norm))
@@ -7054,7 +7088,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                        ld_y);
                     pt.mark(kPfGdnOut, cs);
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr, m.fitq_moe, m.cs)) return false;
+                        if (!m.dense_proj(m, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr, m.cs)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
 #endif
@@ -7142,7 +7176,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     }
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !(prune_all && l==39) && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf, m.fitq_moe, m.cs)) return false;
+                    if (!kva_state_only && !(prune_all && l==39) && !m.dense_proj(m, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf, m.cs)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
@@ -7657,7 +7691,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, qsa_o_bf16 ? m.attn_h : nullptr, m.fitq_moe, m.cs)) return false;
+                    if (!m.dense_proj(m, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, qsa_o_bf16 ? m.attn_h : nullptr, m.cs)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
 #endif
@@ -7870,14 +7904,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
                     // so it can overlap CPU grouping and the routed-only path's initial expert uploads.
                     const bool defer_shared = !stream_all && stream_ahead_enabled();
-                    if (m.fitq_moe != nullptr && m.fitq_moe->has_layer((int) l)) {
-                        if (!shared_expert()) return false;
-                        if (!m.fitq_moe->forward_layer((int) l, m.mixed, m.ids, m.w, m.bo,
-                                                       static_cast<uint32_t>(T), static_cast<uint32_t>(K), false, m.cs, err,
-                                                       m.shared, m.sg)) {
-                            return false;
+                    if constexpr (kFitqProvider) {
+                        if (m.fitq_moe->has_layer((int) l)) {
+                            if (!shared_expert()) return false;
+                            if (!m.fitq_moe->forward_layer((int) l, m.mixed, m.ids, m.w, m.bo,
+                                                           static_cast<uint32_t>(T), static_cast<uint32_t>(K), false, m.cs, err,
+                                                           m.shared, m.sg)) {
+                                return false;
+                            }
+                            goto pf_fitq_moe_done;
                         }
-                        goto pf_fitq_moe_done;
                     }
                     if (!defer_shared && !shared_expert()) return false;
                     {
@@ -12266,8 +12302,8 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     ss_cur.flush_gdn_deferred_layer(gdn_index, cs);
                     float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, sl.n, v.name("attn_qkv.weight"), err, 0, 0, nullptr, m.fitq_moe, m.cs)) return false;
-                    if (!native_proj(m.gemm, wg, m.mixed_h, m.z, sl.n, v.name("attn_gate.weight"), err, 0, 0, nullptr, m.fitq_moe, m.cs)) return false;
+                    if (!m.dense_proj(m, wqkv, m.mixed_h, m.qkv, sl.n, v.name("attn_qkv.weight"), err, 0, 0, nullptr, cs)) return false;
+                    if (!m.dense_proj(m, wg, m.mixed_h, m.z, sl.n, v.name("attn_gate.weight"), err, 0, 0, nullptr, cs)) return false;
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, sl.n, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, sl.n, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, sl.n, cs);
@@ -12281,7 +12317,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                         gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, sl.n, EPS, cs);
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, sl.n, cs, ld_y);
                     }
-                    if (!native_proj(m.gemm, wo, m.y_h, m.bo, sl.n, v.name("ssm_out.weight"), err, 0, ld_y, nullptr, m.fitq_moe, m.cs)) return false;
+                    if (!m.dense_proj(m, wo, m.y_h, m.bo, sl.n, v.name("ssm_out.weight"), err, 0, ld_y, nullptr, cs)) return false;
                     gr_write(R_s, m.bo, m.inj, HC, sl.n, cs);
                 }
                 ++gdn_index;
@@ -12301,7 +12337,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     if (!run_hc_read(l, 0, v, R_s, sl.n, nullptr, m.mixed_h, m.mixed_bf, m.mixed_bf_lo, m.inj)) return false;
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, sl.n, v.name("attn_k.weight"), err)) return false;
                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, sl.n, v.name("attn_v.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, sl.n, v.name("attn_q.weight"), err, 0, 0, nullptr, m.fitq_moe, m.cs)) return false;
+                    if (!m.dense_proj(m, wq, m.mixed_h, m.Qf, sl.n, v.name("attn_q.weight"), err, 0, 0, nullptr, cs)) return false;
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, sl.n, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, sl.n, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (qsa_fuse_nr()) {
@@ -12408,7 +12444,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, sl.n * kNHead, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, sl.n, cs, ld_a);
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, sl.n, v.name("attn_output.weight"), err, 0, ld_a, nullptr, m.fitq_moe, m.cs)) return false;
+                    if (!m.dense_proj(m, wo, m.attn_h, m.bo, sl.n, v.name("attn_output.weight"), err, 0, ld_a, nullptr, cs)) return false;
                     gr_write(R_s, m.bo, m.inj, HC, sl.n, cs);
                 }
                 ++qsa_index;
@@ -13628,8 +13664,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ssp->flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf, m.fitq_moe, m.cs)) return false;
-                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf, m.fitq_moe, m.cs)) return false;
+                        if (!m.dense_proj(m, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf, cs)) return false;
+                        if (!m.dense_proj(m, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf, cs)) return false;
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
 #ifdef TUNDRA_WITH_LORA
@@ -13665,7 +13701,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
                         pt.mark(kPfGdnOut, cs);
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr, m.fitq_moe, m.cs)) return false;
+                        if (!m.dense_proj(m, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr, cs)) return false;
 #ifdef TUNDRA_WITH_LORA
                         {
                             const auto& rt_lora = tundra::gpu_plugins::global_lora_bank();
@@ -13698,7 +13734,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfQsa, cs);
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf, m.fitq_moe, m.cs)) return false;
+                        if (!m.dense_proj(m, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf, cs)) return false;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
 #ifdef TUNDRA_WITH_LORA
@@ -13861,7 +13897,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
-                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr, m.fitq_moe, m.cs)) return false;
+                        if (!m.dense_proj(m, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr, cs)) return false;
 #ifdef TUNDRA_WITH_LORA
                         {
                             const auto& rt_lora = tundra::gpu_plugins::global_lora_bank();

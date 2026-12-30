@@ -2068,6 +2068,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         } else
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
+    if (fitq_moe_ != nullptr) {
+        all_resident_ = true;
+    }
     if (g_side_mixer() > 0 &&
         (((gprio || (green_ != nullptr && green_->active())) ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
@@ -2156,6 +2159,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 }
 
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
+
+void Verifier::set_fitq_moe(const FitqMoeStore* m) {
+    fitq_moe_ = m;
+    record_window_fn_ = (m != nullptr) ? &Verifier::record_window_impl<true> : &Verifier::record_window_impl<false>;
+}
 
 bool Verifier::set_device_pcie_aliases(const uint64_t* host_aliases, int64_t count, std::string& err) {
 #if defined(STRATA_GPU_METAL)
@@ -2411,8 +2419,18 @@ bool Verifier::prepare_window(int T, bool indexed, bool tree, cuda_provider::Win
 }
 
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err, cuda_provider::WindowPlan& moe_plan) {
+    const RecordWindowFn fn = record_window_fn_ ? record_window_fn_ : &Verifier::record_window_impl<false>;
+    return (this->*fn)(T, cs, err, moe_plan);
+}
+template <bool kFitqProvider>
+bool Verifier::record_window_impl(int T, cudaStream_t cs, std::string& err, cuda_provider::WindowPlan& moe_plan) {
 #else
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+    const RecordWindowFn fn = record_window_fn_ ? record_window_fn_ : &Verifier::record_window_impl<false>;
+    return (this->*fn)(T, cs, err);
+}
+template <bool kFitqProvider>
+bool Verifier::record_window_impl(int T, cudaStream_t cs, std::string& err) {
 #endif
     using namespace strata::kernels;
     last_rec_bitplane_ = -1;
@@ -5090,7 +5108,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
-        const bool fitq_layer = (fitq_moe_ != nullptr && fitq_moe_->has_layer((int) l));
+        bool fitq_layer = false;
+        if constexpr (kFitqProvider) {
+            fitq_layer = fitq_moe_->has_layer((int) l);
+        }
         if (fitq_layer) {
             if (sh_fork_late) {
                 note_prio_fork(cs);
@@ -5273,11 +5294,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
 #endif
-            if (fitq_layer) {
-                if (!fitq_moe_->init_gated_shared(shared_ + tb * N, sg_gated_[grp] ? (sh_g_ + tb) : nullptr,
-                                                  bo_ + tb * N, static_cast<uint32_t>(n), static_cast<uint32_t>(N),
-                                                  sh_stream, err, false)) {
-                    return false;
+            if constexpr (kFitqProvider) {
+                if (fitq_layer) {
+                    if (!fitq_moe_->init_gated_shared(shared_ + tb * N, sg_gated_[grp] ? (sh_g_ + tb) : nullptr,
+                                                      bo_ + tb * N, static_cast<uint32_t>(n), static_cast<uint32_t>(N),
+                                                      sh_stream, err, false)) {
+                        return false;
+                    }
                 }
             }
             if (sh_fork) {
@@ -5332,18 +5355,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         PdlScope pdl_layer(strata::core::layer_ar_pdl_for_layer(pdl_on, layer_ar_pdl_env_on_, pdl_supported(), G,
                                                                 layer_ar_, l));
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        if (fitq_moe_ != nullptr && fitq_moe_->has_layer((int) l)) {
-            // Shared expert + init_gated_shared already ran on sh_stream (and recorded ev_join_ when forked);
-            // wait ev_join_ right before down_proj writes into bo_ so gate_up + mid overlap with zero memset/combine overhead.
-            void* bo_ev = (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr)
-                              ? static_cast<void*>(ev_join_)
-                              : nullptr;
-            if (!fitq_moe_->forward_layer((int) l, mixed_ + tb * N, ids_ + tb * K, w_ + tb * K, bo_ + tb * N,
-                                          static_cast<uint32_t>(n), static_cast<uint32_t>(K), true, cs, err,
-                                          nullptr, nullptr, bo_ev)) {
-                return false;
+        if constexpr (kFitqProvider) {
+            if (fitq_moe_->has_layer((int) l)) {
+                // Shared expert + init_gated_shared already ran on sh_stream (and recorded ev_join_ when forked);
+                // wait ev_join_ right before down_proj writes into bo_ so gate_up + mid overlap with zero memset/combine overhead.
+                void* bo_ev = (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr)
+                                  ? static_cast<void*>(ev_join_)
+                                  : nullptr;
+                if (!fitq_moe_->forward_layer((int) l, mixed_ + tb * N, ids_ + tb * K, w_ + tb * K, bo_ + tb * N,
+                                              static_cast<uint32_t>(n), static_cast<uint32_t>(K), true, cs, err,
+                                              nullptr, nullptr, bo_ev)) {
+                    return false;
+                }
+                goto post_fitq_combine_done;
             }
-            goto post_fitq_combine_done;
         }
         {
         const uint32_t ring = layer_ar_active
