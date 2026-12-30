@@ -148,6 +148,7 @@ class _Args:
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
+        self.left_out = []                           # what a flag took out of the profile, for the log
         cfg["args"] = [str(a) for a in cfg.get("args") or []]
         if isinstance(cfg.get("user_args"), list):
             cfg["user_args"] = [str(a) for a in cfg["user_args"]]
@@ -567,10 +568,55 @@ def _glimmer(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
         _refuse("--specdec dflash2", label, 'the profile names no drafter file: add "--draft", "DRAFTER.gguf" to its args')
 
 
-#: What a Nano SM86 profile says about its layer split, with the words after each flag.  The engine's four-card mode
-#: stops at most of them.
-_NANO_SPLIT = (("--split-fast", 0), ("--split-pipe", 0), ("--split-early-cpu", 0), ("--route-packet", 0), ("--cpu-q8", 0),
-               ("--cache-budget", 1), ("--stage-min", 1), ("--expert-profile", 1), ("--fixed-slots", 1))
+#: What a Nano SM86 profile says about its layer split, with the words after each flag.  Each of these stops the
+#: engine's four-card mode.
+_NANO_SPLIT = (("--split-fast", 0), ("--split-pipe", 0), ("--split-early-cpu", 0), ("--split-segments", 0), ("--split-profile", 0),
+               ("--split", 1), ("--route-packet", 0), ("--cpu-q8", 0), ("--cache-budget", 1), ("--cache-warm", 1), ("--stage-min", 1),
+               ("--stage-warm", 1), ("--expert-profile", 1), ("--fixed-slots", 1), ("--draft-slots", 1), ("--last-slots", 1),
+               ("--reclaim-prefill", 0), ("--peer-device", 1))
+
+
+def _nano_cards(args: _Args, config, cfg: dict, label: str) -> None:
+    """`--tp 4` and `--tp 1` on a Nano profile: the tensor-parallel mode of the SM86 engine takes no option of a layer
+    split, and one card needs them."""
+    from strata_control import user_args
+    given = _Args({"args": user_args.merge(args.words, cfg.get("user_args"))})       # what the engine would get: the person's own value wins
+    sm86 = _program(cfg) == "tundra-nemochonk-sm86"
+    ids = [word.strip() for word in (given.value("--gpu-ids") or "").split(",") if word.strip()]
+    if config.tp == 4:
+        if not sm86:
+            _refuse("--tp 4", label + " does not take it", "use tundra-nemochonk-sm86")
+        if given.has("--route-trace"):
+            _refuse("--tp 4", label, "--route-trace writes the routes of a layer split: take it out of the profile")
+        cap = given.value("--vram-experts-gb")
+        if cap is not None and not cap.startswith("-"):
+            _refuse("--tp 4", label, f"--vram-experts-gb {cap} limits a layer split, the four cards hold every expert: take it out of the profile")
+        if ids and len(set(ids)) != 4:
+            _refuse("--tp 4", label, f"--gpu-ids {','.join(ids)} does not name four cards")
+        for flag, values in _NANO_SPLIT:
+            if given.has(flag):
+                args.left_out.append(" ".join([flag, given.value(flag) or ""] if values else [flag]).strip())
+                args.drop(flag, values)
+        if ids:
+            args.drop("--gpus")                      # --gpus N takes the cards 0 to N-1, whatever --gpu-ids says
+        else:
+            args.put("--gpus", "4")
+        args.put("--placement", "tp4")
+        args.put("--graphs")
+        for flag, value in (("--chunk", "2048"), ("--tp-rsag", "1"), ("--tp-pp-bf16", "1"), ("--tp-stripes", "16")):
+            if not given.has(flag):
+                args.put(flag, value)                # the prompt settings of engine/src/nemochonk/sm86/wave2.sh
+    elif sm86 and config.split_named():
+        placement = given.value("--placement") or "auto"
+        if placement == "tp4" or (placement == "auto" and (given.value("--gpus") or str(len(ids))) == "4"):
+            args.drop("--gpus")
+            args.drop("--graphs", 0)
+            if ids:
+                args.put("--gpu-ids", ids[0])
+            args.put("--placement", "split")
+            for flag, *value in (("--split-fast",), ("--cpu-q8",), ("--split-early-cpu",), ("--cache-budget", "4")):
+                if not given.has(flag):
+                    args.put(flag, *value)           # as configs/prepare.py writes a profile for one card
 
 
 def _nano(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
@@ -582,17 +628,7 @@ def _nano(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
         for item in config.lora:
             spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
             args.cfg["args"] += ["--lora", spec]
-    if config.tp == 4:
-        if _program(cfg) != "tundra-nemochonk-sm86":
-            _refuse("--tp 4", label + " does not take it", "use tundra-nemochonk-sm86")
-        for flag, values in _NANO_SPLIT:
-            args.drop(flag, values)
-        args.put("--gpus", "4")
-        args.put("--placement", "tp4")
-        args.put("--graphs")
-        for flag, value in (("--chunk", "2048"), ("--tp-rsag", "1"), ("--tp-pp-bf16", "1"), ("--tp-stripes", "16")):
-            if not args.has(flag):
-                args.put(flag, value)                # the prompt settings of engine/src/nemochonk/sm86/wave2.sh
+    _nano_cards(args, config, cfg, label)
     if config.specdec == "off":
         cfg.pop("nemochonk_dmtp5", None)             # the drafter's key: a key that is gone means off (serve/nemochonk_kind.py)
         for flag in ("--dmtp5", "--spec-pack", "--mtp-dir", "--mtp-gguf"):
@@ -878,6 +914,7 @@ def apply(cfg: dict, environ=None, *, engine: bool = True) -> dict:
         if not errors:
             try:
                 _TRANSLATE[family](args, config, out, mark["env"], rules.label)
+                mark["left_out"] = args.left_out
                 if kv != "auto":
                     mark["kv"]["engine"], mark["kv"]["stored"], mark["kv"]["flag"] = _kv(args, kv, asked, family, out, mark["env"], rules.label)
             except _Refused as exc:
@@ -924,12 +961,15 @@ def disabled(cfg: dict, name: str) -> bool:
 
 
 def lines(cfg: dict) -> list:
-    """What was applied, for the server's log: a line for the flags and a line for a named KV format, or none."""
+    """What was applied, for the server's log: a line for the flags, one for the options --tp 4 took out of a Nano
+    profile and one for a named KV format, or none."""
     mark = cfg.get(MARK) if isinstance(cfg, dict) else None
     if not isinstance(mark, dict):
         return []
     family = f" ({mark['family']})" if mark.get("family") else ""
     out = [f"[strata] modular flags{family}: " + " ".join(mark["flags"])] if mark.get("flags") else []
+    if mark.get("left_out"):
+        out.append(f"[strata] left out of the profile{family}, the engine's four-card mode does not take them: " + " ".join(mark["left_out"]))
     kv = mark.get("kv") or {}
     if kv.get("origin", "default") != "default":
         name = kv.get("source") or "TUNDRA_KV_TYPE"

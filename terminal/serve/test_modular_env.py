@@ -23,6 +23,7 @@ if str(TERMINAL / "tools") not in sys.path:
 
 import modular_flags as mf
 from serve import dsv41_kind, hy4_kind, inkling_kind, modular_env, muse_kind, nemochonk_kind
+from strata_control import user_args
 
 WORK = Path(os.path.abspath(os.sep)) / "work"
 
@@ -53,6 +54,9 @@ GLIMMER = {"exe": "/opt/tundra/tundra-glimmer", "arch": muse_kind.ARCH,
            "args": ["--model", "/m/glimmer.gguf", "--draft", "/m/dflash.gguf", "--mmproj", "/m/mmproj.gguf"]}
 NANO = {"exe": "/opt/tundra/tundra-nemochonk", "arch": nemochonk_kind.ARCH,
         "args": ["--model", "/m/nano.gguf", "--mmproj", "/m/pixtral.gguf", "--mtp", "1"]}
+NANO_SM86 = {"exe": "/opt/tundra/tundra-nemochonk-sm86", "arch": nemochonk_kind.ARCH,              # as configs/prepare.py writes it, for one card
+             "args": ["--model", "/m/nano", "--ctx", "262144", "--placement", "split", "--dense-quant", "q6all", "--split-fast", "--cpu-q8", "--mtp", "1",
+                      "--vram-reserve-gb", "0.5", "--route-packet", "--split-early-cpu", "--cache-budget", "4"]}
 INKLING = {"exe": "/opt/tundra/tundra-inkling", "arch": inkling_kind.ARCH,
            "args": ["--model", "/m/inkling.gguf", "--dspark", "/m/dspark.gguf", "--vision", "/m/mmproj.gguf", "--ssd-experts"]}
 DSV41 = {"exe": "/opt/tundra/tundra-dsv41", "arch": dsv41_kind.ARCH,
@@ -354,9 +358,7 @@ class OtherFamilies(unittest.TestCase):
 
     def test_nano_on_four_cards(self):
         # the profile configs/prepare.py writes is for one card: its split options stop the engine's four-card mode
-        written = ["--model", "/m/nano", "--ctx", "262144", "--placement", "split", "--dense-quant", "q6all", "--split-fast", "--cpu-q8", "--mtp", "1",
-                   "--vram-reserve-gb", "0.5", "--route-packet", "--split-early-cpu", "--cache-budget", "4"]
-        sm86 = {**NANO, "exe": "/opt/tundra/tundra-nemochonk-sm86", "args": written}
+        sm86, written = NANO_SM86, NANO_SM86["args"]
         four = ["--model", "/m/nano", "--ctx", "262144", "--dense-quant", "q6all", "--mtp", "1", "--vram-reserve-gb", "0.5"]
         self.assertEqual(modular_env.apply(sm86, asked("--tp", "4"))["args"],
                          four + ["--gpus", "4", "--placement", "tp4", "--graphs", "--chunk", "2048", "--tp-rsag", "1", "--tp-pp-bf16", "1", "--tp-stripes", "16"])
@@ -367,6 +369,57 @@ class OtherFamilies(unittest.TestCase):
         self.assertEqual(modular_env.apply(sm86, asked("--tp", "1"))["args"], written)
         self.assertIn("use tundra-nemochonk-sm86", refused(NANO, "--tp", "4")[0])                 # the GGUF engine has no such mode
         self.assertIn("--gpus 2", refused(sm86, "--tp", "2")[0])
+
+    def test_nano_on_four_cards_keeps_what_the_person_set(self):
+        cards4 = {**NANO_SM86, "user_args": ["--chunk", "1024", "--tp-pp-bf16", "0", "--tp-rsag", "0", "--tp-stripes", "64"]}
+        started = nemochonk_kind.engine_args(modular_env.apply(cards4, asked("--tp", "4")), announce=False)
+        for flag, value in (("--chunk", "1024"), ("--tp-pp-bf16", "0"), ("--tp-rsag", "0"), ("--tp-stripes", "64"), ("--gpus", "4"), ("--placement", "tp4")):
+            self.assertEqual((started.count(flag), pair(started, flag)), (1, [flag, value]))
+        # --gpus N would make the engine take cards 0 to N-1, whatever --gpu-ids says
+        for where in ("args", "user_args"):
+            named = {**NANO_SM86, where: [*NANO_SM86.get(where, []), "--gpu-ids", "4,5,6,7"]}
+            started = nemochonk_kind.engine_args(modular_env.apply(named, asked("--tp", "4")), announce=False)
+            self.assertEqual((pair(started, "--gpu-ids"), "--gpus" in started), (["--gpu-ids", "4,5,6,7"], False), where)
+            named[where] = [*NANO_SM86.get(where, []), "--gpu-ids", "0,1,2"]
+            self.assertIn("--gpu-ids 0,1,2 does not name four cards", refused(named, "--tp", "4")[0])
+
+    def test_nano_on_four_cards_has_no_layer_split_left(self):
+        # each of these stops the engine's four-card mode, --stage-warm also when --stage-min alone was taken out
+        tuning = (["--split-fast"], ["--split-pipe"], ["--split-early-cpu"], ["--split-segments"], ["--split-profile"], ["--split", "21"], ["--route-packet"], ["--cpu-q8"],
+                  ["--cache-budget", "4"], ["--cache-warm", "4"], ["--stage-min", "128"], ["--stage-warm", "2"], ["--expert-profile", "/m/hot.txt"], ["--fixed-slots", "442"],
+                  ["--last-slots", "456"], ["--draft-slots", "512"], ["--reclaim-prefill"], ["--peer-device", "1"])
+        plain = modular_env.apply(NANO_SM86, asked("--tp", "4"))["args"]
+        for where in ("args", "user_args"):
+            for words in tuning:
+                out = modular_env.apply({**NANO_SM86, where: [*NANO_SM86.get(where, []), *words]}, asked("--tp", "4"))
+                self.assertEqual((out["args"], out.get("user_args") or []), (plain, []), (where, words))
+                self.assertIn(" ".join(words), modular_env.lines(out)[1])                          # and the log says so
+            # a file and a memory limit the person asked for do not go away in silence
+            for words in (["--route-trace", "/m/routes.txt"], ["--vram-experts-gb", "8"]):
+                errors = refused({**NANO_SM86, where: [*NANO_SM86.get(where, []), *words]}, "--tp", "4")
+                self.assertTrue(errors and errors[0].startswith("--tp 4: Nano: " + words[0]), (where, words, errors))
+        automatic = modular_env.apply({**NANO_SM86, "args": [*NANO_SM86["args"], "--vram-experts-gb", "-1"]}, asked("--tp", "4"))
+        self.assertIn("tp4", automatic["args"])                                                     # -1 is no limit
+
+    def test_nano_back_on_one_card(self):
+        def parts(args): return sorted(user_args.groups(args))
+        four = [word if word != "split" else "tp4" for word in NANO_SM86["args"]]                   # what the guide says to write
+        self.assertEqual(parts(modular_env.apply({**NANO_SM86, "args": four}, asked("--tp", "1"))["args"]), parts(NANO_SM86["args"]))
+        # a profile that starts on four cards has none of the split options: they come back, as configs/prepare.py writes them
+        runs = modular_env.apply(NANO_SM86, asked("--tp", "4"))["args"]
+        chosen = [word for word in runs if word not in ("--placement", "tp4")]                      # four cards and no placement: the engine takes tp4
+        for cfg in ({**NANO_SM86, "args": runs}, {**NANO_SM86, "args": chosen}, {**NANO_SM86, "user_args": ["--placement", "tp4", "--gpus", "4"]}):
+            started = nemochonk_kind.engine_args(modular_env.apply(cfg, asked("--tp", "1")), announce=False)
+            missing = [group for group in user_args.groups(NANO_SM86["args"]) if group not in user_args.groups(started)]
+            self.assertIn(missing, ([], [["--route-packet"]]))                                      # the engine's default
+            self.assertEqual([word for word in ("--gpus", "tp4", "--graphs") if word in started], [])
+        mine = {**NANO_SM86, "args": [*runs, "--gpu-ids", "4,5,6,7"], "user_args": ["--cache-budget", "8"]}
+        started = nemochonk_kind.engine_args(modular_env.apply(mine, asked("--tp", "1")), announce=False)
+        self.assertEqual((pair(started, "--gpu-ids"), pair(started, "--cache-budget"), started.count("--cache-budget")), (["--gpu-ids", "4"], ["--cache-budget", "8"], 1))
+        # without --tp the profile stays as it is, and a layer split on two cards is no tensor parallel
+        self.assertEqual(modular_env.apply({**NANO_SM86, "args": runs}, asked("--no-tools"))["args"], runs)
+        two = [*NANO_SM86["args"], "--gpus", "2"]
+        self.assertEqual(modular_env.apply({**NANO_SM86, "args": two}, asked("--tp", "1"))["args"], two)
 
     def test_inkling(self):
         out = modular_env.apply(INKLING, asked("--offload", "ram", "--specdec", "dspark", "--cvec", "bank.gguf"))
