@@ -1,4 +1,5 @@
 #include "attn_prep.cuh"
+#include "strata/kernels/rope_q64.hpp"
 
 namespace glimmer::target {
 // One group per warp invocation. No reciprocal approximation or FMA
@@ -31,7 +32,7 @@ __device__ void pack(KV32x8 &dst,float x) {
 }
 // Four independent heads per CTA. Fold D=128 in the original 64,32,...,1 order
 // and rotate paired halves from registers without a CTA barrier.
-template<bool Global>
+template<bool Global,bool Q64=false>
 __global__ void prep(Cache c,B *q,const B *k,const B *v){
     int r=blockIdx.y,l=threadIdx.x%32,warp=threadIdx.x/32;
     int h=4*blockIdx.x+warp;
@@ -127,8 +128,14 @@ __global__ void prep(Cache c,B *q,const B *k,const B *v){
     if constexpr(!Global){
         #pragma unroll
         for(int j=0;j<2;j++){
-            float angle=t*(1.f/powf(500000.f,(l+j*32)/64.f));
-            float sn,cs; sincosf(angle,&sn,&cs);
+            float sn,cs;
+            if constexpr(Q64){
+                namespace q64 = strata::kernels::rope_q64;
+                q64::rotate(q64::glimmer[l+j*32],t,cs,sn);
+            }else{
+                float angle=t*(1.f/powf(500000.f,(l+j*32)/64.f));
+                sincosf(angle,&sn,&cs);
+            }
             float x=a[j],y=a[j+2];
             a[j]=__fmul_rn(x,cs)-__fmul_rn(y,sn);
             a[j+2]=__fmul_rn(y,cs)+__fmul_rn(x,sn);
@@ -177,6 +184,7 @@ __global__ void commit_tree_kv_regular_kernel(
 void prepare(Cache c,int rows,B *q,const B *k,const B *v,cudaStream_t stream){
     dim3 grid(c.heads/4+(c.global?c.kv():1),rows);
     if(c.global)prep<true><<<grid,128,0,stream>>>(c,q,k,v);
+    else if(strata::kernels::rope_q64::enabled())prep<false,true><<<grid,128,0,stream>>>(c,q,k,v);
     else prep<false><<<grid,128,0,stream>>>(c,q,k,v);
 }
 void commit_tree_kv_regular(void *const *dst_k,void *const *dst_v,

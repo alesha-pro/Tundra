@@ -857,7 +857,7 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     E12PooledShadow sh{};
     const int e12_mode = e12_decode::e12_decode_mode();
     if (b.page_table != nullptr) {
-        if (rt.cos != nullptr)
+        if (rt.active())
             append_paged<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                 b.tail,b.dead,b.pooled,b.block_pos,b.page_table,int(max_cells),theta_scale,k.freq_scale,
                 k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
@@ -868,7 +868,7 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     } else if (e12_mode != e12_decode::kE12ModeOff && e12_decode_lookup_pooled(b.pooled, sh)) {
         const cudaStream_t cs = static_cast<cudaStream_t>(stream);
         if (e12_mode == e12_decode::kE12ModeFp16) {
-            if (rt.cos != nullptr)
+            if (rt.active())
                 append_e12<true, e12_decode::kE12ModeFp16><<<1,THREADS,0,cs>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                     b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
                     k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,sh.q8,sh.meta);
@@ -877,7 +877,7 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
                     b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
                     k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,sh.q8,sh.meta);
         } else {
-            if (rt.cos != nullptr)
+            if (rt.active())
                 append_e12<true, e12_decode::kE12ModeInt8><<<1,THREADS,0,cs>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
                     b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
                     k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,sh.q8,sh.meta);
@@ -888,7 +888,7 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
         }
     } else
 #endif
-    if (rt.cos != nullptr)
+    if (rt.active())
         append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
             k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
@@ -955,7 +955,7 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
     }
     const int e12_mode = e12_decode::e12_decode_mode();
     if (any_paged) {
-        if (rt.cos != nullptr)
+        if (rt.active())
             append_groups_paged<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
                 k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
         else
@@ -963,14 +963,14 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
                 k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
     } else if (any_e12) {
         if (e12_mode == e12_decode::kE12ModeFp16) {
-            if (rt.cos != nullptr)
+            if (rt.active())
                 append_groups_e12<true, e12_decode::kE12ModeFp16><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, gsh, theta_scale,
                     k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
             else
                 append_groups_e12<false, e12_decode::kE12ModeFp16><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, gsh, theta_scale,
                     k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
         } else {
-            if (rt.cos != nullptr)
+            if (rt.active())
                 append_groups_e12<true, e12_decode::kE12ModeInt8><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, gsh, theta_scale,
                     k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
             else
@@ -981,7 +981,7 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
 #else
     (void) any_paged;
 #endif
-    if (rt.cos != nullptr)
+    if (rt.active())
         append_groups<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
     else
@@ -1002,7 +1002,7 @@ void native_qsa_indexer_commit_groups(const float* raw, const float* gamma, floa
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (rt.cos != nullptr)
+    if (rt.active())
         commit_groups_kernel<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, gamma, epsilon, groups, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
     else
@@ -1057,7 +1057,7 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
     }
     const int e12_mode = e12_decode::e12_decode_mode();
     if (any_paged) {
-        if (rt.cos != nullptr)
+        if (rt.active())
             append_layers_paged<true><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
                 pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
                 k.attn_factor, mrope_table(), rt);
@@ -1067,7 +1067,7 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
                 k.attn_factor, mrope_table(), rt);
     } else if (any_e12) {
         if (e12_mode == e12_decode::kE12ModeFp16) {
-            if (rt.cos != nullptr)
+            if (rt.active())
                 append_layers_e12<true, e12_decode::kE12ModeFp16><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
                     pos_base, epsilon, layers, lsh, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
                     k.attn_factor, mrope_table(), rt);
@@ -1076,7 +1076,7 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
                     pos_base, epsilon, layers, lsh, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
                     k.attn_factor, mrope_table(), rt);
         } else {
-            if (rt.cos != nullptr)
+            if (rt.active())
                 append_layers_e12<true, e12_decode::kE12ModeInt8><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
                     pos_base, epsilon, layers, lsh, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
                     k.attn_factor, mrope_table(), rt);
@@ -1089,7 +1089,7 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
 #else
     (void) any_paged;
 #endif
-    if (rt.cos != nullptr)
+    if (rt.active())
         append_layers<true><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
             pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
             k.attn_factor, mrope_table(), rt);
@@ -1134,7 +1134,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     if (p0 == 0) {
 #if !defined(__HIPCC__)
         if (b.page_table != nullptr) {
-            if (rt.cos != nullptr)
+            if (rt.active())
                 append_first<true, 0, true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                                    fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
             else
@@ -1142,14 +1142,14 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                                                                     fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
         } else if (use_e12) {
             if (e12_mode == e12_decode::kE12ModeFp16) {
-                if (rt.cos != nullptr)
+                if (rt.active())
                     append_first<true, e12_decode::kE12ModeFp16, false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                                                         fsf, cl, ch, ef, ms, mtab, rt, sh.q8, sh.meta, nullptr);
                 else
                     append_first<false, e12_decode::kE12ModeFp16, false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                                                          fsf, cl, ch, ef, ms, mtab, rt, sh.q8, sh.meta, nullptr);
             } else {
-                if (rt.cos != nullptr)
+                if (rt.active())
                     append_first<true, e12_decode::kE12ModeInt8, false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                                                         fsf, cl, ch, ef, ms, mtab, rt, sh.q8, sh.meta, nullptr);
                 else
@@ -1158,7 +1158,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
             }
         } else
 #endif
-        if (rt.cos != nullptr)
+        if (rt.active())
             append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                       fsf, cl, ch, ef, ms, mtab, rt);
         else
@@ -1170,7 +1170,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
 #if !defined(__HIPCC__)
     if (hi >= first && b.page_table != nullptr) {
-        if (rt.cos != nullptr)
+        if (rt.active())
             append_blocks<true, 0, true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
                 b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
         else
@@ -1178,14 +1178,14 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                 b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, nullptr, nullptr, b.page_table);
     } else if (use_e12 && hi >= first) {
         if (e12_mode == e12_decode::kE12ModeFp16) {
-            if (rt.cos != nullptr)
+            if (rt.active())
                 append_blocks<true, e12_decode::kE12ModeFp16, false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
                     b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, sh.q8, sh.meta, nullptr);
             else
                 append_blocks<false, e12_decode::kE12ModeFp16, false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
                     b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, sh.q8, sh.meta, nullptr);
         } else {
-            if (rt.cos != nullptr)
+            if (rt.active())
                 append_blocks<true, e12_decode::kE12ModeInt8, false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
                     b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, sh.q8, sh.meta, nullptr);
             else
@@ -1194,7 +1194,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
         }
     } else
 #endif
-    if (hi >= first && rt.cos != nullptr)
+    if (hi >= first && rt.active())
         append_blocks<true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
             b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
     else if (hi >= first)
@@ -1219,7 +1219,7 @@ void native_qsa_tree_intra_block_scores(const float* idx_tail, const float* idx_
     // Max completed intra-window blocks across depth < T is ceil((3 + T) / 4).
     const unsigned max_intra_b = (unsigned) ((3 + T + 3) / 4);
     const dim3 grid((unsigned) T, max_intra_b, 1u);
-    if (rt.cos != nullptr) {
+    if (rt.active()) {
         tree_intra_block_scores_kernel<true><<<grid, 128, 0, st>>>(
             idx_tail, idx_raw, gamma, epsilon, q_idx, step_in, step_sel, d_anc_mask, max_blocks,
             theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,

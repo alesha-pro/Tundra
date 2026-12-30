@@ -47,6 +47,16 @@ const RopeScaling& rope_scaling() { return g_rope_scaling; }
 
 void build_rope_table(int n_rot, double theta, int max_pos, float* cos_tab, float* sin_tab) {
     const int half = n_rot / 2;
+    // Keep non-native table consumers on the same phase convention.
+    if (rope_q64::enabled() && n_rot == 64 && theta == 1e7) {
+        for (int p = 0; p < max_pos; ++p) {
+            for (int i = 0; i < half; ++i) {
+                const size_t j = (size_t) p * half + i;
+                rope_q64::rotate(rope_q64::qwen4[i], p, cos_tab[j], sin_tab[j]);
+            }
+        }
+        return;
+    }
     for (int p = 0; p < max_pos; ++p) {
         for (int i = 0; i < half; ++i) {
             // float64 throughout, in the reference's order: inv, then ang, then cos/sin

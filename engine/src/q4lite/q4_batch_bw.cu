@@ -354,7 +354,7 @@ k_bw_attn_batch_ix_append(const AttnState* __restrict__ d_st_tab,
             if (d < ROT) {
                 const int pair = d % (ROT / 2);
                 float c, s;
-                if (!(rt.cos != nullptr && K::rope_tab_cs(rt, pos == 0 ? 0 : rope_pos, pair, c, s))) {
+                if (!(rt.active() && K::rope_tab_cs(rt, pos == 0 ? 0 : rope_pos, pair, c, s))) {
                     const float theta_extrap = (pos == 0 ? 0 : rope_pos) * powf(theta_scale, static_cast<float>(pair));
                     K::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
                 }

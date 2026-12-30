@@ -20,6 +20,7 @@
 #endif
 
 #include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/rope_q64.hpp"
 
 namespace strata::kernels {
 
@@ -33,16 +34,19 @@ const int32_t* mrope_table();
 /// --use_fast_math is 0.0014 rad off at 32K and ~0.02 at 262K, and the prompt path (precise libm) and decode
 /// (fast-math) disagree with each other.
 struct RopeTab {
-    const float* cos = nullptr;   ///< null: no table, the kernels compute the angle as they always did
+    const float* cos = nullptr;   ///< null: no position table
     const float* sin = nullptr;
     int max_pos = 0;
+    bool q64 = false;
+
+    STRATA_ROPE_SCALING_HD bool active() const { return q64 || cos != nullptr; }
 };
 /// Registers the table the session just built with `scaling` (the latest one of the device wins).
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling);
 /// Forgets the table `cos_tab` (on every device) - before the memory that holds it is freed (session_release).
 void rope_table_release(const float* cos_tab);
-/// The registered table when STRATA_ROPE_TABLE=1 and it was built with `scaling`; otherwise none (the default: the
-/// kernels compute the angle exactly as before).
+/// Q64 takes precedence for unscaled Qwen4. Otherwise return the matching
+/// STRATA_ROPE_TABLE entry, or use the analytic kernel as before.
 RopeTab rope_table_for(const RopeScaling& scaling);
 /// True when STRATA_ROPE_TABLE=1: the native rope kernels read the registered table.
 bool rope_table_opted_in();
@@ -56,6 +60,10 @@ __device__ __forceinline__ int mrope_pos(const int32_t* tab, int pos, int pair) 
 /// cos and sin of rotary position p, pair `pair` (0..31) from the table (scaling and magnitude included); false
 /// when there is no table or p lies past it - then the caller computes the angle as it always did
 __device__ __forceinline__ bool rope_tab_cs(const RopeTab& t, int p, int pair, float& c, float& s) {
+    if (t.q64) {
+        rope_q64::rotate(rope_q64::qwen4[pair], p, c, s);
+        return true;
+    }
     if (t.cos == nullptr || p < 0 || p >= t.max_pos) return false;
     c = __ldg(t.cos + (size_t) p * 32 + pair);
     s = __ldg(t.sin + (size_t) p * 32 + pair);
