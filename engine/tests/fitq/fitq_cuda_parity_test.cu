@@ -829,7 +829,10 @@ void test_linear_accumulate_regression(FitqWorkspace& ws, cudaStream_t stream) {
 
 void bench_dense_decode_m1(FitqWorkspace& ws, cudaStream_t stream) {
     const uint32_t N = 3072u, K = 12288u, M = 1u;
-    const FitqCode kBenchCodes[] = {FitqCode::Fq2, FitqCode::Fq3, FitqCode::Fq3p5, FitqCode::Fq4, FitqCode::Fq5, FitqCode::Fq6};
+    const FitqCode kBenchCodes[] = {
+        FitqCode::Fq2, FitqCode::Fq3, FitqCode::Fq3p5, FitqCode::Fq4,
+        FitqCode::Fq5, FitqCode::Fq5p5, FitqCode::Fq6,
+    };
     auto h_x = rand_f32(K, 0xBEEF0001u, 0.5f);
     float* d_x = nullptr;
     float* d_y = nullptr;
@@ -865,7 +868,8 @@ void bench_dense_decode_m1(FitqWorkspace& ws, cudaStream_t stream) {
         CHECK(fitq_linear_forward_f32(dmat, ws, d_x, d_y, M, false, false, stream, err), "bench prequant");
         CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "bench sync 0");
 
-        if (code == FitqCode::Fq2 || code == FitqCode::Fq4) {
+        if (code == FitqCode::Fq2 || code == FitqCode::Fq4 ||
+            code == FitqCode::Fq5 || code == FitqCode::Fq5p5 || code == FitqCode::Fq6) {
             std::vector<float> cpu_y(N);
             CHECK(linear_forward_ref_f32(*spec, h_w.data(), h_srow.data(), ud.unit, TileOrder::OutputMajor,
                                          M, N, K, 128u, h_sin.data(), 1u, nullptr, 128u, h_x.data(), cpu_y.data()),
@@ -908,14 +912,18 @@ void bench_dense_decode_m1(FitqWorkspace& ws, cudaStream_t stream) {
 void test_output_mask_and_f16_io_parity(FitqWorkspace& ws, cudaStream_t stream) {
     const uint32_t N = 256u, K = 256u;
     const uint32_t ldx = K + 16u, ldy = N + 16u;
-    const FitqCode code = FitqCode::Fq4;
-    const FitqCodeSpec* spec = code_spec(code);
-    CHECK(spec != nullptr, "mask/f16 code_spec");
-    if (!spec) return;
+    static constexpr FitqCode kCodes[] = {FitqCode::Fq4, FitqCode::Fq5, FitqCode::Fq5p5, FitqCode::Fq6};
 
-    for (uint32_t rot_in : {128u, 1u}) {
-        for (uint32_t rot_out : {128u, 1u}) {
-            uint32_t seed = 0x4A5B0001u ^ (rot_in << 4) ^ rot_out;
+    for (FitqCode code : kCodes) {
+        const FitqCodeSpec* spec = code_spec(code);
+        CHECK(spec != nullptr, "mask/f16 code_spec");
+        if (!spec) continue;
+
+        const std::vector<uint32_t> rot_ins =
+            (code == FitqCode::Fq4) ? std::vector<uint32_t>{128u, 1u} : std::vector<uint32_t>{128u};
+        for (uint32_t rot_in : rot_ins) {
+            for (uint32_t rot_out : {128u, 1u}) {
+                uint32_t seed = 0x4A5B0001u ^ (static_cast<uint32_t>(code) * 131u) ^ (rot_in << 4) ^ rot_out;
             const size_t w_bytes = static_cast<size_t>(N / 16u) * (K / 16u) * static_cast<size_t>(spec->W) * 4u;
             std::vector<uint8_t> h_w(w_bytes);
             for (auto& b : h_w) b = static_cast<uint8_t>(xorshift32(seed) & 0xFFu);
@@ -1024,7 +1032,7 @@ void test_output_mask_and_f16_io_parity(FitqWorkspace& ws, cudaStream_t stream) 
 
             // 3. BF16/FP16 I/O (fitq_linear_forward_f16_to_f32 & fitq_linear_forward_f16_to_f16) with output_mask
             if (rot_in == 128u) {
-                for (uint32_t M : {1u, 4u, 64u}) {
+                for (uint32_t M : {1u, 4u, 64u, 100u}) {
                     for (int is_bf16 : {0, 1}) {
                         for (bool acc : {false, true}) {
                             std::vector<uint16_t> h_x16(static_cast<size_t>(M) * ldx, 0u);
@@ -1086,13 +1094,28 @@ void test_output_mask_and_f16_io_parity(FitqWorkspace& ws, cudaStream_t stream) 
                                 }
                             }
                             char lbl[160];
-                            std::snprintf(lbl, sizeof(lbl), "f16_to_f16 M=%u bf16=%d acc=%d rot_out=%u", M, is_bf16, acc ? 1 : 0, rot_out);
+                            std::snprintf(lbl, sizeof(lbl), "f16_to_f16 %s M=%u bf16=%d acc=%d rot_out=%u",
+                                          spec->name, M, is_bf16, acc ? 1 : 0, rot_out);
                             check_parity_f32(cpu_y.data(), gpu_yf.data(), cpu_y.size(), is_bf16 ? 2e-2 : 5e-3, is_bf16 ? 2e-2 : 5e-3, lbl);
+                            for (uint32_t m = 0; m < M; ++m) {
+                                for (uint32_t r = 0; r < N; ++r) {
+                                    if (((h_mask[r >> 5] >> (r & 31u)) & 1u) == 0u) {
+                                        const uint16_t want = acc ? h_init16[static_cast<size_t>(m) * ldy + r] : 0u;
+                                        const uint16_t got = h_y16[static_cast<size_t>(m) * ldy + r];
+                                        if (!acc) {
+                                            CHECK(gpu_yf[static_cast<size_t>(m) * N + r] == 0.0f, "masked f16_to_f16 output zero");
+                                        } else {
+                                            CHECK(got == want, "masked f16_to_f16 accumulate preserved");
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
             cudaFree(d_buf);
+            }
         }
     }
 }
@@ -1311,6 +1334,8 @@ void test_narrow_splitk_determinism(FitqWorkspace& ws, cudaStream_t stream) {
     };
     const Case cases[] = {
         {FitqCode::Fq6, 256u, 3072u, 128u},
+        {FitqCode::Fq5p5, 256u, 3072u, 128u},
+        {FitqCode::Fq5, 256u, 3072u, 128u},
         {FitqCode::Plain8, 768u, 3072u, 128u},
         {FitqCode::Fq4, 256u, 2048u, 1u},
     };

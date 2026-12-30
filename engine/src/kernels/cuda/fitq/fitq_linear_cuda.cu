@@ -249,7 +249,7 @@ fitq_unpack_chunk_to_i8_kernel(
     uint32_t chunk_n,
     uint32_t K,
     int8_t* __restrict__ out_i8) {
-    __shared__ uint32_t smem_tiles[4][48];
+    __shared__ alignas(16) uint32_t smem_tiles[4][48];
 
     const uint32_t nt_chunk = chunk_n >> 4;
     const uint32_t kt = K >> 4;
@@ -275,8 +275,7 @@ fitq_unpack_chunk_to_i8_kernel(
         const uint32_t* src = static_cast<const uint32_t*>(weights) +
                               (static_cast<size_t>(ti_global) * kt + tj) * static_cast<size_t>(w_words);
         uint32_t* sw = smem_tiles[warp_in_blk];
-        for (int i = static_cast<int>(lane); i < w_words; i += 32) sw[i] = src[i];
-        __syncwarp();
+        dev::load_tile_smem(src, sw, w_words, lane);
         dev::decode_half_row_smem(code_u8, sw, row_in_tile, half, q0, q1);
     }
 
@@ -348,8 +347,10 @@ __device__ __forceinline__ void dense_cp_async_wait_compat() {
 //   2: Fq3p5 (4-tile chunks = 112 words = 448 B)
 //   3: Fq3 (4-tile chunks = 96 words = 384 B)
 //   4: Fq2p5 / Fq4p5 (4-tile chunks = 80 / 144 words)
-//   5: Fq5 / Fq5p5 / Fq6 (4-tile chunks = 160 / 176 / 192 words, precomputed V4 with baked xor_mask)
+//   5: Fq6 (4-tile chunks = 192 words, branchless FastLaneK8 Q4 + fb4 + baked xor80)
 //   6: Low-bit V16/V8/V4 codes (Fq0p5..Fq1p75, or Fq2 with a8_blk == 64; 4-tile chunks <= 64 words)
+//   7: Fq5p5 (4-tile chunks = 176 words, 1-register branchless Q3 + fb4 + baked xor80)
+//   8: Fq5 (4-tile chunks = 160 words, branchless FastLaneK8 Q3 + shuffle-fb3 + baked xor80)
 template <int T_CNT, int DMODE>
 __global__ void __launch_bounds__(256, 2)
 fitq_linear_decode_a8_fast_kernel(
@@ -372,7 +373,8 @@ fitq_linear_decode_a8_fast_kernel(
     constexpr uint32_t TILES_PER_CHUNK = (DMODE == 0) ? 8u : 4u;
     constexpr uint32_t MAX_CHUNK_WORDS =
         (DMODE == 0) ? 128u : (DMODE == 1) ? 128u : (DMODE == 2) ? 112u :
-        (DMODE == 3) ? 96u : (DMODE == 4) ? 144u : (DMODE == 5) ? 192u : 64u;
+        (DMODE == 3) ? 96u  : (DMODE == 4) ? 144u : (DMODE == 5) ? 192u :
+        (DMODE == 7) ? 176u : (DMODE == 8) ? 160u : 64u;
     __shared__ alignas(16) uint32_t sw[8][2][MAX_CHUNK_WORDS];
     __shared__ float s_sd[8][T_CNT][16];
     __shared__ float s_ss[8][T_CNT][16];
@@ -407,12 +409,13 @@ fitq_linear_decode_a8_fast_kernel(
     if (c_begin < c_end) {
         const dev::FastLaneK8 fk8 = (DMODE == 0) ? dev::make_fast_k8(row_in_tile, half, 0)
                                   : (DMODE == 1) ? dev::make_fast_k8(row_in_tile, half, 2)
-                                  : (DMODE == 3) ? dev::make_fast_k8(row_in_tile, half, 1) : dev::FastLaneK8{};
+                                  : (DMODE == 3) ? dev::make_fast_k8(row_in_tile, half, 1)
+                                  : (DMODE == 5) ? dev::make_fast_k8_fq6(row_in_tile, half)
+                                  : (DMODE == 8) ? dev::make_fast_k8_fq5(row_in_tile, half) : dev::FastLaneK8{};
         const dev::FastLaneFq3p5 f35 = (DMODE == 2) ? dev::make_fast_fq3p5(row_in_tile, half) : dev::FastLaneFq3p5{};
+        const uint32_t f55_pk = (DMODE == 7) ? dev::make_fast_fq5p5_pk(row_in_tile, half) : 0u;
         const dev::FastLaneK10 fk10 = (DMODE == 4) ? dev::make_fast_k10(row_in_tile, half) : dev::FastLaneK10{};
         const bool k10_fb2 = (DMODE == 4) && (code_u8 == static_cast<uint8_t>(FitqCode::Fq4p5));
-        const dev::PrecomputedV4Lane pgen = (DMODE == 5) ? dev::precompute_v4_lane(code_u8, row_in_tile, half)
-                                                         : dev::PrecomputedV4Lane{};
         const dev::HoistedCode hc = (DMODE == 6) ? dev::hoist_code(code_u8) : dev::HoistedCode{};
 
         const uint32_t ww = (DMODE == 0) ? 16u
@@ -420,7 +423,9 @@ fitq_linear_decode_a8_fast_kernel(
                           : (DMODE == 2) ? 28u
                           : (DMODE == 3) ? 24u
                           : (DMODE == 4) ? (k10_fb2 ? 36u : 20u)
-                          : (DMODE == 5) ? static_cast<uint32_t>(pgen.w_words)
+                          : (DMODE == 5) ? 48u
+                          : (DMODE == 7) ? 44u
+                          : (DMODE == 8) ? 40u
                                          : static_cast<uint32_t>(hc.w_words);
         const uint32_t chunk_words = ww * TILES_PER_CHUNK;
         const uint32_t n_vec4 = chunk_words >> 2;
@@ -440,6 +445,11 @@ fitq_linear_decode_a8_fast_kernel(
                 uint32_t* dst = sw[warp][st];
                 if constexpr (MAX_CHUNK_WORDS <= 128u) {
                     if (lane < n_vec4) dense_cp_async_16_compat(dst + lane * 4u, src + lane * 4u);
+                } else if constexpr (MAX_CHUNK_WORDS <= 256u) {
+                    if (lane < n_vec4) dense_cp_async_16_compat(dst + lane * 4u, src + lane * 4u);
+                    if (lane + 32u < n_vec4) {
+                        dense_cp_async_16_compat(dst + (lane + 32u) * 4u, src + (lane + 32u) * 4u);
+                    }
                 } else {
                     for (uint32_t v = lane; v < n_vec4; v += 32u) {
                         dense_cp_async_16_compat(dst + v * 4u, src + v * 4u);
@@ -454,6 +464,9 @@ fitq_linear_decode_a8_fast_kernel(
         int32_t acc[T_CNT];
         #pragma unroll
         for (int c = 0; c < T_CNT; ++c) acc[c] = 0;
+
+        uint32_t cur_blk = c_begin / chunks_per_blk;
+        uint32_t c_in_blk = c_begin - cur_blk * chunks_per_blk;
 
         for (uint32_t ch = c_begin; ch < c_end; ++ch) {
             const uint32_t cur = (ch - c_begin) & 1u;
@@ -472,7 +485,9 @@ fitq_linear_decode_a8_fast_kernel(
                 else if constexpr (DMODE == 2) dev::decode_fast_fq3p5(f35, half, wp, q0, q1);
                 else if constexpr (DMODE == 3) dev::decode_fast_k8<false, 1>(fk8, half, wp, q0, q1);
                 else if constexpr (DMODE == 4) dev::decode_fast_k10(fk10, half, k10_fb2, wp, q0, q1);
-                else if constexpr (DMODE == 5) dev::decode_half_row_precomputed(pgen, wp, q0, q1);
+                else if constexpr (DMODE == 5) dev::decode_fast_fq6(fk8, half, wp, q0, q1);
+                else if constexpr (DMODE == 7) dev::decode_fast_fq5p5(f55_pk, half, wp, q0, q1);
+                else if constexpr (DMODE == 8) dev::decode_fast_fq5(fk8, half, wp, q0, q1);
                 else                           dev::decode_half_row_hoisted(hc, wp, row_in_tile, half, q0, q1);
                 wp += ww;
                 const uint32_t col = col_base + (t << 4);
@@ -485,21 +500,22 @@ fitq_linear_decode_a8_fast_kernel(
             }
             __syncwarp();
 
-            const bool at_blk_end = ((ch + 1u) % chunks_per_blk == 0u) || (ch + 1u == c_end);
-            if (at_blk_end) {
-                const uint32_t b = ch / chunks_per_blk;
-                const bool add_sum = (c_begin <= b * chunks_per_blk);
+            ++c_in_blk;
+            if (c_in_blk == chunks_per_blk || ch + 1u == c_end) {
+                const bool add_sum = (c_begin <= cur_blk * chunks_per_blk);
                 #pragma unroll
                 for (int c = 0; c < T_CNT; ++c) {
                     acc[c] += __shfl_xor_sync(0xFFFFFFFFu, acc[c], 1);
                     if (half == 0) {
-                        const size_t bi = static_cast<size_t>(m_idx[c]) * n_blocks + b;
+                        const size_t bi = static_cast<size_t>(m_idx[c]) * n_blocks + cur_blk;
                         const float sc = x_scale[bi];
                         sd[c] += sc * static_cast<float>(acc[c]);
                         if (add_sum) ss[c] += sc * static_cast<float>(x_sum[bi]);
                     }
                     acc[c] = 0;
                 }
+                c_in_blk = 0u;
+                ++cur_blk;
             }
         }
         dense_cp_async_wait_compat<0>();
@@ -595,6 +611,9 @@ fitq_linear_decode_plain8_fast_kernel(
         #pragma unroll
         for (int c = 0; c < T_CNT; ++c) acc[c] = 0;
 
+        uint32_t cur_blk = c_begin / chunks_per_blk;
+        uint32_t c_in_blk = c_begin - cur_blk * chunks_per_blk;
+
         for (uint32_t ch = c_begin; ch < c_end; ++ch) {
             const uint32_t col_base = (ch << 6) + static_cast<uint32_t>(half << 3);
             #pragma unroll
@@ -610,21 +629,22 @@ fitq_linear_decode_plain8_fast_kernel(
                     acc[c] = dp4a_s8(q1, x2.y, acc[c]);
                 }
             }
-            const bool at_blk_end = ((ch + 1u) % chunks_per_blk == 0u) || (ch + 1u == c_end);
-            if (at_blk_end) {
-                const uint32_t b = ch / chunks_per_blk;
-                const bool add_sum = (c_begin <= b * chunks_per_blk);
+            ++c_in_blk;
+            if (c_in_blk == chunks_per_blk || ch + 1u == c_end) {
+                const bool add_sum = (c_begin <= cur_blk * chunks_per_blk);
                 #pragma unroll
                 for (int c = 0; c < T_CNT; ++c) {
                     acc[c] += __shfl_xor_sync(0xFFFFFFFFu, acc[c], 1);
                     if (half == 0) {
-                        const size_t bi = static_cast<size_t>(m_idx[c]) * n_blocks + b;
+                        const size_t bi = static_cast<size_t>(m_idx[c]) * n_blocks + cur_blk;
                         const float sc = x_scale[bi];
                         sd[c] += sc * static_cast<float>(acc[c]);
                         if (add_sum) ss[c] += sc * static_cast<float>(x_sum[bi]);
                     }
                     acc[c] = 0;
                 }
+                c_in_blk = 0u;
+                ++cur_blk;
             }
         }
     }
@@ -720,8 +740,16 @@ bool launch_dense_decode_fast(
             fitq_linear_decode_a8_fast_kernel<T_CNT, 4><<<grid, 256, 0, stream>>>(
                 code_u8, w32, mat.d_srow, mat.unit, eff_centre,
                 M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
-        } else if (mat.code == FitqCode::Fq5 || mat.code == FitqCode::Fq5p5 || mat.code == FitqCode::Fq6) {
+        } else if (mat.code == FitqCode::Fq6) {
             fitq_linear_decode_a8_fast_kernel<T_CNT, 5><<<grid, 256, 0, stream>>>(
+                code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+                M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        } else if (mat.code == FitqCode::Fq5p5) {
+            fitq_linear_decode_a8_fast_kernel<T_CNT, 7><<<grid, 256, 0, stream>>>(
+                code_u8, w32, mat.d_srow, mat.unit, eff_centre,
+                M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
+        } else if (mat.code == FitqCode::Fq5) {
+            fitq_linear_decode_a8_fast_kernel<T_CNT, 8><<<grid, 256, 0, stream>>>(
                 code_u8, w32, mat.d_srow, mat.unit, eff_centre,
                 M, mat.N, mat.K, eff_blk, n_blocks, nks, ws.d_x_q, ws.d_x_scale, ws.d_x_sum, split_dst, acc_i);
         } else {
@@ -851,6 +879,83 @@ fitq_convert_16_to_f32_kernel(
     }
 }
 
+// Register-only fused FWHT-128 output unrotation + sign_out + optional output_mask -> FP16/BF16 [M, ldy].
+// Eliminates the FP32 unrotate DRAM round-trip and separate FP32->FP16/BF16 conversion launch.
+template <int IS_BF16>
+__global__ void __launch_bounds__(128, 8)
+fitq_unrot128_f32_to_16_kernel(
+    const float* __restrict__ in,
+    uint16_t* __restrict__ out,
+    uint32_t M,
+    uint32_t N,
+    uint32_t ldy,
+    uint32_t n_blocks,
+    const uint32_t* __restrict__ signs,
+    const uint32_t* __restrict__ output_mask,
+    int accumulate) {
+    const uint32_t warp_in_blk = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t gblk = blockIdx.x * 4u + warp_in_blk;
+    if (gblk >= M * n_blocks) return;
+
+    const uint32_t row = gblk / n_blocks;
+    const uint32_t blk = gblk - row * n_blocks;
+    const uint32_t col_base = blk * 128u;
+    const uint32_t off = lane * 4u;
+    const size_t src_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + col_base + off;
+
+    const float4 vf = *reinterpret_cast<const float4*>(in + src_idx);
+    float v0 = vf.x, v1 = vf.y, v2 = vf.z, v3 = vf.w;
+    dense_fwht128_warp(v0, v1, v2, v3);
+
+    const uint32_t gc = col_base + off;
+    if (signs != nullptr) {
+        const uint32_t sw = signs[gc >> 5];
+        const uint32_t sh = gc & 31u;
+        if ((sw >> (sh + 0u)) & 1u) v0 = -v0;
+        if ((sw >> (sh + 1u)) & 1u) v1 = -v1;
+        if ((sw >> (sh + 2u)) & 1u) v2 = -v2;
+        if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
+    }
+    if (output_mask != nullptr) {
+        const uint32_t mw = output_mask[gc >> 5];
+        const uint32_t sh = gc & 31u;
+        if (((mw >> (sh + 0u)) & 1u) == 0u) v0 = 0.0f;
+        if (((mw >> (sh + 1u)) & 1u) == 0u) v1 = 0.0f;
+        if (((mw >> (sh + 2u)) & 1u) == 0u) v2 = 0.0f;
+        if (((mw >> (sh + 3u)) & 1u) == 0u) v3 = 0.0f;
+    }
+
+    uint2* dst = reinterpret_cast<uint2*>(out + static_cast<size_t>(row) * static_cast<size_t>(ldy) + gc);
+    if constexpr (IS_BF16 != 0) {
+        if (accumulate) {
+            const uint2 prev = *dst;
+            const float2 p01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&prev.x));
+            const float2 p23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&prev.y));
+            v0 += p01.x; v1 += p01.y; v2 += p23.x; v3 += p23.y;
+        }
+        const __nv_bfloat162 b01 = make_bfloat162(__float2bfloat16(v0), __float2bfloat16(v1));
+        const __nv_bfloat162 b23 = make_bfloat162(__float2bfloat16(v2), __float2bfloat16(v3));
+        uint2 pk;
+        memcpy(&pk.x, &b01, 4);
+        memcpy(&pk.y, &b23, 4);
+        *dst = pk;
+    } else {
+        if (accumulate) {
+            const uint2 prev = *dst;
+            const float2 p01 = __half22float2(*reinterpret_cast<const __half2*>(&prev.x));
+            const float2 p23 = __half22float2(*reinterpret_cast<const __half2*>(&prev.y));
+            v0 += p01.x; v1 += p01.y; v2 += p23.x; v3 += p23.y;
+        }
+        const __half2 h01 = make_half2(__float2half_rn(v0), __float2half_rn(v1));
+        const __half2 h23 = make_half2(__float2half_rn(v2), __float2half_rn(v3));
+        uint2 pk;
+        memcpy(&pk.x, &h01, 4);
+        memcpy(&pk.y, &h23, 4);
+        *dst = pk;
+    }
+}
+
 // Convert compact FP32 [M, N] to FP16 or BF16 [M, ldy] (with optional accumulation).
 template <int IS_BF16>
 __global__ void __launch_bounds__(256, 2)
@@ -905,7 +1010,8 @@ struct FitqDenseTcSmem {
     float srow[128];
 };
 
-template <int FUSED_ROT_OUT>
+// OUT_FMT: 0 = FP32, 1 = FP16, 2 = BF16.
+template <int FUSED_ROT_OUT, int OUT_FMT>
 __global__ void __launch_bounds__(128, 3)
 fitq_linear_prefill_i8_tc_kernel(
     const int8_t* __restrict__ w_i8,
@@ -923,7 +1029,7 @@ fitq_linear_prefill_i8_tc_kernel(
     uint32_t n_a8_blk,
     uint32_t ldy,
     int accumulate,
-    float* __restrict__ y_out) {
+    void* __restrict__ y_out) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     extern __shared__ uint8_t raw[];
     FitqDenseTcSmem& S = *reinterpret_cast<FitqDenseTcSmem*>(raw);
@@ -1113,13 +1219,43 @@ fitq_linear_prefill_i8_tc_kernel(
             } else if (output_mask != nullptr) {
                 v.x *= s0; v.y *= s1; v.z *= s2; v.w *= s3;
             }
-            float4* dst = reinterpret_cast<float4*>(
-                y_out + static_cast<size_t>(m0_blk + pb + r) * ldy + col0 + lane * 4u);
-            if (accumulate) {
-                const float4 prev = *dst;
-                v.x += prev.x; v.y += prev.y; v.z += prev.z; v.w += prev.w;
+            const size_t dst_elem = static_cast<size_t>(m0_blk + pb + r) * ldy + col0 + lane * 4u;
+            if constexpr (OUT_FMT == 0) {
+                float4* dst = reinterpret_cast<float4*>(static_cast<float*>(y_out) + dst_elem);
+                if (accumulate) {
+                    const float4 prev = *dst;
+                    v.x += prev.x; v.y += prev.y; v.z += prev.z; v.w += prev.w;
+                }
+                *dst = v;
+            } else if constexpr (OUT_FMT == 2) {
+                uint2* dst = reinterpret_cast<uint2*>(static_cast<uint16_t*>(y_out) + dst_elem);
+                if (accumulate) {
+                    const uint2 prev = *dst;
+                    const float2 p01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&prev.x));
+                    const float2 p23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&prev.y));
+                    v.x += p01.x; v.y += p01.y; v.z += p23.x; v.w += p23.y;
+                }
+                const __nv_bfloat162 b01 = make_bfloat162(__float2bfloat16(v.x), __float2bfloat16(v.y));
+                const __nv_bfloat162 b23 = make_bfloat162(__float2bfloat16(v.z), __float2bfloat16(v.w));
+                uint2 pk;
+                memcpy(&pk.x, &b01, 4);
+                memcpy(&pk.y, &b23, 4);
+                *dst = pk;
+            } else {
+                uint2* dst = reinterpret_cast<uint2*>(static_cast<uint16_t*>(y_out) + dst_elem);
+                if (accumulate) {
+                    const uint2 prev = *dst;
+                    const float2 p01 = __half22float2(*reinterpret_cast<const __half2*>(&prev.x));
+                    const float2 p23 = __half22float2(*reinterpret_cast<const __half2*>(&prev.y));
+                    v.x += p01.x; v.y += p01.y; v.z += p23.x; v.w += p23.y;
+                }
+                const __half2 h01 = make_half2(__float2half_rn(v.x), __float2half_rn(v.y));
+                const __half2 h23 = make_half2(__float2half_rn(v.z), __float2half_rn(v.w));
+                uint2 pk;
+                memcpy(&pk.x, &h01, 4);
+                memcpy(&pk.y, &h23, 4);
+                *dst = pk;
             }
-            *dst = v;
         }
         if (pass == 0) __syncthreads();
     }
@@ -1140,6 +1276,7 @@ bool fitq_dense_tc_arch_ok() {
     return ok;
 }
 
+template <int OUT_FMT>
 bool launch_dense_prefill_i8_tc(
     const FitqDeviceMatrix& mat,
     int w_words,
@@ -1151,7 +1288,7 @@ bool launch_dense_prefill_i8_tc(
     bool fused_rot_out,
     bool accumulate,
     FitqWorkspace& ws,
-    float* d_y_out,
+    void* d_y_out,
     cudaStream_t stream,
     std::string& err) {
     if (!ws.ensure_unpack(static_cast<size_t>(mat.N) * static_cast<size_t>(mat.K), err)) return false;
@@ -1164,12 +1301,12 @@ bool launch_dense_prefill_i8_tc(
     const uint32_t grid = (mat.N >> 7) * ((M + 63u) >> 6);
     const size_t smem = sizeof(FitqDenseTcSmem);
     if (fused_rot_out) {
-        fitq_linear_prefill_i8_tc_kernel<1><<<grid, 128, smem, stream>>>(
+        fitq_linear_prefill_i8_tc_kernel<1, OUT_FMT><<<grid, 128, smem, stream>>>(
             ws.d_w_i8, mat.d_srow, mat.unit, eff_centre, mat.d_sign_out, mat.d_output_mask,
             ws.d_x_q, ws.d_x_scale, ws.d_x_sum, M, mat.N, mat.K,
             n_blocks, ldy, accumulate ? 1 : 0, d_y_out);
     } else {
-        fitq_linear_prefill_i8_tc_kernel<0><<<grid, 128, smem, stream>>>(
+        fitq_linear_prefill_i8_tc_kernel<0, OUT_FMT><<<grid, 128, smem, stream>>>(
             ws.d_w_i8, mat.d_srow, mat.unit, eff_centre, nullptr, mat.d_output_mask,
             ws.d_x_q, ws.d_x_scale, ws.d_x_sum, M, mat.N, mat.K,
             n_blocks, ldy, accumulate ? 1 : 0, d_y_out);
@@ -1329,7 +1466,7 @@ bool fitq_linear_forward_f32(
                 }
             }
         } else if (use_tc_prefill) {
-            return launch_dense_prefill_i8_tc(
+            return launch_dense_prefill_i8_tc<0>(
                 mat, w_words, xor_mask, eff_centre, n_blocks, M, mat.N,
                 mat.rot_out == 128u, accumulate, ws, d_y_out, stream, err);
         } else {
@@ -1434,6 +1571,8 @@ bool fitq_linear_forward_f16_to_f32(
         mat.rot_in == 128u && eff_blk == 128u &&
         (mat.N & 127u) == 0u && (mat.K & 127u) == 0u &&
         (eff_ldx & 3u) == 0u && (eff_ldy & 3u) == 0u &&
+        (reinterpret_cast<uintptr_t>(d_x_in) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(d_y_out) & 15u) == 0u &&
         (mat.rot_out == 1u || mat.rot_out == 128u)) {
         const uint32_t n_blocks = mat.K >> 7;
         if (!ws.ensure_moe_act(M, 0u, mat.K, 0u, 128u, 128u, false, err)) return false;
@@ -1451,14 +1590,15 @@ bool fitq_linear_forward_f16_to_f32(
 
         const uint32_t xor_mask = mat.needs_s8_bias ? 0x80808080u : 0u;
         const float eff_centre = mat.needs_s8_bias ? (mat.centre - 128.0f) : mat.centre;
-        return launch_dense_prefill_i8_tc(
+        return launch_dense_prefill_i8_tc<0>(
             mat, w_words, xor_mask, eff_centre, n_blocks, M, eff_ldy,
             mat.rot_out == 128u, accumulate, ws, d_y_out, stream, err);
     }
 
     // Fast fused decode path (M <= 32): fuse BF16/FP16 -> FWHT-128 + A8 directly (eliminates FP32 activation round-trip).
     if (M <= 32u && mat.rot_in == 128u && eff_blk == 128u &&
-        (mat.K & 127u) == 0u && (eff_ldx & 3u) == 0u && eff_ldy == mat.N) {
+        (mat.K & 127u) == 0u && (eff_ldx & 3u) == 0u &&
+        (reinterpret_cast<uintptr_t>(d_x_in) & 7u) == 0u && eff_ldy == mat.N) {
         const uint32_t n_blocks = mat.K >> 7;
         if (!ws.ensure_act(M, mat.K, 128u, err)) return false;
         const uint32_t total_blks = M * n_blocks;
@@ -1509,10 +1649,90 @@ bool fitq_linear_forward_f16_to_f16(
         err = "fitq_linear_forward_f16_to_f16: null pointer";
         return false;
     }
+    const int w_words = dev::tile_words_for_code(static_cast<uint8_t>(mat.code));
+    if (w_words <= 0) {
+        err = "fitq_linear_forward_f16_to_f16: unsupported FitqCode";
+        return false;
+    }
     const uint32_t eff_ldx = (ldx > 0u) ? ldx : mat.K;
     const uint32_t eff_ldy = (ldy > 0u) ? ldy : mat.N;
+    const uint32_t eff_blk = static_cast<uint32_t>(
+        strata::quant::fitq::effective_a8_block_size(mat.K, mat.a8_block_size));
+    const bool aligned_io =
+        ((eff_ldx & 3u) == 0u) && ((eff_ldy & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(d_x_in) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(d_y_out) & 7u) == 0u);
+
+    // Fast fused prefill path (M > 32): direct FP16/BF16 INT8 Tensor Core epilogue (zero FP32 staging buffer).
+    if (M > 32u && fitq_dense_tc_arch_ok() && aligned_io &&
+        mat.rot_in == 128u && eff_blk == 128u &&
+        (mat.N & 127u) == 0u && (mat.K & 127u) == 0u &&
+        (mat.rot_out == 1u || mat.rot_out == 128u)) {
+        const uint32_t n_blocks = mat.K >> 7;
+        if (!ws.ensure_moe_act(M, 0u, mat.K, 0u, 128u, 128u, false, err)) return false;
+
+        const uint32_t rgrid = (M * n_blocks + 3u) / 4u;
+        if (is_bf16) {
+            fitq_rot128_a8_16_kernel<1><<<rgrid, 128, 0, stream>>>(
+                d_x_in, mat.d_sign_in, M, mat.K, eff_ldx, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+        } else {
+            fitq_rot128_a8_16_kernel<0><<<rgrid, 128, 0, stream>>>(
+                d_x_in, mat.d_sign_in, M, mat.K, eff_ldx, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+        }
+        if (!cuda_check(cudaGetLastError(), "fitq_rot128_a8_16_kernel(f16_to_f16_tc)", err)) return false;
+
+        const uint32_t xor_mask = mat.needs_s8_bias ? 0x80808080u : 0u;
+        const float eff_centre = mat.needs_s8_bias ? (mat.centre - 128.0f) : mat.centre;
+        if (is_bf16) {
+            return launch_dense_prefill_i8_tc<2>(
+                mat, w_words, xor_mask, eff_centre, n_blocks, M, eff_ldy,
+                mat.rot_out == 128u, accumulate, ws, d_y_out, stream, err);
+        }
+        return launch_dense_prefill_i8_tc<1>(
+            mat, w_words, xor_mask, eff_centre, n_blocks, M, eff_ldy,
+            mat.rot_out == 128u, accumulate, ws, d_y_out, stream, err);
+    }
+
     const size_t total = static_cast<size_t>(M) * static_cast<size_t>(mat.N);
     if (!ws.ensure_out_tmp(total, err)) return false;
+
+    // Fast fused decode path (M <= 32, rot_in=128, rot_out=128): fuses FWHT-128 unrotate + mask + FP16/BF16 store.
+    if (M <= 32u && aligned_io &&
+        mat.rot_in == 128u && eff_blk == 128u && mat.rot_out == 128u &&
+        (mat.K & 127u) == 0u && (mat.N & 127u) == 0u) {
+        const uint32_t n_blocks = mat.K >> 7;
+        if (!ws.ensure_act(M, mat.K, 128u, err)) return false;
+        const uint32_t rgrid = (M * n_blocks + 3u) / 4u;
+        if (is_bf16) {
+            fitq_rot128_a8_16_kernel<1><<<rgrid, 128, 0, stream>>>(
+                d_x_in, mat.d_sign_in, M, mat.K, eff_ldx, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+        } else {
+            fitq_rot128_a8_16_kernel<0><<<rgrid, 128, 0, stream>>>(
+                d_x_in, mat.d_sign_in, M, mat.K, eff_ldx, ws.d_x_q, ws.d_x_scale, ws.d_x_sum);
+        }
+        if (!cuda_check(cudaGetLastError(), "fitq_rot128_a8_16_kernel(f16_to_f16_dec)", err)) return false;
+
+        const float eff_centre = mat.needs_s8_bias ? (mat.centre - 128.0f) : mat.centre;
+        const bool ok = (M == 1u)
+            ? launch_dense_decode_fast<1>(mat, eff_centre, M, eff_blk, n_blocks, ws, ws.d_y_tmp, false, stream, err)
+            : launch_dense_decode_fast<4>(mat, eff_centre, M, eff_blk, n_blocks, ws, ws.d_y_tmp, false, stream, err);
+        if (!ok) return false;
+
+        const uint32_t out_blks = mat.N >> 7;
+        const uint32_t ugrid = (M * out_blks + 3u) >> 2;
+        if (is_bf16) {
+            fitq_unrot128_f32_to_16_kernel<1><<<ugrid, 128, 0, stream>>>(
+                ws.d_y_tmp, d_y_out, M, mat.N, eff_ldy, out_blks,
+                mat.d_sign_out, mat.d_output_mask, accumulate ? 1 : 0);
+        } else {
+            fitq_unrot128_f32_to_16_kernel<0><<<ugrid, 128, 0, stream>>>(
+                ws.d_y_tmp, d_y_out, M, mat.N, eff_ldy, out_blks,
+                mat.d_sign_out, mat.d_output_mask, accumulate ? 1 : 0);
+        }
+        return cuda_check(cudaGetLastError(), "fitq_unrot128_f32_to_16_kernel", err);
+    }
+
+    // Fallback for non-128 rotations, whole-token A8, or unaligned pointers/strides.
     // Always compute into ws.d_y_tmp with accumulate=false (so fitq_linear_forward_f32 never aliases ws.d_y_tmp).
     if (!fitq_linear_forward_f16_to_f32(mat, ws, d_x_in, ws.d_y_tmp, M, eff_ldx, mat.N, is_bf16, false, stream, err)) {
         return false;
