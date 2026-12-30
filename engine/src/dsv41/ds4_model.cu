@@ -1796,6 +1796,14 @@ struct Model::Impl {
 #endif
     }
 
+    bool has_lora_target(const Dev& d, int layer, tundra::core::LoraTarget tgt) const {
+#if defined(TUNDRA_WITH_LORA)
+        return d.lora && d.lora->has(layer, tgt);
+#else
+        (void) d; (void) layer; (void) tgt;
+        return false;
+#endif
+    }
     bool apply_lora(const Dev& d, int layer, tundra::core::LoraTarget tgt,
                     const float* x, int64_t x_ld, float* y, int64_t y_ld, int rows, std::string& err) const {
 #if defined(TUNDRA_WITH_LORA)
@@ -13444,10 +13452,6 @@ struct Model::Impl {
             ar.win = g.win;
             ar.R = l.ratio;
             ar.kcap = g.ix_topk;
-            cache::sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
-                        na, 1.0f / std::sqrt((float) HD), c.o, s, o.kv.compressed, 0, &d.attn_scr);   // (a short last slab)
-            prof_mark(d, 9);
-            if (a0 == 0 && na == T) dump_sub(d, "o", l.il, p0, T, c.o, (size_t) T * HQ * 4);
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) (p0 + a0);
@@ -13455,9 +13459,22 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             fo.quant = 1;
-            finish(c.o, na * NHL, HD, HD, fo, s);
-            if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
-            x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
+            Finish fo_f16 = fo;
+            fo_f16.dst = c.o16;
+            fo_f16.dst_stride = HD;
+            bool o_fused = false;
+            // AttnOutA LoRA reads FP32 c.o; disable fused FP16-only finish when that adapter target is active.
+            const bool lora_out_a = !l.mtp && nm == 1 && has_lora_target(d, l.il, tundra::core::LoraTarget::AttnOutA);
+            cache::sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
+                        na, 1.0f / std::sqrt((float) HD), c.o, s, o.kv.compressed, 0, &d.attn_scr,
+                        (dump_l == nullptr && !lora_out_a) ? &fo_f16 : nullptr, &o_fused);   // (a short last slab)
+            prof_mark(d, 9);
+            if (!o_fused) {
+                if (a0 == 0 && na == T) dump_sub(d, "o", l.il, p0, T, c.o, (size_t) T * HQ * 4);
+                finish(c.o, na * NHL, HD, HD, fo, s);
+                if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
+                x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
+            }
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi)
                 if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
