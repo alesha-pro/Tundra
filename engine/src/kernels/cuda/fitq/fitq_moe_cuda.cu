@@ -2529,8 +2529,8 @@ __device__ __forceinline__ void moe_dot_sc0_dispatch(
     }
 }
 
-// ---- M == 1 Ultra-Fast Split-K gate_up (4 warps split K per 16-row tile, 0 atomics) ----
-__global__ void __launch_bounds__(128, 4)
+// ---- M == 1 Ultra-Fast Split-K gate_up (4 warps split K per 16-row tile, 0 atomics, 6 CTAs/SM) ----
+__global__ void __launch_bounds__(128, 6)
 fitq_moe_m1_gu_sc0_kernel(
     const FitqDeviceExpertDesc* __restrict__ experts,
     const int32_t* __restrict__ expert_ids,
@@ -2588,8 +2588,8 @@ fitq_moe_m1_gu_sc0_kernel(
     }
 }
 
-// ---- M = 2..16 Ultra-Fast Deduplicated Split-K gate_up (4 warps split K/tile, single-pass cnt=1..4!) ----
-__global__ void __launch_bounds__(128, 4)
+// ---- M = 2..16 Ultra-Fast Deduplicated Split-K gate_up (4 warps split K/tile, 5 CTAs/SM <= 96 regs, 0 spills!) ----
+__global__ void __launch_bounds__(128, 5)
 fitq_moe_dedup_gu_sc0_kernel(
     const FitqDeviceExpertDesc* __restrict__ experts,
     const int32_t* __restrict__ d_n_work,
@@ -2757,8 +2757,8 @@ fitq_moe_m1_down_sc0_kernel(
     }
 }
 
-// ---- M = 2..16 Ultra-Fast Deduplicated down_proj (4-tile cp.async, per-slot deterministic staging, 0 spills!) ----
-__global__ void __launch_bounds__(256, 2)
+// ---- M = 2..16 Ultra-Fast Deduplicated down_proj (4-tile cp.async, per-slot deterministic staging, 3 CTAs/SM <= 80 regs!) ----
+__global__ void __launch_bounds__(256, 3)
 fitq_moe_dedup_down_sc0_kernel(
     const FitqDeviceExpertDesc* __restrict__ down_experts,
     const int32_t* __restrict__ d_n_work,
@@ -3282,7 +3282,9 @@ fitq_init_gated_shared_f32_kernel(
 }
 
 // ---- Deterministic Zero-Atomic Top-K Reduction + Optional Fused Gated Shared Expert (M = 1..16 decode) ----
-__global__ void __launch_bounds__(256, 4)
+// 1 warp (32 threads) per 128-float tile -> 16 CTAs per token for hidden_dim=2048 (saturates SMs at M=1..8).
+// m1_split2_mode: 0 = single staging row per slot, 1 = mixed SC0/non-SC0 split2, 2 = all experts SC0 split2 (zero desc reads).
+__global__ void __launch_bounds__(32, 16)
 fitq_moe_det_reduce_f32_kernel(
     const FitqDeviceExpertDesc* __restrict__ down_experts,
     const int32_t* __restrict__ expert_ids,
@@ -3293,32 +3295,63 @@ fitq_moe_det_reduce_f32_kernel(
     uint32_t M,
     uint32_t top_k,
     uint32_t hidden_dim,
-    int m1_split2_sc0,
+    int m1_split2_mode,
     int accumulate,
     float* __restrict__ y_out) {
     const uint32_t n4 = hidden_dim >> 2;
-    const uint32_t i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t i4 = blockIdx.x * 32u + threadIdx.x;
     const uint32_t m = blockIdx.y;
     if (m >= M || i4 >= n4) return;
     const uint32_t col = i4 << 2;
+    const uint32_t slot_base = m * top_k;
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    for (uint32_t k = 0; k < top_k; ++k) {
-        const uint32_t slot = m * top_k + k;
-        const int32_t eid = expert_ids[slot];
-        if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts) continue;
-        const float4 v = *reinterpret_cast<const float4*>(
-            slot_out + static_cast<size_t>(slot) * hidden_dim + col);
-        s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
-        if (m1_split2_sc0 && fitq_v4_cmode(down_experts[eid].code) < 4) {
-            const float4 v2 = *reinterpret_cast<const float4*>(
-                slot_out + static_cast<size_t>(top_k + slot) * hidden_dim + col);
-            s0 += v2.x; s1 += v2.y; s2 += v2.z; s3 += v2.w;
+    if ((n4 & 31u) == 0u && top_k <= 32u) {
+        int32_t my_eid = -1;
+        int my_sp2 = 0;
+        if (threadIdx.x < top_k) {
+            my_eid = __ldg(expert_ids + slot_base + threadIdx.x);
+            if (m1_split2_mode == 2) {
+                my_sp2 = 1;
+            } else if (m1_split2_mode == 1 && my_eid >= 0 && static_cast<uint32_t>(my_eid) < n_experts) {
+                my_sp2 = (fitq_v4_cmode(down_experts[my_eid].code) < 4) ? 1 : 0;
+            }
+        }
+        for (uint32_t k = 0; k < top_k; ++k) {
+            const int32_t eid = __shfl_sync(0xFFFFFFFFu, my_eid, static_cast<int>(k));
+            if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts) continue;
+            const uint32_t slot = slot_base + k;
+            const float4 v = __ldg(reinterpret_cast<const float4*>(
+                slot_out + static_cast<size_t>(slot) * hidden_dim + col));
+            s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+            if (m1_split2_mode != 0) {
+                const int sp2 = __shfl_sync(0xFFFFFFFFu, my_sp2, static_cast<int>(k));
+                if (sp2) {
+                    const float4 v2 = __ldg(reinterpret_cast<const float4*>(
+                        slot_out + static_cast<size_t>(top_k + slot) * hidden_dim + col));
+                    s0 += v2.x; s1 += v2.y; s2 += v2.z; s3 += v2.w;
+                }
+            }
+        }
+    } else {
+        for (uint32_t k = 0; k < top_k; ++k) {
+            const uint32_t slot = slot_base + k;
+            const int32_t eid = __ldg(expert_ids + slot);
+            if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts) continue;
+            const float4 v = __ldg(reinterpret_cast<const float4*>(
+                slot_out + static_cast<size_t>(slot) * hidden_dim + col));
+            s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+            if (m1_split2_mode == 2 ||
+                (m1_split2_mode == 1 && fitq_v4_cmode(down_experts[eid].code) < 4)) {
+                const float4 v2 = __ldg(reinterpret_cast<const float4*>(
+                    slot_out + static_cast<size_t>(top_k + slot) * hidden_dim + col));
+                s0 += v2.x; s1 += v2.y; s2 += v2.z; s3 += v2.w;
+            }
         }
     }
     const size_t off = static_cast<size_t>(m) * hidden_dim + col;
     if (d_shared != nullptr) {
-        const float g = (d_sg != nullptr) ? (1.0f / (1.0f + expf(-d_sg[m]))) : 1.0f;
-        const float4 sv = *reinterpret_cast<const float4*>(d_shared + off);
+        const float g = (d_sg != nullptr) ? (1.0f / (1.0f + expf(-__ldg(d_sg + m)))) : 1.0f;
+        const float4 sv = __ldg(reinterpret_cast<const float4*>(d_shared + off));
         s0 += sv.x * g; s1 += sv.y * g; s2 += sv.z * g; s3 += sv.w * g;
     }
     float* dst = y_out + off;
@@ -3827,11 +3860,13 @@ static bool fitq_moe_forward_chunk_f32(
 
         const bool has_sc0_dn = can_sc0_decode_dn && ((dn_cm_mask & 0x0Fu) != 0u);
         const bool need_gen_dn = !has_sc0_dn || ((dn_cm_mask & 0x10u) != 0u);
-        int m1_split2_sc0 = 0;
+        int m1_split2_mode = 0;
         if (M == 1u) {
             if (has_sc0_dn) {
                 const uint32_t k_splits = (layer.inter_dim >= 512u) ? 2u : 1u;
-                m1_split2_sc0 = (k_splits == 2u) ? 1 : 0;
+                if (k_splits == 2u) {
+                    m1_split2_mode = need_gen_dn ? 1 : 2;
+                }
                 const dim3 dgrid(layer.hidden_dim >> 7, top_k, k_splits);
                 fitq_moe_m1_down_sc0_kernel<<<dgrid, 256, 0, stream>>>(
                     layer.d_down, d_expert_ids, d_expert_weights, layer.n_experts, top_k,
@@ -3884,13 +3919,13 @@ static bool fitq_moe_forward_chunk_f32(
             if (!cuda_check(cudaStreamWaitEvent(stream, bo_ready_event, 0), "wait bo_ready_event", err)) return false;
         }
         const uint32_t n4 = layer.hidden_dim >> 2;
-        const dim3 rgrid((n4 + 255u) >> 8, M);
-        fitq_moe_det_reduce_f32_kernel<<<rgrid, 256, 0, stream>>>(
+        const dim3 rgrid((n4 + 31u) >> 5, M);
+        fitq_moe_det_reduce_f32_kernel<<<rgrid, 32, 0, stream>>>(
             layer.d_down, d_expert_ids, ws.d_moe_out,
             fuse_shared_in_reduce ? d_shared : nullptr,
             fuse_shared_in_reduce ? d_sg : nullptr,
             layer.n_experts, M, top_k, layer.hidden_dim,
-            m1_split2_sc0, accumulate ? 1 : 0, d_y_out);
+            m1_split2_mode, accumulate ? 1 : 0, d_y_out);
         if (!cuda_check(cudaGetLastError(), "fitq_moe_det_reduce_f32_kernel", err)) return false;
         return true;
     }
