@@ -491,4 +491,137 @@ __device__ __forceinline__ void decode_half_row_precomputed(
     q1 = (c1 + (((fw >> p.fs1) & p.fw_mask) << p.delta_sh)) ^ p.xor_mask;
 }
 
+// Compact register-frugal specialized decoders for Fq2 (ksc=8, Q3, fb=0), Fq3 (ksc=8, Q2, fb=1),
+// Fq3p5 (ksc=6, L=24, Q2, fb=2), Fq4 (ksc=8, Q3, fb=2), Fq2p5 (ksc=10, Q3, fb=0), and Fq4p5 (ksc=10, Q3, fb=2).
+struct FastLaneK8 {
+    uint32_t pk;    // i0a | (i0b<<8) | (fw_idx<<16) | (fs0<<24)
+    uint32_t perm0;
+    uint32_t perm1;
+};
+
+__device__ __forceinline__ FastLaneK8 make_fast_k8(int row_in_tile, int half, int fb) {
+    FastLaneK8 f{};
+    const int t0 = 4 * row_in_tile + 2 * half;
+    int s0 = (t0 + 1) * 8 - 32;
+    if (s0 < 0) s0 += 512;
+    const uint32_t i0 = static_cast<uint32_t>(s0 >> 5);
+    const uint32_t i1 = (i0 + 1u == 16u) ? 0u : (i0 + 1u);
+    const int off = s0 & 31;
+    f.perm0 = (off == 0) ? 0x7654u : (off == 8) ? 0x6543u : (off == 16) ? 0x5432u : 0x4321u;
+    f.perm1 = (off == 0) ? 0x6543u : (off == 8) ? 0x5432u : (off == 16) ? 0x4321u : 0x3210u;
+    const uint32_t fw_idx = (fb == 0) ? 0u : static_cast<uint32_t>((fb == 1) ? (16 + (t0 >> 3)) : (16 + (t0 >> 2)));
+    const uint32_t fs0 = (fb == 0) ? 0u : static_cast<uint32_t>((fb == 1) ? (t0 & 7) : (2 * (t0 & 3)));
+    f.pk = i0 | (i1 << 8) | (fw_idx << 16) | (fs0 << 24);
+    return f;
+}
+
+template <bool IS_Q3, int FB>
+__device__ __forceinline__ void decode_fast_k8(
+    const FastLaneK8& f, int half, const uint32_t* __restrict__ sw, uint32_t& q0, uint32_t& q1) {
+    const uint32_t w0 = sw[f.pk & 255u];
+    const uint32_t w1 = sw[(f.pk >> 8) & 255u];
+    const uint32_t st0 = __byte_perm(w1, w0, f.perm0);
+    const uint32_t st1 = __byte_perm(w1, w0, f.perm1);
+    const uint32_t A0 = st0 * (half ? 0x67BC822Du : 0xA4B0A0D3u);
+    const uint32_t A1 = st1 * (half ? 0xED744423u : 0x56A38BFBu);
+    uint32_t c0 = A0 - 15u * ((A0 >> 4) & 0x0F0F0F0Fu);
+    uint32_t c1 = A1 - 15u * ((A1 >> 4) & 0x0F0F0F0Fu);
+    if constexpr (IS_Q3) {
+        c0 += (st0 * (half ? 0x30541CA5u : 0xCA260199u)) & 0x0F0F0F0Fu;
+        c1 += (st1 * (half ? 0x6764AA37u : 0xE0A3BAE7u)) & 0x0F0F0F0Fu;
+    }
+    if constexpr (FB == 0) {
+        q0 = c0;
+        q1 = c1;
+    } else {
+        const uint32_t fw = sw[(f.pk >> 16) & 255u];
+        const uint32_t fs0 = f.pk >> 24;
+        if constexpr (FB == 1) {
+            q0 = c0 + (((fw >> fs0) & 0x01010101u) << 3);
+            q1 = c1 + (((fw >> (fs0 + 1u)) & 0x01010101u) << 3);
+        } else {
+            q0 = c0 + (((fw >> fs0) & 0x03030303u) << 2);
+            q1 = c1 + (((fw >> (fs0 + 2u)) & 0x03030303u) << 2);
+        }
+    }
+}
+
+struct FastLaneFq3p5 {
+    uint32_t pk;   // i0a | (i0b<<8) | (off0<<16) | (fw_idx<<24)
+    uint32_t fs0;
+};
+
+__device__ __forceinline__ FastLaneFq3p5 make_fast_fq3p5(int row_in_tile, int half) {
+    FastLaneFq3p5 f{};
+    const int t0 = 4 * row_in_tile + 2 * half;
+    int s0 = (t0 + 1) * 6 - 24;
+    if (s0 < 0) s0 += 384;
+    const uint32_t i0 = static_cast<uint32_t>(s0 >> 5);
+    const uint32_t i1 = (i0 + 1u == 12u) ? 0u : (i0 + 1u);
+    const uint32_t off0 = static_cast<uint32_t>(s0 & 31);
+    const uint32_t fw_idx = static_cast<uint32_t>(12 + (t0 >> 2));
+    f.pk = i0 | (i1 << 8) | (off0 << 16) | (fw_idx << 24);
+    f.fs0 = static_cast<uint32_t>(2 * (t0 & 3));
+    return f;
+}
+
+__device__ __forceinline__ void decode_fast_fq3p5(
+    const FastLaneFq3p5& f, int half, const uint32_t* __restrict__ sw, uint32_t& q0, uint32_t& q1) {
+    const uint32_t w0 = sw[f.pk & 255u];
+    const uint32_t w1 = sw[(f.pk >> 8) & 255u];
+    const uint32_t off0 = (f.pk >> 16) & 255u;
+    const uint32_t off1 = off0 + 6u;
+    const uint32_t st0 = __funnelshift_l(w1, w0, off0) >> 8;
+    const uint32_t st1 = (off1 < 32u) ? (__funnelshift_l(w1, w0, off1) >> 8) : ((w1 << (off1 - 32u)) >> 8);
+    const uint32_t A0 = st0 * (half ? 0x67BC822Du : 0xA4B0A0D3u);
+    const uint32_t A1 = st1 * (half ? 0xED744423u : 0x56A38BFBu);
+    const uint32_t fw = sw[f.pk >> 24];
+    q0 = (A0 - 15u * ((A0 >> 4) & 0x0F0F0F0Fu)) + (((fw >> f.fs0) & 0x03030303u) << 2);
+    q1 = (A1 - 15u * ((A1 >> 4) & 0x0F0F0F0Fu)) + (((fw >> (f.fs0 + 2u)) & 0x03030303u) << 2);
+}
+
+struct FastLaneK10 {
+    uint32_t idx;  // i0a | (i0b<<8) | (i1a<<16) | (i1b<<24)
+    uint32_t sh;   // off0 | (off1<<8) | (fw_idx<<16) | (fs0<<24)
+};
+
+__device__ __forceinline__ FastLaneK10 make_fast_k10(int row_in_tile, int half) {
+    FastLaneK10 f{};
+    const int t0 = 4 * row_in_tile + 2 * half;
+    int s0 = (t0 + 1) * 10 - 32;
+    if (s0 < 0) s0 += 640;
+    int s1 = s0 + 10;
+    if (s1 >= 640) s1 -= 640;
+    const uint32_t i0a = static_cast<uint32_t>(s0 >> 5);
+    const uint32_t i0b = (i0a + 1u == 20u) ? 0u : (i0a + 1u);
+    const uint32_t i1a = static_cast<uint32_t>(s1 >> 5);
+    const uint32_t i1b = (i1a + 1u == 20u) ? 0u : (i1a + 1u);
+    const uint32_t off0 = static_cast<uint32_t>(s0 & 31);
+    const uint32_t off1 = static_cast<uint32_t>(s1 & 31);
+    const uint32_t fw_idx = static_cast<uint32_t>(20 + (t0 >> 2));
+    const uint32_t fs0 = static_cast<uint32_t>(2 * (t0 & 3));
+    f.idx = i0a | (i0b << 8) | (i1a << 16) | (i1b << 24);
+    f.sh  = off0 | (off1 << 8) | (fw_idx << 16) | (fs0 << 24);
+    return f;
+}
+
+__device__ __forceinline__ void decode_fast_k10(
+    const FastLaneK10& f, int half, bool has_fb2, const uint32_t* __restrict__ sw, uint32_t& q0, uint32_t& q1) {
+    const uint32_t st0 = __funnelshift_l(sw[(f.idx >> 8) & 255u], sw[f.idx & 255u], f.sh & 255u);
+    const uint32_t st1 = __funnelshift_l(sw[f.idx >> 24], sw[(f.idx >> 16) & 255u], (f.sh >> 8) & 255u);
+    const uint32_t A0 = st0 * (half ? 0x67BC822Du : 0xA4B0A0D3u);
+    const uint32_t A1 = st1 * (half ? 0xED744423u : 0x56A38BFBu);
+    const uint32_t c0 = (A0 - 15u * ((A0 >> 4) & 0x0F0F0F0Fu)) + ((st0 * (half ? 0x30541CA5u : 0xCA260199u)) & 0x0F0F0F0Fu);
+    const uint32_t c1 = (A1 - 15u * ((A1 >> 4) & 0x0F0F0F0Fu)) + ((st1 * (half ? 0x6764AA37u : 0xE0A3BAE7u)) & 0x0F0F0F0Fu);
+    if (has_fb2) {
+        const uint32_t fw = sw[(f.sh >> 16) & 255u];
+        const uint32_t fs0 = f.sh >> 24;
+        q0 = c0 + (((fw >> fs0) & 0x03030303u) << 2);
+        q1 = c1 + (((fw >> (fs0 + 2u)) & 0x03030303u) << 2);
+    } else {
+        q0 = c0;
+        q1 = c1;
+    }
+}
+
 }  // namespace strata::kernels::fitq::dev
