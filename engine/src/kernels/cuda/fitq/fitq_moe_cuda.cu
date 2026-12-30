@@ -1103,7 +1103,7 @@ fitq_moe_mid_preunrot128_f16_kernel(
     }
 }
 
-// ---- Decode M == 1 Direct down_proj + in-CTA register FWHT + weighted atomicAdd ----
+// ---- Decode M == 1 Direct down_proj + in-CTA register FWHT -> per-slot deterministic staging ----
 template <bool V4_ONLY>
 __global__ void __launch_bounds__(256, 2)
 fitq_moe_m1_down_epilogue_kernel(
@@ -1169,15 +1169,12 @@ fitq_moe_m1_down_epilogue_kernel(
                 if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
             }
         }
-        float* dst = y_out + col0 + l4;
-        atomicAdd(dst + 0u, wt * v0);
-        atomicAdd(dst + 1u, wt * v1);
-        atomicAdd(dst + 2u, wt * v2);
-        atomicAdd(dst + 3u, wt * v3);
+        float* dst = y_out + static_cast<size_t>(slot) * hidden_dim + col0 + l4;
+        *reinterpret_cast<float4*>(dst) = make_float4(wt * v0, wt * v1, wt * v2, wt * v3);
     }
 }
 
-// ---- Decode M = 2..16 Deduplicated down_proj (V4_ONLY -> <= 72 regs, 0 spills!) ----
+// ---- Decode M = 2..16 Deduplicated down_proj (V4_ONLY -> <= 72 regs, 0 spills, per-slot deterministic staging!) ----
 template <bool V4_ONLY>
 __global__ void __launch_bounds__(256, 2)
 fitq_moe_dedup_down_epilogue_kernel(
@@ -1198,6 +1195,7 @@ fitq_moe_dedup_down_epilogue_kernel(
     const int32_t* __restrict__ act_sum,
     float* __restrict__ y_out,
     int skip_sc0) {
+    (void)d_sorted_tok;
     __shared__ uint32_t smem_tiles[8][4][48];
     __shared__ float s_out[4][128];
 
@@ -1250,7 +1248,6 @@ fitq_moe_dedup_down_epilogue_kernel(
         if (static_cast<int32_t>(warp) < active) {
             const int32_t pos = off + c0 + static_cast<int32_t>(warp);
             const uint32_t slot = static_cast<uint32_t>(d_sorted_slot[pos]);
-            const uint32_t tok = static_cast<uint32_t>(d_sorted_tok[pos]);
             const float wt = expert_weights[slot];
             const uint32_t l4 = lane * 4u;
             float v0 = s_out[warp][l4 + 0u], v1 = s_out[warp][l4 + 1u];
@@ -1267,11 +1264,8 @@ fitq_moe_dedup_down_epilogue_kernel(
                     if ((sw >> (sh + 3u)) & 1u) v3 = -v3;
                 }
             }
-            float* dst = y_out + static_cast<size_t>(tok) * hidden_dim + col0 + l4;
-            atomicAdd(dst + 0u, wt * v0);
-            atomicAdd(dst + 1u, wt * v1);
-            atomicAdd(dst + 2u, wt * v2);
-            atomicAdd(dst + 3u, wt * v3);
+            float* dst = y_out + static_cast<size_t>(slot) * hidden_dim + col0 + l4;
+            *reinterpret_cast<float4*>(dst) = make_float4(wt * v0, wt * v1, wt * v2, wt * v3);
         }
         if (c0 + 4 < cnt) __syncthreads();
     }
@@ -2758,15 +2752,12 @@ fitq_moe_m1_down_sc0_kernel(
             if ((sg >> (sh + 2u)) & 1u) v2 = -v2;
             if ((sg >> (sh + 3u)) & 1u) v3 = -v3;
         }
-        float* dst = y_out + col0 + l4;
-        atomicAdd(dst + 0u, v0);
-        atomicAdd(dst + 1u, v1);
-        atomicAdd(dst + 2u, v2);
-        atomicAdd(dst + 3u, v3);
+        float* dst = y_out + (static_cast<size_t>(ks) * top_k + slot) * hidden_dim + col0 + l4;
+        *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
     }
 }
 
-// ---- M = 2..16 Ultra-Fast Deduplicated down_proj (4-tile cp.async, cnt==1 vs cnt>=2 dynamic, 0 spills!) ----
+// ---- M = 2..16 Ultra-Fast Deduplicated down_proj (4-tile cp.async, per-slot deterministic staging, 0 spills!) ----
 __global__ void __launch_bounds__(256, 2)
 fitq_moe_dedup_down_sc0_kernel(
     const FitqDeviceExpertDesc* __restrict__ down_experts,
@@ -2785,6 +2776,7 @@ fitq_moe_dedup_down_sc0_kernel(
     const float* __restrict__ act_scale,
     const int32_t* __restrict__ act_sum,
     float* __restrict__ y_out) {
+    (void)d_sorted_tok;
     __shared__ uint32_t sw[8][2][144];
     __shared__ float s_out[4][128];
 
@@ -2812,7 +2804,6 @@ fitq_moe_dedup_down_sc0_kernel(
 
     auto epilogue_emit = [&](int32_t pos, int slot_buf) {
         const uint32_t slot = static_cast<uint32_t>(d_sorted_slot[pos]);
-        const uint32_t tok = static_cast<uint32_t>(d_sorted_tok[pos]);
         const float wt = expert_weights[slot];
         const uint32_t l4 = lane * 4u;
         float v0 = s_out[slot_buf][l4 + 0u], v1 = s_out[slot_buf][l4 + 1u];
@@ -2827,11 +2818,8 @@ fitq_moe_dedup_down_sc0_kernel(
             if ((sg >> (sh + 2u)) & 1u) v2 = -v2;
             if ((sg >> (sh + 3u)) & 1u) v3 = -v3;
         }
-        float* dst = y_out + static_cast<size_t>(tok) * hidden_dim + col0 + l4;
-        atomicAdd(dst + 0u, v0);
-        atomicAdd(dst + 1u, v1);
-        atomicAdd(dst + 2u, v2);
-        atomicAdd(dst + 3u, v3);
+        float* dst = y_out + static_cast<size_t>(slot) * hidden_dim + col0 + l4;
+        *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
     };
 
     for (int32_t p = 0; p < cnt; p += 4) {
@@ -3293,6 +3281,54 @@ fitq_init_gated_shared_f32_kernel(
     }
 }
 
+// ---- Deterministic Zero-Atomic Top-K Reduction + Optional Fused Gated Shared Expert (M = 1..16 decode) ----
+__global__ void __launch_bounds__(256, 4)
+fitq_moe_det_reduce_f32_kernel(
+    const FitqDeviceExpertDesc* __restrict__ down_experts,
+    const int32_t* __restrict__ expert_ids,
+    const float* __restrict__ slot_out,
+    const float* __restrict__ d_shared,
+    const float* __restrict__ d_sg,
+    uint32_t n_experts,
+    uint32_t M,
+    uint32_t top_k,
+    uint32_t hidden_dim,
+    int m1_split2_sc0,
+    int accumulate,
+    float* __restrict__ y_out) {
+    const uint32_t n4 = hidden_dim >> 2;
+    const uint32_t i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t m = blockIdx.y;
+    if (m >= M || i4 >= n4) return;
+    const uint32_t col = i4 << 2;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint32_t k = 0; k < top_k; ++k) {
+        const uint32_t slot = m * top_k + k;
+        const int32_t eid = expert_ids[slot];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts) continue;
+        const float4 v = *reinterpret_cast<const float4*>(
+            slot_out + static_cast<size_t>(slot) * hidden_dim + col);
+        s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+        if (m1_split2_sc0 && fitq_v4_cmode(down_experts[eid].code) < 4) {
+            const float4 v2 = *reinterpret_cast<const float4*>(
+                slot_out + static_cast<size_t>(top_k + slot) * hidden_dim + col);
+            s0 += v2.x; s1 += v2.y; s2 += v2.z; s3 += v2.w;
+        }
+    }
+    const size_t off = static_cast<size_t>(m) * hidden_dim + col;
+    if (d_shared != nullptr) {
+        const float g = (d_sg != nullptr) ? (1.0f / (1.0f + expf(-d_sg[m]))) : 1.0f;
+        const float4 sv = *reinterpret_cast<const float4*>(d_shared + off);
+        s0 += sv.x * g; s1 += sv.y * g; s2 += sv.z * g; s3 += sv.w * g;
+    }
+    float* dst = y_out + off;
+    if (accumulate) {
+        const float4 cur = *reinterpret_cast<const float4*>(dst);
+        s0 += cur.x; s1 += cur.y; s2 += cur.z; s3 += cur.w;
+    }
+    *reinterpret_cast<float4*>(dst) = make_float4(s0, s1, s2, s3);
+}
+
 static bool fitq_moe_forward_chunk_f32(
     const FitqMoeLayerDevice& layer,
     FitqWorkspace& ws,
@@ -3408,6 +3444,7 @@ static bool fitq_moe_forward_chunk_f32(
     // Per-code 18 KB 4w_k128 with single-pass coalesced FP16 staging + zero-atomic reduce (with fused gated shared).
     const bool use_tc_bn128_f16 = (use_tc_bn128 && dn_blk == 128u && all_dn_rot_in_le128);
 
+    const bool use_det_decode_reduce = (!use_tc_prefill && can_fused_mid && can_fused_down);
     const bool alias_mid_to_out =
         (use_tc_prefill && !use_tc_bn128 && can_fused_down && layer.hidden_dim >= 2u * layer.inter_dim);
     if (use_tc_bn128_f16) {
@@ -3419,8 +3456,9 @@ static bool fitq_moe_forward_chunk_f32(
     } else if (alias_mid_to_out) {
         if (!ws.ensure_moe_tmp(M, top_k, 0u, layer.hidden_dim, err)) return false;
     } else {
-        const bool need_d_moe_out = (!can_fused_down || use_tc_prefill);
-        if (!ws.ensure_moe_tmp(M, top_k, layer.inter_dim, need_d_moe_out ? layer.hidden_dim : 0u, err)) return false;
+        const bool need_d_moe_out = (!can_fused_down || use_tc_prefill || use_det_decode_reduce);
+        const uint32_t tmp_m = (use_det_decode_reduce && M == 1u && layer.inter_dim >= 512u) ? 2u : M;
+        if (!ws.ensure_moe_tmp(tmp_m, top_k, layer.inter_dim, need_d_moe_out ? layer.hidden_dim : 0u, err)) return false;
     }
     float* d_mid_buf = alias_mid_to_out ? ws.d_moe_out : ws.d_moe_mid;
 
@@ -3433,10 +3471,16 @@ static bool fitq_moe_forward_chunk_f32(
 
     const bool tc_sorted_mid = (use_tc_prefill && can_fused_mid && can_fused_down);
 
-    // If caller asked to fuse gated shared expert, and we are NOT taking the fused reduce_f16 path,
-    // emit gated shared into d_y_out upfront and accumulate routed MoE on top.
-    const bool fuse_shared_in_reduce = (d_shared != nullptr && use_tc_bn128_f16);
+    // If caller asked to fuse gated shared expert, and we are NOT taking a fused reduce path,
+    // wait on bo_ready_event (if any) and emit gated shared into d_y_out upfront.
+    const bool fuse_shared_in_reduce = (d_shared != nullptr && (use_tc_bn128_f16 || use_det_decode_reduce));
     if (d_shared != nullptr && !fuse_shared_in_reduce) {
+        if (bo_ready_event != nullptr) {
+            if (!cuda_check(cudaStreamWaitEvent(stream, bo_ready_event, 0), "wait bo_ready_event (shared)", err)) {
+                return false;
+            }
+            bo_ready_event = nullptr;
+        }
         if (!fitq_init_gated_shared_f32(d_shared, d_sg, d_y_out, M, layer.hidden_dim, stream, err, accumulate)) {
             return false;
         }
@@ -3781,25 +3825,18 @@ static bool fitq_moe_forward_chunk_f32(
             return true;
         }
 
-        if (bo_ready_event != nullptr) {
-            if (!cuda_check(cudaStreamWaitEvent(stream, bo_ready_event, 0), "wait bo_ready_event", err)) return false;
-        }
-        if (!accumulate) {
-            if (!cuda_check(cudaMemsetAsync(d_y_out, 0, static_cast<size_t>(M) * layer.hidden_dim * sizeof(float), stream),
-                            "zero d_y_out", err)) {
-                return false;
-            }
-        }
         const bool has_sc0_dn = can_sc0_decode_dn && ((dn_cm_mask & 0x0Fu) != 0u);
         const bool need_gen_dn = !has_sc0_dn || ((dn_cm_mask & 0x10u) != 0u);
+        int m1_split2_sc0 = 0;
         if (M == 1u) {
             if (has_sc0_dn) {
                 const uint32_t k_splits = (layer.inter_dim >= 512u) ? 2u : 1u;
+                m1_split2_sc0 = (k_splits == 2u) ? 1 : 0;
                 const dim3 dgrid(layer.hidden_dim >> 7, top_k, k_splits);
                 fitq_moe_m1_down_sc0_kernel<<<dgrid, 256, 0, stream>>>(
                     layer.d_down, d_expert_ids, d_expert_weights, layer.n_experts, top_k,
                     layer.hidden_dim, layer.inter_dim, dn_blk, dn_nblk,
-                    ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_y_out);
+                    ws.d_x_q, ws.d_x_scale, ws.d_x_sum, ws.d_moe_out);
             }
             if (need_gen_dn) {
                 const dim3 dgrid(top_k, layer.hidden_dim / 128u);
@@ -3807,12 +3844,12 @@ static bool fitq_moe_forward_chunk_f32(
                     fitq_moe_m1_down_epilogue_kernel<true><<<dgrid, 256, 0, stream>>>(
                         layer.d_down, d_expert_ids, d_expert_weights, layer.n_experts, top_k,
                         layer.hidden_dim, layer.inter_dim, dn_blk, dn_nblk,
-                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_y_out, has_sc0_dn ? 1 : 0);
+                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, ws.d_moe_out, has_sc0_dn ? 1 : 0);
                 } else {
                     fitq_moe_m1_down_epilogue_kernel<false><<<dgrid, 256, 0, stream>>>(
                         layer.d_down, d_expert_ids, d_expert_weights, layer.n_experts, top_k,
                         layer.hidden_dim, layer.inter_dim, dn_blk, dn_nblk,
-                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_y_out, 0);
+                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, ws.d_moe_out, 0);
                 }
             }
             if (!cuda_check(cudaGetLastError(), "fitq_moe_m1_down_epilogue_kernel", err)) return false;
@@ -3823,7 +3860,7 @@ static bool fitq_moe_forward_chunk_f32(
                     layer.d_down, plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                     plan.sorted_slot, plan.sorted_tok, d_expert_weights,
                     layer.hidden_dim, layer.inter_dim, dn_blk, dn_nblk,
-                    ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_y_out);
+                    ws.d_x_q, ws.d_x_scale, ws.d_x_sum, ws.d_moe_out);
             }
             if (need_gen_dn) {
                 const dim3 dgrid(max_work, layer.hidden_dim / 128u);
@@ -3832,17 +3869,29 @@ static bool fitq_moe_forward_chunk_f32(
                         layer.d_down, plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                         plan.sorted_slot, plan.sorted_tok, d_expert_weights,
                         layer.hidden_dim, layer.inter_dim, dn_blk, dn_nblk,
-                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_y_out, has_sc0_dn ? 1 : 0);
+                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, ws.d_moe_out, has_sc0_dn ? 1 : 0);
                 } else {
                     fitq_moe_dedup_down_epilogue_kernel<false><<<dgrid, 256, 0, stream>>>(
                         layer.d_down, plan.n_work, plan.work_eid, plan.work_off, plan.work_cnt,
                         plan.sorted_slot, plan.sorted_tok, d_expert_weights,
                         layer.hidden_dim, layer.inter_dim, dn_blk, dn_nblk,
-                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, d_y_out, 0);
+                        ws.d_x_q, ws.d_x_scale, ws.d_x_sum, ws.d_moe_out, 0);
                 }
             }
             if (!cuda_check(cudaGetLastError(), "fitq_moe_dedup_down_epilogue_kernel", err)) return false;
         }
+        if (bo_ready_event != nullptr) {
+            if (!cuda_check(cudaStreamWaitEvent(stream, bo_ready_event, 0), "wait bo_ready_event", err)) return false;
+        }
+        const uint32_t n4 = layer.hidden_dim >> 2;
+        const dim3 rgrid((n4 + 255u) >> 8, M);
+        fitq_moe_det_reduce_f32_kernel<<<rgrid, 256, 0, stream>>>(
+            layer.d_down, d_expert_ids, ws.d_moe_out,
+            fuse_shared_in_reduce ? d_shared : nullptr,
+            fuse_shared_in_reduce ? d_sg : nullptr,
+            layer.n_experts, M, top_k, layer.hidden_dim,
+            m1_split2_sc0, accumulate ? 1 : 0, d_y_out);
+        if (!cuda_check(cudaGetLastError(), "fitq_moe_det_reduce_f32_kernel", err)) return false;
         return true;
     }
 
