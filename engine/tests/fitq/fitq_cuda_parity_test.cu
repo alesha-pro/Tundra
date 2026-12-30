@@ -416,13 +416,16 @@ void test_sc0_interleaved_moe_parity(FitqWorkspace& ws, cudaStream_t stream) {
     constexpr uint32_t kExperts = 8;
     constexpr uint32_t kTopK = 4;
     constexpr uint32_t kHidden = 256;
-    constexpr uint32_t kInter = 128;
     static constexpr FitqCode kSc0Codes[kExperts] = {
         FitqCode::Fq3p5, FitqCode::Fq4, FitqCode::Fq3, FitqCode::Fq2p5,
         FitqCode::Fq4p5, FitqCode::Fq3p5, FitqCode::Fq4, FitqCode::Fq3
     };
+    static constexpr FitqCode kMixedSplitCodes[kExperts] = {
+        FitqCode::Fq3p5, FitqCode::Fq4, FitqCode::Fq3, FitqCode::Fq2p5,
+        FitqCode::Fq4p5, FitqCode::Fq6, FitqCode::Fq5, FitqCode::Fq3p5
+    };
 
-    auto run_suite = [&](const FitqCode* codes, uint32_t a8_blk, bool interleaved, bool test_shared) {
+    auto run_suite = [&](const FitqCode* codes, uint32_t kInter, uint32_t a8_blk, bool interleaved, bool test_shared) {
         uint32_t seed = 0x2468Au + a8_blk * 13u + (interleaved ? 7u : 0u);
         auto h_gu_sin = rand_words(kHidden / 32u, seed ^ 0x1111u);
         uint32_t* d_gu_sin = nullptr;
@@ -548,8 +551,20 @@ void test_sc0_interleaved_moe_parity(FitqWorkspace& ws, cudaStream_t stream) {
             CHECK(cudaMemcpyAsync(gpu_y.data(), dy, gpu_y.size() * 4u, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "copy dy");
             CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync sc0 moe");
             char lbl[128];
-            std::snprintf(lbl, sizeof(lbl), "sc0 MoE parity (a8=%u, M=%u)", a8_blk, M);
+            std::snprintf(lbl, sizeof(lbl), "sc0 MoE parity (I=%u, a8=%u, M=%u)", kInter, a8_blk, M);
             check_parity_f32(cpu_y.data(), gpu_y.data(), cpu_y.size(), 5e-3, 1e-3, lbl);
+
+            // Bitwise determinism check on zero-atomic paths (decode M<=16 and block-128 FP16-staged prefill M>16).
+            if (M <= 16u || a8_blk == 128u) {
+                CHECK(cudaMemsetAsync(dy, 0, gpu_y.size() * 4u, stream) == cudaSuccess, "zero dy det");
+                CHECK(fitq_moe_forward_f32(layer, ws, dx, dids, dw, dy, M, kTopK, false, stream, err, dsh, dsg),
+                      "sc0 MoE det repeat");
+                std::vector<float> gpu_y2(cpu_y.size());
+                CHECK(cudaMemcpyAsync(gpu_y2.data(), dy, gpu_y2.size() * 4u, cudaMemcpyDeviceToHost, stream) == cudaSuccess, "copy dy2");
+                CHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync sc0 moe det");
+                CHECK(std::memcmp(gpu_y.data(), gpu_y2.data(), gpu_y.size() * sizeof(float)) == 0,
+                      "sc0 MoE bitwise determinism across repeated runs");
+            }
             cudaFree(dx); cudaFree(dy); cudaFree(dw); cudaFree(dids);
             if (dsh) cudaFree(dsh);
             if (dsg) cudaFree(dsg);
@@ -558,8 +573,9 @@ void test_sc0_interleaved_moe_parity(FitqWorkspace& ws, cudaStream_t stream) {
         for (void* p : allocs) cudaFree(p);
     };
 
-    run_suite(kSc0Codes, 128u, true, true);
-    run_suite(kSc0Codes, 0u, false, true);
+    run_suite(kSc0Codes, 128u, 128u, true, true);
+    run_suite(kMixedSplitCodes, 512u, 128u, true, true);
+    run_suite(kSc0Codes, 128u, 0u, false, true);
 }
 
 uint16_t f32_to_bf16_bits(float v) {
