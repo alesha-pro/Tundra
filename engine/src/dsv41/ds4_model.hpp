@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <utility>
 #include <memory>
@@ -325,5 +326,10 @@ public:
 private:
     std::unique_ptr<Impl> p_;
 };
+
+/// Parse boolean DS4_PROF env value: unset, empty, or "0" is off; non-zero integer is on.
+inline bool prof_env_enabled(const char* v) {
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
 
 }  // namespace strata::ds4
