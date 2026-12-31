@@ -285,11 +285,18 @@ void CpuMxfp4Pool::async_loop() {
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
-        run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
-                   async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_,
-                   async_lora_active_ ? &async_lora_ : nullptr);
-        async_done_.store(true, std::memory_order_release);
+        run_async();
     }
+}
+
+// The thread that gets here first runs the job: the coordinator, or the engine when it has nothing left to do but wait.
+bool CpuMxfp4Pool::run_async() {
+    if (!async_free_.exchange(false, std::memory_order_acq_rel)) return false;
+    run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
+               async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_,
+               async_lora_active_ ? &async_lora_ : nullptr);
+    async_done_.store(true, std::memory_order_release);
+    return true;
 }
 
 void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups,
@@ -316,10 +323,12 @@ void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups
         async_lora_active_ = false;
     }
     async_done_.store(false, std::memory_order_release);
+    async_free_.store(true, std::memory_order_release);
     async_epoch_.fetch_add(1, std::memory_order_release);
 }
 
 void CpuMxfp4Pool::wait_groups_async() {
+    if (run_async()) return;
     while (!async_done_.load(std::memory_order_acquire)) {
         for (int spin = 0; spin < 1000; ++spin) {
             if (async_done_.load(std::memory_order_acquire)) return;
@@ -346,8 +355,9 @@ void CpuMxfp4Pool::worker_loop(int tid) {
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
-        run_single_range(tid);
-        done_count_.fetch_add(1, std::memory_order_release);
+        // Too late for this job: the others did the work and nobody waits for this thread.
+        if (!(inside_.fetch_add(2, std::memory_order_acquire) & 1)) run_single_range(tid);
+        inside_.fetch_sub(2, std::memory_order_release);
     }
 }
 
@@ -375,7 +385,9 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         if (!stable_) {
             const size_t span = static_cast<size_t>(cur_n_tokens_) * H;
             my_out = tls_out_.data() + static_cast<size_t>(tid) * span;
-            std::memset(my_out, 0, span * sizeof(float));
+            // A thread can enter the same job twice. The second time it must keep what it wrote.
+            if (!tls_used_[static_cast<size_t>(tid)]) std::memset(my_out, 0, span * sizeof(float));
+            tls_used_[static_cast<size_t>(tid)] = 1;
         }
 
         const int slices = stable_ ? cur_slices_ : ((n_chunks + 3) / 4);
@@ -607,7 +619,9 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         if (!stable_) {
             size_t span = static_cast<size_t>(cur_n_tokens_) * H;
             my_out = tls_out_.data() + static_cast<size_t>(tid) * span;
-            std::memset(my_out, 0, span * sizeof(float));
+            // A thread can enter the same job twice. The second time it must keep what it wrote.
+            if (!tls_used_[static_cast<size_t>(tid)]) std::memset(my_out, 0, span * sizeof(float));
+            tls_used_[static_cast<size_t>(tid)] = 1;
         }
 
         std::vector<float> rot_tmp;
@@ -753,15 +767,18 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
 
     const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     if (!stable_ && tls_out_.size() < need_tls) tls_out_.resize(need_tls);
+    tls_used_.assign(static_cast<size_t>(num_threads_), 0);
 
     auto run_phase = [&](int ph) {
         phase_.store(ph, std::memory_order_relaxed);
         next_work_.store(0, std::memory_order_relaxed);
-        done_count_.store(0, std::memory_order_release);
+        inside_.fetch_and(~1, std::memory_order_release);
         if (num_threads_ > 1) epoch_.fetch_add(1, std::memory_order_release);
         run_single_range(0);
+        // No work is left to hand out. Wait only for the threads that took some.
+        inside_.fetch_or(1, std::memory_order_relaxed);
         int spins = 0;
-        while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
+        while (inside_.load(std::memory_order_acquire) != 1) {
             if (++spins < 256) cpu_relax();
             else {
                 spins = 0;
@@ -807,6 +824,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         }
         const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
         for (int t = 0; t < num_threads_; ++t) {
+            if (!tls_used_[static_cast<size_t>(t)]) continue;
             const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
             for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
         }
@@ -889,6 +907,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
 
     const size_t out_elems = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     for (int t = 0; t < num_threads_; ++t) {
+        if (!tls_used_[static_cast<size_t>(t)]) continue;
         const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
         for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
     }
