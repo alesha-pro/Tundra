@@ -162,8 +162,8 @@ void test_code_parity(FitqCode code, TileOrder order, uint32_t N, uint32_t K,
         check_parity_f32(cpu_w.data(), gpu_w.data(), cpu_w.size(), 0.0, 2e-4, lbl);
     }
 
-    // 2. Verify GPU linear forward across decode (M=1, M=4) and prefill (M=64)
-    for (uint32_t M : {1u, 4u, 64u}) {
+    // 2. Verify GPU linear forward across decode (M=1, M=4, M=5, M=8, M=9) and prefill (M=64)
+    for (uint32_t M : {1u, 4u, 5u, 8u, 9u, 64u}) {
         auto h_x = rand_f32(static_cast<size_t>(M) * K, seed ^ (M * 31u));
         std::vector<float> cpu_y(static_cast<size_t>(M) * N);
         CHECK(linear_forward_ref_f32(
@@ -774,7 +774,7 @@ void test_linear_accumulate_regression(FitqWorkspace& ws, cudaStream_t stream) {
             std::string err;
             CHECK(fitq_upload_matrix(ud, d_buf, dev_bytes, dmat, stream, err), "acc reg upload");
 
-            for (uint32_t M : {1u, 4u, 64u}) {
+            for (uint32_t M : {1u, 4u, 8u, 64u}) {
                 // Case A: zero input, pre-populated 1.0 output -> must remain exactly 1.0 (never unrotated in-place!)
                 {
                     std::vector<float> h_x(static_cast<size_t>(M) * K, 0.0f);
@@ -990,7 +990,7 @@ void test_output_mask_and_f16_io_parity(FitqWorkspace& ws, cudaStream_t stream) 
             }
 
             // 2. FP32 linear (M={1,4,64}, accumulate={false,true}) with output_mask
-            for (uint32_t M : {1u, 4u, 64u}) {
+            for (uint32_t M : {1u, 4u, 8u, 64u}) {
                 for (bool acc : {false, true}) {
                     auto h_x = rand_f32(static_cast<size_t>(M) * K, seed ^ (M * 17u) ^ (acc ? 3u : 0u));
                     auto h_init = rand_f32(static_cast<size_t>(M) * N, seed ^ (M * 29u) ^ 7u, 0.8f);
@@ -1032,7 +1032,7 @@ void test_output_mask_and_f16_io_parity(FitqWorkspace& ws, cudaStream_t stream) 
 
             // 3. BF16/FP16 I/O (fitq_linear_forward_f16_to_f32 & fitq_linear_forward_f16_to_f16) with output_mask
             if (rot_in == 128u) {
-                for (uint32_t M : {1u, 4u, 64u, 100u}) {
+                for (uint32_t M : {1u, 4u, 5u, 8u, 64u, 100u}) {
                     for (int is_bf16 : {0, 1}) {
                         for (bool acc : {false, true}) {
                             std::vector<uint16_t> h_x16(static_cast<size_t>(M) * ldx, 0u);

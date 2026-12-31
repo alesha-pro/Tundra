@@ -433,11 +433,9 @@ fitq_linear_decode_a8_fast_kernel(
         const uint32_t* row_tiles = weights + static_cast<size_t>(ti) * kt * static_cast<size_t>(ww);
         const uint32_t chunks_per_blk = a8_blk / (TILES_PER_CHUNK << 4);
 
-        uint32_t m_idx[T_CNT];
-        #pragma unroll
-        for (int c = 0; c < T_CNT; ++c) {
-            m_idx[c] = m0 + ((static_cast<uint32_t>(c) < active) ? static_cast<uint32_t>(c) : 0u);
-        }
+        auto tok_m = [&](int c) -> uint32_t {
+            return m0 + ((static_cast<uint32_t>(c) < active) ? static_cast<uint32_t>(c) : 0u);
+        };
 
         auto issue_chunk = [&](uint32_t ch, uint32_t st) {
             if (ch < c_end) {
@@ -477,7 +475,7 @@ fitq_linear_decode_a8_fast_kernel(
 
             const uint32_t* wp = sw[warp][cur];
             const uint32_t col_base = ch * (TILES_PER_CHUNK << 4) + static_cast<uint32_t>(half << 3);
-            #pragma unroll (T_CNT == 1 ? 8 : 2)
+            #pragma unroll (T_CNT == 1 ? 8 : (T_CNT <= 4 ? 2 : 1))
             for (uint32_t t = 0u; t < TILES_PER_CHUNK; ++t) {
                 uint32_t q0 = 0u, q1 = 0u;
                 if constexpr (DMODE == 0)      dev::decode_fast_k8<true, 0>(fk8, half, wp, q0, q1);
@@ -493,7 +491,7 @@ fitq_linear_decode_a8_fast_kernel(
                 const uint32_t col = col_base + (t << 4);
                 #pragma unroll
                 for (int c = 0; c < T_CNT; ++c) {
-                    const int2 x2 = __ldg(reinterpret_cast<const int2*>(x_q + static_cast<size_t>(m_idx[c]) * K + col));
+                    const int2 x2 = __ldg(reinterpret_cast<const int2*>(x_q + static_cast<size_t>(tok_m(c)) * K + col));
                     acc[c] = dp4a_s8(q0, x2.x, acc[c]);
                     acc[c] = dp4a_s8(q1, x2.y, acc[c]);
                 }
@@ -507,7 +505,7 @@ fitq_linear_decode_a8_fast_kernel(
                 for (int c = 0; c < T_CNT; ++c) {
                     acc[c] += __shfl_xor_sync(0xFFFFFFFFu, acc[c], 1);
                     if (half == 0) {
-                        const size_t bi = static_cast<size_t>(m_idx[c]) * n_blocks + cur_blk;
+                        const size_t bi = static_cast<size_t>(tok_m(c)) * n_blocks + cur_blk;
                         const float sc = x_scale[bi];
                         sd[c] += sc * static_cast<float>(acc[c]);
                         if (add_sum) ss[c] += sc * static_cast<float>(x_sum[bi]);
@@ -601,11 +599,9 @@ fitq_linear_decode_plain8_fast_kernel(
 
     if (c_begin < c_end) {
         const uint32_t chunks_per_blk = a8_blk >> 6;
-        uint32_t m_idx[T_CNT];
-        #pragma unroll
-        for (int c = 0; c < T_CNT; ++c) {
-            m_idx[c] = m0 + ((static_cast<uint32_t>(c) < active) ? static_cast<uint32_t>(c) : 0u);
-        }
+        auto tok_m = [&](int c) -> uint32_t {
+            return m0 + ((static_cast<uint32_t>(c) < active) ? static_cast<uint32_t>(c) : 0u);
+        };
         const uint8_t* w_row = weights + static_cast<size_t>(row) * static_cast<size_t>(K);
         int32_t acc[T_CNT];
         #pragma unroll
@@ -616,7 +612,7 @@ fitq_linear_decode_plain8_fast_kernel(
 
         for (uint32_t ch = c_begin; ch < c_end; ++ch) {
             const uint32_t col_base = (ch << 6) + static_cast<uint32_t>(half << 3);
-            #pragma unroll
+            #pragma unroll (T_CNT <= 4 ? 4 : 1)
             for (uint32_t t = 0u; t < 4u; ++t) {
                 const uint32_t col = col_base + (t << 4);
                 const uint2 w2 = __ldg(reinterpret_cast<const uint2*>(w_row + col));
@@ -624,7 +620,7 @@ fitq_linear_decode_plain8_fast_kernel(
                 const uint32_t q1 = w2.y ^ 0x80808080u;
                 #pragma unroll
                 for (int c = 0; c < T_CNT; ++c) {
-                    const int2 x2 = __ldg(reinterpret_cast<const int2*>(x_q + static_cast<size_t>(m_idx[c]) * K + col));
+                    const int2 x2 = __ldg(reinterpret_cast<const int2*>(x_q + static_cast<size_t>(tok_m(c)) * K + col));
                     acc[c] = dp4a_s8(q0, x2.x, acc[c]);
                     acc[c] = dp4a_s8(q1, x2.y, acc[c]);
                 }
@@ -636,7 +632,7 @@ fitq_linear_decode_plain8_fast_kernel(
                 for (int c = 0; c < T_CNT; ++c) {
                     acc[c] += __shfl_xor_sync(0xFFFFFFFFu, acc[c], 1);
                     if (half == 0) {
-                        const size_t bi = static_cast<size_t>(m_idx[c]) * n_blocks + cur_blk;
+                        const size_t bi = static_cast<size_t>(tok_m(c)) * n_blocks + cur_blk;
                         const float sc = x_scale[bi];
                         sd[c] += sc * static_cast<float>(acc[c]);
                         if (add_sum) ss[c] += sc * static_cast<float>(x_sum[bi]);
@@ -1436,7 +1432,9 @@ bool fitq_linear_forward_f32(
             if ((mat.K & 63u) == 0u && (eff_blk & 63u) == 0u) {
                 const bool ok = (M == 1u)
                     ? launch_dense_decode_fast<1>(mat, eff_centre, M, eff_blk, n_blocks, ws, y_rot_dst, inner_acc, stream, err)
-                    : launch_dense_decode_fast<4>(mat, eff_centre, M, eff_blk, n_blocks, ws, y_rot_dst, inner_acc, stream, err);
+                    : (M <= 4u)
+                        ? launch_dense_decode_fast<4>(mat, eff_centre, M, eff_blk, n_blocks, ws, y_rot_dst, inner_acc, stream, err)
+                        : launch_dense_decode_fast<8>(mat, eff_centre, M, eff_blk, n_blocks, ws, y_rot_dst, inner_acc, stream, err);
                 if (!ok) return false;
             } else {
                 // General fallback decode path for non-64-aligned K or a8_blk.
@@ -1715,7 +1713,9 @@ bool fitq_linear_forward_f16_to_f16(
         const float eff_centre = mat.needs_s8_bias ? (mat.centre - 128.0f) : mat.centre;
         const bool ok = (M == 1u)
             ? launch_dense_decode_fast<1>(mat, eff_centre, M, eff_blk, n_blocks, ws, ws.d_y_tmp, false, stream, err)
-            : launch_dense_decode_fast<4>(mat, eff_centre, M, eff_blk, n_blocks, ws, ws.d_y_tmp, false, stream, err);
+            : (M <= 4u)
+                ? launch_dense_decode_fast<4>(mat, eff_centre, M, eff_blk, n_blocks, ws, ws.d_y_tmp, false, stream, err)
+                : launch_dense_decode_fast<8>(mat, eff_centre, M, eff_blk, n_blocks, ws, ws.d_y_tmp, false, stream, err);
         if (!ok) return false;
 
         const uint32_t out_blks = mat.N >> 7;
