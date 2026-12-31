@@ -4,7 +4,9 @@
 #include "strata/quant/sk_codecs.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -94,6 +96,16 @@ public:
                    int latent_dim, int inter_dim, float clamp_scale);
 
 private:
+    // Wakes the threads that wait for a job. They look for one for about a second, then sleep. That is longer than any
+    // pause inside an answer, so nobody has to wake up in the middle of one.
+    struct Bell {
+        void ring();
+        uint64_t wait(uint64_t seen);   // returns the next epoch
+        alignas(64) std::atomic<uint64_t> epoch{0};
+        std::atomic<int> sleeping{0};
+        std::mutex mutex;
+        std::condition_variable wake;
+    };
     void worker_loop(int tid);
     void async_loop();
     bool run_async();
@@ -107,7 +119,7 @@ private:
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
-    std::atomic<uint64_t> epoch_{0};
+    Bell work_;
     std::atomic<int> inside_{1};   // twice the threads at work, plus 1 while the job is closed
 
     const CpuExpertGroup* cur_groups_ = nullptr;
@@ -134,7 +146,7 @@ private:
 
     // Persistent async coordinator thread for GPU/CPU overlap
     std::thread async_thread_;
-    alignas(64) std::atomic<uint64_t> async_epoch_{0};
+    Bell async_;
     std::atomic<bool> async_done_{true};
     std::atomic<bool> async_free_{false};   // nobody has started the job yet
     const CpuExpertGroup* async_groups_ = nullptr;

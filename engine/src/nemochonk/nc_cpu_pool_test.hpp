@@ -1,4 +1,4 @@
-// engine/src/nemochonk/nc_cpu_pool_test.hpp - a test of the CPU expert pool for the unit tests of both Nano engines.
+// engine/src/nemochonk/nc_cpu_pool_test.hpp - tests of the CPU expert pool for the unit tests of both Nano engines.
 // Include it after the engine's own nc_cpu_mxfp4.hpp.
 #pragma once
 
@@ -8,6 +8,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <set>
 #include <string>
@@ -83,6 +84,42 @@ bool test_cpu_pool_late_threads(Mode... mode) {
     ok &= n == N && held_ms < 150 && *std::max_element(want.begin(), want.end()) > 0;
 #endif
     std::printf("[%s] CPU pool with every thread held: the job took %.1f ms\n", ok ? "PASS/CHECK" : "FAIL", held_ms);
+    return ok;
+}
+
+// Idle threads must leave the processor to others, and the job that wakes them must come out the same.
+template <class... Mode>
+bool test_cpu_pool_idle(Mode... mode) {
+    constexpr int H = 768, I = 4096;
+    const std::vector<uint8_t> w1(I * H / 2, 0x21), w1_scale(I * H / 32, 126), w2(H * I / 2, 0x31), w2_scale(H * I / 32, 118);
+    std::vector<float> x(H);
+    for (int i = 0; i < H; ++i) x[i] = std::sin(float(i));
+    CpuExpertGroup job;
+    job.w1_packed = w1.data(); job.w1_scale = w1_scale.data();
+    job.w2_packed = w2.data(); job.w2_scale = w2_scale.data();
+    job.count = 1; job.weight[0] = 1;
+    CpuMxfp4Pool pool(4, mode...);
+    auto run = [&] {
+        std::vector<float> y(H);
+        pool.start_groups_async(&job, 1, x.data(), y.data(), 1, H, I, 16.f);
+        pool.wait_groups_async();
+        return y;
+    };
+    const auto want = run();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    const auto start = std::clock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const double idle = 1000. * (std::clock() - start) / CLOCKS_PER_SEC;
+    bool ok = *std::max_element(want.begin(), want.end()) > 0;
+#ifndef _WIN32  // clock() is wall time there
+    ok &= idle < 100;
+#endif
+    // They fall asleep after about a second. A job that arrives just then must not be missed.
+    for (int i = 0; ok && i < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::microseconds(999500 + 300 * i));
+        ok = run() == want;
+    }
+    std::printf("[%s] Idle CPU pool: %.0f ms of processor time in 200 ms\n", ok ? "PASS/CHECK" : "FAIL", idle);
     return ok;
 }
 

@@ -2,6 +2,7 @@
 #include "nc_cpu_mxfp4.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -262,28 +263,43 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads, bool stable, bool q8) : stable_(stab
 CpuMxfp4Pool::~CpuMxfp4Pool() {
     wait_groups_async();
     stop_.store(true, std::memory_order_release);
-    epoch_.fetch_add(1, std::memory_order_release);
-    async_epoch_.fetch_add(1, std::memory_order_release);
+    work_.ring();
+    async_.ring();
     if (async_thread_.joinable()) async_thread_.join();
     for (auto& w : workers_) if (w.joinable()) w.join();
+}
+
+// Either ring() sees the sleeper, or the sleeper sees the new epoch before it sleeps: both sides write first and read
+// after, in one order (seq_cst).
+void CpuMxfp4Pool::Bell::ring() {
+    epoch.fetch_add(1, std::memory_order_seq_cst);
+    if (sleeping.load(std::memory_order_seq_cst)) {
+        std::lock_guard<std::mutex> lock(mutex);
+        wake.notify_all();
+    }
+}
+
+uint64_t CpuMxfp4Pool::Bell::wait(uint64_t seen) {
+    uint64_t cur;
+    const auto start = std::chrono::steady_clock::now();
+    do {
+        for (int spin = 0; spin < 2000; ++spin) {
+            if ((cur = epoch.load(std::memory_order_acquire)) != seen) return cur;
+            cpu_relax();
+        }
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    std::unique_lock<std::mutex> lock(mutex);
+    sleeping.fetch_add(1, std::memory_order_seq_cst);
+    wake.wait(lock, [&] { return (cur = epoch.load(std::memory_order_seq_cst)) != seen; });
+    sleeping.fetch_sub(1, std::memory_order_relaxed);
+    return cur;
 }
 
 void CpuMxfp4Pool::async_loop() {
     uint64_t seen = 0;
     while (true) {
-        uint64_t cur = async_epoch_.load(std::memory_order_acquire);
-        if (cur == seen) {
-            for (int spin = 0; spin < 2000; ++spin) {
-                cur = async_epoch_.load(std::memory_order_acquire);
-                if (cur != seen) break;
-                cpu_relax();
-            }
-            if (cur == seen) {
-                std::this_thread::yield();
-                continue;
-            }
-        }
-        seen = cur;
+        seen = async_.wait(seen);
         if (stop_.load(std::memory_order_acquire)) break;
         run_async();
     }
@@ -324,7 +340,7 @@ void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups
     }
     async_done_.store(false, std::memory_order_release);
     async_free_.store(true, std::memory_order_release);
-    async_epoch_.fetch_add(1, std::memory_order_release);
+    async_.ring();
 }
 
 void CpuMxfp4Pool::wait_groups_async() {
@@ -341,19 +357,7 @@ void CpuMxfp4Pool::wait_groups_async() {
 void CpuMxfp4Pool::worker_loop(int tid) {
     uint64_t seen = 0;
     while (true) {
-        uint64_t cur = epoch_.load(std::memory_order_acquire);
-        if (cur == seen) {
-            for (int spin = 0; spin < 2000; ++spin) {
-                cur = epoch_.load(std::memory_order_acquire);
-                if (cur != seen) break;
-                cpu_relax();
-            }
-            if (cur == seen) {
-                std::this_thread::yield();
-                continue;
-            }
-        }
-        seen = cur;
+        seen = work_.wait(seen);
         if (stop_.load(std::memory_order_acquire)) break;
         // Too late for this job: the others did the work and nobody waits for this thread.
         if (!(inside_.fetch_add(2, std::memory_order_acquire) & 1)) run_single_range(tid);
@@ -773,7 +777,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         phase_.store(ph, std::memory_order_relaxed);
         next_work_.store(0, std::memory_order_relaxed);
         inside_.fetch_and(~1, std::memory_order_release);
-        if (num_threads_ > 1) epoch_.fetch_add(1, std::memory_order_release);
+        if (num_threads_ > 1) work_.ring();
         run_single_range(0);
         // No work is left to hand out. Wait only for the threads that took some.
         inside_.fetch_or(1, std::memory_order_relaxed);

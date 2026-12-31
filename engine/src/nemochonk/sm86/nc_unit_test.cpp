@@ -1330,6 +1330,7 @@ int main(int argc,char** argv) {
     ok &= test_cpu_pool_late_threads(false, false);
     ok &= test_cpu_pool_late_threads(true, false);
     ok &= test_cpu_pool_late_threads(true, true);
+    ok &= test_cpu_pool_idle(true);
     ok &= test_cvec_project();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
