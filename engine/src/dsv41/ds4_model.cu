@@ -1530,6 +1530,42 @@ struct Model::Impl {
     std::vector<uint8_t> eg_fmt;
     size_t eg_rb = 0;   // per-row code/raw byte stride across Engram layers (>= pk.eg_hd; 2*eg_hd for BF16, eg_hd/32*34 for Q8_0)
     std::atomic<int64_t> eg_rows_n{0}, eg_hits_n{0}, eg_reads_n{0}, eg_wait_ns{0}, eg_io_ns{0};
+    // ---- a call that lost work fails.  A launch that fails in the kernel files is printed and counted there (gg:: and
+    // x3::launch_errors) and its output keeps what it held; a storage read that fails leaves an Engram row at zeros or a streamed
+    // expert out.  The call goes on all the same and its logits look like any others, so the calls that run the model ask before
+    // they return: a lost launch is the fatal GPU error it is (ds4_main's gpu_fatal_text), a lost read ends the request
+    std::atomic<int64_t> lost_launches{0}, lost_reads{0};
+    long whole_n = 0;
+    // the end of a thread's launches: ds4_kernels.cu's are not checked one by one, the first that failed still waits on the thread.
+    // (`ok` false: that error is the call's own, in its err.  DS4_PROF: it may be a profiler event's, which ends the profile alone)
+    bool launched(bool ok) {
+        const cudaError_t e = cudaGetLastError();
+        if (ok && e != cudaSuccess && e != cudaErrorNotReady && !prof_on) {
+            std::fprintf(stderr, "ds4: a launch or a copy failed: %s\n", cudaGetErrorString(e));
+            lost_launches.fetch_add(1);
+        }
+        return ok;   // (whole() fails the call)
+    }
+    template <class F>
+    bool whole(std::string& err, F&& run) {
+        // (an allocation allowed to fail before this call: the next checked launch would count its error as its own)
+        const cudaError_t e0 = cudaGetLastError();
+        if (e0 != cudaSuccess && e0 != cudaErrorNotReady)
+            std::fprintf(stderr, "ds4: an earlier call left an error pending: %s\n", cudaGetErrorString(e0));
+        // (tests: DS4_TEST_LOST_LAUNCH=N / DS4_TEST_LOST_READ=N: the Nth call loses one)
+        static const auto nth = [](const char* name) { return std::getenv(name) ? std::atol(std::getenv(name)) : 0L; };
+        static const long test_launch = nth("DS4_TEST_LOST_LAUNCH"), test_read = nth("DS4_TEST_LOST_READ");
+        ++whole_n;
+        const auto launches = [this] { return lost_launches.load() + gg::launch_errors() + x3::launch_errors(); };
+        const int64_t l0 = launches(), r0 = lost_reads.load();
+        const bool ok = launched(run());
+        const int64_t nl = launches() - l0 + (whole_n == test_launch), nr = lost_reads.load() - r0 + (whole_n == test_read);
+        if (nl > 0)
+            err = "launch failure: GPU launches that did not run: " + std::to_string(nl) + (ok ? "" : " (" + err + ")");
+        else if (ok && nr > 0)
+            err = "reads of the model's files that failed: " + std::to_string(nr) + "; the answer cannot go on without them";
+        return ok && nl == 0 && nr == 0;
+    }
     uint16_t* h_emb = nullptr;        // the window's embedding rows
     std::vector<float> c_xh, c_xsb, c_acc, c_xhd, c_xsd, c_accd, c_yd;
     std::vector<uint8_t> c_q10_lut;   // prebuilt 64B-aligned Q1_0 activation LUTs (reused across experts & threads)
@@ -9500,13 +9536,15 @@ struct Model::Impl {
             }
             {
                 std::lock_guard<std::mutex> lk(eg_cache_mu);
+                bool said = false;
                 for (size_t i = 0; i < b.reads.size(); ++i) {
                     const EgRead& r = b.reads[i];
-                    if (!b.ok[i]) {   // (a failed read: zeros, its gate adds nothing; not kept)
-#if defined(STRATA_METAL)
-                        std::fprintf(stderr, "ds4: WARNING: an Engram row could not be read (file %d, offset %llu, %u bytes): it counts as zeros\n", r.file,
-                                     (unsigned long long) r.off, r.n);
-#endif
+                    if (!b.ok[i]) {   // (a failed read: zeros, not kept, and the call that asked for it fails: whole())
+                        if (!said)
+                            std::fprintf(stderr, "ds4: an Engram row could not be read (file %d, offset %llu, %u bytes)\n", r.file,
+                                         (unsigned long long) r.off, r.n);
+                        said = true;
+                        lost_reads.fetch_add(1);
                         std::memset(r.dst, 0, eg_rb);
                         std::memset(r.scales, 0, (size_t) hd / 32);
                         continue;
@@ -10628,6 +10666,7 @@ struct Model::Impl {
             cudaSetDevice(devs[di].id);
             cudaEventCreateWithFlags(&rc_go[di], cudaEventDisableTiming);
             if (!hmap(rc_upd[di], (size_t) 2 * kRcUpd, e0)) {
+                cudaGetLastError();   // (allowed to fail: not a lost launch, whole())
                 rc_upd.clear();
                 return false;
             }
@@ -11601,7 +11640,8 @@ struct Model::Impl {
 
     // a streamed expert's read (ln_pool's job j of ln_job): its file region (or its RAM-tier copy) read into its pinned
     // slot a matrix at a time, each matrix's ready flag set as it lands - the device pulls the gate while the up and
-    // the down are read (bad: a read failed - the device leaves the pick out; every flag is set either way).  No GPU call
+    // the down are read (bad: a read failed - the device leaves the pick out, and the call fails: whole(); every flag is set
+    // either way).  No GPU call
     void lane_copy(int j) {
         LaneJob& J = ln_job;
         const Layer& l = *J.l;
@@ -11616,6 +11656,7 @@ struct Model::Impl {
                                 stg + l.lay.trellis[r]);
             if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
                 J.bad.fetch_or(1u << i);
+                lost_reads.fetch_add(1);
                 *(volatile unsigned*) &J.pull->bad[i] = 1u;
             }
             std::atomic_thread_fence(std::memory_order_release);
@@ -14383,7 +14424,7 @@ struct Model::Impl {
             } else if (a + T == n) {
                 want_here = std::min(logits_rows, T);
             }
-            if (!forward(tokens + a, T, want_here, err)) return false;
+            if (!whole(err, [&] { return forward(tokens + a, T, want_here, err); })) return false;
             if (collect_all && want_here > 0) {
                 Dev& hd = devs[(size_t) head_dev];
                 CK(cudaSetDevice(hd.id));
@@ -14616,7 +14657,10 @@ struct Model::Impl {
         const int nt = (int) std::min<size_t>(jobs.size(), 8);
         while ((int) rf_stage.size() < nt) {   // (pinned staging, kept for the next run)
             uint8_t* p = nullptr;
-            if (cudaHostAlloc((void**) &p, rf_bytes, cudaHostAllocPortable) != cudaSuccess) break;
+            if (cudaHostAlloc((void**) &p, rf_bytes, cudaHostAllocPortable) != cudaSuccess) {
+                cudaGetLastError();   // (allowed to fail: not a lost launch, whole())
+                break;
+            }
             host_allocs.push_back(p);
             rf_stage.push_back(p);
         }
@@ -14908,7 +14952,7 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
-                if (!run_dev_chunks((int) di, run, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!launched(run_dev_chunks((int) di, run, e))) errs[di] = e.empty() ? "a device's thread failed" : e;
             });
         size_t reported = 0;
         for (;;) {
@@ -15431,7 +15475,7 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
                 std::string e;
-                if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!launched(run_dev((int) di, p0, T, wplan, e))) errs[di] = e.empty() ? "a device's thread failed" : e;
             });
         for (auto& w : workers) w->wait();
         for (const std::string& e : errs)
@@ -17186,7 +17230,9 @@ bool test_context_slots(std::string& err) {
 Model::Model() : p_(new Impl) {}
 Model::~Model() = default;
 bool Model::load(const Options& o, std::string& err) { return p_->load(o, err); }
-bool Model::step(int token, bool logits, std::string& err) { return p_->step(token, logits, err); }
+bool Model::step(int token, bool logits, std::string& err) {
+    return p_->whole(err, [&] { return p_->step(token, logits, err); });
+}
 bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, int after) {
     Impl& p = *p_;
     p.pm.last = -1;
@@ -17195,8 +17241,9 @@ bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, in
     if (ds4_dbg("DS4_DBG_CHUNK")) std::fprintf(stderr, "feed n %d chunk %d chunk_min %d\n", n, p.chunk, p.chunk_min);
     if (p.chunk > 0 && n >= p.chunk_min && !p.lora_any_moe_active_) {   // a long run - or one the flow could take, if it is the faster path here
         const double t0 = now_ms();   // (every row's logits (tests): the chunked path, which keeps them all)
-        const bool ok = logits_rows > kWin || p.pick_path(n) ? p.forward_chunks(tokens, n, logits_rows, err, -1, after)
-                                                             : p.feed_windows(tokens, n, logits_rows, err);
+        const bool ok = logits_rows > kWin || p.pick_path(n)
+                            ? p.whole(err, [&] { return p.forward_chunks(tokens, n, logits_rows, err, -1, after); })
+                            : p.feed_windows(tokens, n, logits_rows, err);
         if (ok) p.path_done(now_ms() - t0);
         return ok;
     }
@@ -17209,7 +17256,7 @@ bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::
     p.fed_n = n;
     const double t0 = now_ms();
     if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && !p.lora_any_moe_active_ && p.pick_path(n)) {   // (the last token rides along; its layers
-        const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot);   // keep the state before it)
+        const bool ok = p.whole(err, [&] { return p.forward_chunks(tokens, n, logits_rows, err, slot); });   // keep the state before it)
         if (ok) p.path_done(now_ms() - t0);
         return ok;
     }
@@ -17234,7 +17281,7 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
     p.fed_n = n;
     const double t0 = now_ms();
     if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && !p.lora_any_moe_active_ && inner.size() + 1 <= (size_t) kSnapN && p.pick_path(n)) {
-        const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot, 0, &inner);
+        const bool ok = p.whole(err, [&] { return p.forward_chunks(tokens, n, logits_rows, err, slot, 0, &inner); });
         if (ok) p.path_done(now_ms() - t0);
         return ok;
     }
@@ -17303,7 +17350,7 @@ bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
                    int& accepted, int& next, std::string& err) {
-    return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err);
+    return p_->whole(err, [&] { return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err); });
 }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
@@ -17315,13 +17362,13 @@ int Model::seq_bound() const { return p_->sq_bound; }
 int64_t Model::seq_pos(int s) const { return p_->seq_pos(s); }
 const std::vector<int32_t>& Model::seq_tokens(int s) const { return p_->seq_tokens(s); }
 bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string& err) {
-    return p_->step_multi(seqs, tokens, n, err);
+    return p_->whole(err, [&] { return p_->step_multi(seqs, tokens, n, err); });
 }
 int Model::sample_multi(int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->sample_multi(row, t, tp, tk, mp, seed, counter);
 }
 bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
-    return p_->step_runs(seqs, toks, lens, n, true, err);
+    return p_->whole(err, [&] { return p_->step_runs(seqs, toks, lens, n, true, err); });
 }
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
@@ -17330,7 +17377,7 @@ bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {
-    return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err);
+    return p_->whole(err, [&] { return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err); });
 }
 int Model::verify_max() const { return kWin; }
 void Model::reset() { p_->reset(); }
