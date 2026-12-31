@@ -339,7 +339,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache = true)
             std::mt19937_64 rng(has_seed ? seed : nc_random_seed());
             std::vector<float> logits;
             int next_id = 0;
-            const int step_chunk = std::max(1, eng.max_chunk());
+            const int step_chunk = eng.prefill_span();
             bool prefill_err = false;
             bool stopped_prefill = false;
             const bool use_cache = prompt_cache && req_cache_prompt;

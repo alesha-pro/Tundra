@@ -996,7 +996,14 @@ static bool test_split_policy() {
         for(float x:p){if(!draft_allowed(x,floor[k]))break;++n;}
         if(n!=k)return false;
     }
-    std::printf("[PASS/CHECK] split arena two cycles, adaptive K=0..3 and threshold equality\n");
+    // A pipelined prompt needs several chunks in one call. Without graphs there is no pipeline.
+    NcEngineOpts o;
+    if(nc_prefill_span(o)!=256)return false;
+    o.split_pipe=true;
+    if(nc_prefill_span(o)!=256)return false;
+    o.graphs=true;
+    if(nc_prefill_span(o)!=8*256)return false;
+    std::printf("[PASS/CHECK] split arena two cycles, adaptive K=0..3, threshold equality and prefill span\n");
     return true;
 }
 

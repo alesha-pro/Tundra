@@ -196,6 +196,12 @@ struct NcStats {
     }
 };
 
+// Prompt tokens to hand over in one call. The GPUs only overlap within a call, so a pipelined
+// prompt goes eight chunks at a time. A stop request and the progress line wait for the call.
+inline int nc_prefill_span(const NcEngineOpts& o) {
+    return std::max(1, o.max_chunk) * (o.graphs && o.split_pipe ? 8 : 1);
+}
+
 struct NcPlacementSummary {
     int num_gpus = 1;
     std::vector<int> gpu_ids;
@@ -304,6 +310,7 @@ public:
     void reset_stats() { stats_.reset(); }
     int cur_pos() const { return cur_pos_; }
     int max_chunk() const { return opts_.max_chunk; }
+    int prefill_span() const { return nc_prefill_span(opts_); }
     int max_ctx() const { return opts_.max_ctx; }
 
 private:
