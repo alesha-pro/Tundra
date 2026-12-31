@@ -14,6 +14,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <list>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -235,32 +238,103 @@ public:
         img_break_.clear();
         ln1_.clear();
         ln2_.clear();
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            img_cache_.clear();
+            img_cache_bytes_ = 0;
+        }
+    }
+
+    static bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) { err = "failed to open image file: " + path; return false; }
+        const std::streamoff sz = ifs.tellg();
+        if (sz <= 0 || (uint64_t)sz > (256ULL << 20)) { err = "invalid image file size: " + path; return false; }
+        out.resize((size_t)sz);
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(out.data()), sz)) { err = "failed to read image file: " + path; return false; }
+        return true;
+    }
+
+    static void hash_image_bytes(const uint8_t* data, size_t len, uint64_t& h1, uint64_t& h2) noexcept {
+        h1 = 14695981039346656037ULL ^ (uint64_t)len;
+        h2 = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)len * 0xBF58476D1CE4E5B9ULL);
+        for (size_t i = 0; i < len; ++i) {
+            h1 ^= (uint64_t)data[i];
+            h1 *= 1099511628211ULL;
+            h2 ^= ((uint64_t)data[i] + 0x9E3779B97F4A7C15ULL + (h2 << 6) + (h2 >> 2));
+            h2 *= 0x94D049BB133111EBULL;
+        }
+        h1 ^= h1 >> 33; h1 *= 0xFF51AFD7ED558CCDULL; h1 ^= h1 >> 33;
+        h2 ^= h2 >> 30; h2 *= 0xBF58476D1CE4E5B9ULL; h2 ^= h2 >> 27;
+    }
+
+    bool lookup_cached_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
+                                  int& out_tokens, uint64_t& out_hash) const {
+        std::vector<uint8_t> raw;
+        std::string ignore_err;
+        if (!read_file_bytes(path, raw, ignore_err)) return false;
+        uint64_t h1 = 0, h2 = 0;
+        hash_image_bytes(raw.data(), raw.size(), h1, h2);
+        out_hash = h1 ^ (h2 << 1);
+        return cache_lookup(h1, h2, raw.size(), out_bf16, out_tokens);
     }
 
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                           int& out_tokens, std::string& err) const {
+                           int& out_tokens, std::string& err, uint64_t* out_hash = nullptr) const {
+        std::vector<uint8_t> raw;
+        if (!read_file_bytes(path, raw, err)) return false;
+        uint64_t h1 = 0, h2 = 0;
+        hash_image_bytes(raw.data(), raw.size(), h1, h2);
+        if (out_hash) *out_hash = h1 ^ (h2 << 1);
+        if (cache_lookup(h1, h2, raw.size(), out_bf16, out_tokens)) {
+            std::fprintf(stderr, "[mmproj] cache hit -> %d vision tokens (0.00s)\n", out_tokens);
+            return true;
+        }
         int w = 0, h = 0, ch = 0;
-        uint8_t* rgb = stbi_load(path.c_str(), &w, &h, &ch, 3);
+        uint8_t* rgb = stbi_load_from_memory(raw.data(), (int)raw.size(), &w, &h, &ch, 3);
         if (!rgb) {
             err = "failed to decode image file: " + path;
             return false;
         }
-        bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err);
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(encode_mu_);
+            if (cache_lookup(h1, h2, raw.size(), out_bf16, out_tokens)) {
+                stbi_image_free(rgb);
+                std::fprintf(stderr, "[mmproj] cache hit -> %d vision tokens (0.00s)\n", out_tokens);
+                return true;
+            }
+            ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err);
+        }
         stbi_image_free(rgb);
+        if (ok) cache_store(h1, h2, raw.size(), out_bf16, out_tokens);
         return ok;
     }
 
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
-                          int& out_tokens, std::string& err) const {
+                          int& out_tokens, std::string& err, uint64_t* out_hash = nullptr) const {
         if (url.rfind("data:image/", 0) == 0) {
             size_t comma = url.find(',');
             if (comma == std::string::npos) { err = "invalid data URI image"; return false; }
             std::vector<uint8_t> raw = decode_base64(url.data() + comma + 1, url.size() - comma - 1);
+            uint64_t h1 = 0, h2 = 0;
+            hash_image_bytes(raw.data(), raw.size(), h1, h2);
+            if (out_hash) *out_hash = h1 ^ (h2 << 1);
+            if (cache_lookup(h1, h2, raw.size(), out_bf16, out_tokens)) {
+                std::fprintf(stderr, "[mmproj] cache hit -> %d vision tokens (0.00s)\n", out_tokens);
+                return true;
+            }
             int w = 0, h = 0, ch = 0;
             uint8_t* rgb = stbi_load_from_memory(raw.data(), (int)raw.size(), &w, &h, &ch, 3);
             if (!rgb) { err = "failed to decode base64 image"; return false; }
-            bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err);
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lk(encode_mu_);
+                ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err);
+            }
             stbi_image_free(rgb);
+            if (ok) cache_store(h1, h2, raw.size(), out_bf16, out_tokens);
             return ok;
         }
         err = "image_url over HTTP must use a data:image/...;base64,... URI";
@@ -358,6 +432,7 @@ public:
         //   Auto: uses GPU temporary scratch when comfortable free VRAM exists, otherwise CPU.
         bool use_gpu = (vision_mode_ != NcVisionMode::Cpu);
         bool use_bf16_tc = false;
+        cudaStream_t vstream = nullptr;
         cublasHandle_t cublas = nullptr;
         void* d_w = nullptr;
         void* d_a = nullptr;
@@ -369,6 +444,7 @@ public:
         float* d_scores = nullptr;
 
         auto free_gpu_scratch = [&]() {
+            if (vstream) cudaStreamSynchronize(vstream);
             if (d_w) { cudaFree(d_w); d_w = nullptr; }
             if (d_a) { cudaFree(d_a); d_a = nullptr; }
             if (d_b) { cudaFree(d_b); d_b = nullptr; }
@@ -378,6 +454,7 @@ public:
             if (d_oh) { cudaFree(d_oh); d_oh = nullptr; }
             if (d_scores) { cudaFree(d_scores); d_scores = nullptr; }
             if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+            if (vstream) { cudaStreamDestroy(vstream); vstream = nullptr; }
         };
 
         if (use_gpu) {
@@ -400,7 +477,11 @@ public:
                     gpu_ready = false;
                 }
             }
-            if (gpu_ready && cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) {
+            if (gpu_ready && cudaStreamCreateWithFlags(&vstream, cudaStreamNonBlocking) != cudaSuccess) {
+                gpu_ready = false;
+            }
+            if (gpu_ready && (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS ||
+                              cublasSetStream(cublas, vstream) != CUBLAS_STATUS_SUCCESS)) {
                 gpu_ready = false;
             }
             if (gpu_ready &&
@@ -425,26 +506,33 @@ public:
             }
         }
 
+        std::vector<uint16_t> wb_reuse, ab_reuse, bb_reuse;
         auto run_linear = [&](const std::string& tname, const std::vector<float>& in, int rows, int in_d, int out_d,
                               std::vector<float>& out) -> bool {
-            std::vector<float> wf;
-            if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
-            if ((int)wf.size() != out_d * in_d) {
-                err = "mmproj linear dim mismatch for " + tname;
-                return false;
-            }
             if (!use_gpu) {
+                std::vector<float> wf;
+                if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
+                if ((int)wf.size() != out_d * in_d) {
+                    err = "mmproj linear dim mismatch for " + tname;
+                    return false;
+                }
                 out.resize((size_t)rows * out_d);
                 run_cpu_gemm_nt(in.data(), wf.data(), out.data(), rows, out_d, in_d);
                 return true;
             }
             float alpha = 1.0f, beta = 0.0f;
             if (use_bf16_tc) {
-                std::vector<uint16_t> wb(wf.size()), ab((size_t)rows * in_d), bb((size_t)rows * out_d);
-                for (size_t i = 0; i < wf.size(); ++i) wb[i] = nc_dq::f32_to_bf16_rn(wf[i]);
-                for (size_t i = 0; i < ab.size(); ++i) ab[i] = nc_dq::f32_to_bf16_rn(in[i]);
-                cudaMemcpy(d_w, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice);
-                cudaMemcpy(d_a, ab.data(), ab.size() * 2, cudaMemcpyHostToDevice);
+                // Stream native BF16 weights straight from GGUF without F32 round-trip.
+                if (!gguf_.read_tensor_bf16(tname, wb_reuse, err)) return false;
+                if ((int)wb_reuse.size() != out_d * in_d) {
+                    err = "mmproj linear dim mismatch for " + tname;
+                    return false;
+                }
+                ab_reuse.resize((size_t)rows * in_d);
+                bb_reuse.resize((size_t)rows * out_d);
+                for (size_t i = 0; i < ab_reuse.size(); ++i) ab_reuse[i] = nc_dq::f32_to_bf16_rn(in[i]);
+                cudaMemcpyAsync(d_w, wb_reuse.data(), wb_reuse.size() * 2, cudaMemcpyHostToDevice, vstream);
+                cudaMemcpyAsync(d_a, ab_reuse.data(), ab_reuse.size() * 2, cudaMemcpyHostToDevice, vstream);
                 cublasStatus_t st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                                  out_d, rows, in_d, &alpha,
                                                  d_w, CUDA_R_16BF, in_d,
@@ -452,15 +540,22 @@ public:
                                                  d_b, CUDA_R_16BF, out_d,
                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                 if (st != CUBLAS_STATUS_SUCCESS) { err = "mmproj cublasGemmEx failed"; return false; }
-                cudaMemcpy(bb.data(), d_b, bb.size() * 2, cudaMemcpyDeviceToHost);
-                out.resize(bb.size());
-                for (size_t i = 0; i < bb.size(); ++i) {
-                    uint32_t u = (uint32_t)bb[i] << 16;
+                cudaMemcpyAsync(bb_reuse.data(), d_b, bb_reuse.size() * 2, cudaMemcpyDeviceToHost, vstream);
+                cudaStreamSynchronize(vstream);
+                out.resize(bb_reuse.size());
+                for (size_t i = 0; i < bb_reuse.size(); ++i) {
+                    uint32_t u = (uint32_t)bb_reuse[i] << 16;
                     std::memcpy(&out[i], &u, 4);
                 }
             } else {
-                cudaMemcpy(d_w, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice);
-                cudaMemcpy(d_a, in.data(), (size_t)rows * in_d * 4, cudaMemcpyHostToDevice);
+                std::vector<float> wf;
+                if (!gguf_.read_tensor_f32(tname, wf, err)) return false;
+                if ((int)wf.size() != out_d * in_d) {
+                    err = "mmproj linear dim mismatch for " + tname;
+                    return false;
+                }
+                cudaMemcpyAsync(d_w, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice, vstream);
+                cudaMemcpyAsync(d_a, in.data(), (size_t)rows * in_d * 4, cudaMemcpyHostToDevice, vstream);
                 cublasStatus_t st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                                  out_d, rows, in_d, &alpha,
                                                  d_w, CUDA_R_32F, in_d,
@@ -469,7 +564,8 @@ public:
                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
                 if (st != CUBLAS_STATUS_SUCCESS) { err = "mmproj cublasGemmEx(F32) failed"; return false; }
                 out.resize((size_t)rows * out_d);
-                cudaMemcpy(out.data(), d_b, out.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpyAsync(out.data(), d_b, out.size() * 4, cudaMemcpyDeviceToHost, vstream);
+                cudaStreamSynchronize(vstream);
             }
             return true;
         };
@@ -505,9 +601,9 @@ public:
                         std::memcpy(&vh[((size_t)h * N + i) * hd], &v[((size_t)i * n_heads + h) * hd], (size_t)hd * sizeof(float));
                     }
                 }
-                cudaMemcpy(d_qh, qh.data(), qh.size() * sizeof(float), cudaMemcpyHostToDevice);
-                cudaMemcpy(d_kh, kh.data(), kh.size() * sizeof(float), cudaMemcpyHostToDevice);
-                cudaMemcpy(d_vh, vh.data(), vh.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpyAsync(d_qh, qh.data(), qh.size() * sizeof(float), cudaMemcpyHostToDevice, vstream);
+                cudaMemcpyAsync(d_kh, kh.data(), kh.size() * sizeof(float), cudaMemcpyHostToDevice, vstream);
+                cudaMemcpyAsync(d_vh, vh.data(), vh.size() * sizeof(float), cudaMemcpyHostToDevice, vstream);
                 float alpha = 1.0f, beta = 0.0f;
                 for (int h = 0; h < n_heads; ++h) {
                     const size_t hoff = (size_t)h * N * hd;
@@ -518,10 +614,11 @@ public:
                                  d_scores, CUDA_R_32F, N,
                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
 #ifdef __CUDACC__
-                    k_mmproj_softmax_rows<<<N, 256>>>(d_scores, N, inv_sqrt_d);
+                    k_mmproj_softmax_rows<<<N, 256, 0, vstream>>>(d_scores, N, inv_sqrt_d);
 #else
                     std::vector<float> h_sc((size_t)N * N);
-                    cudaMemcpy(h_sc.data(), d_scores, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpyAsync(h_sc.data(), d_scores, h_sc.size() * sizeof(float), cudaMemcpyDeviceToHost, vstream);
+                    cudaStreamSynchronize(vstream);
                     for (int r = 0; r < N; ++r) {
                         float* rowp = h_sc.data() + (size_t)r * N;
                         float mx = -1e30f;
@@ -531,7 +628,7 @@ public:
                         const float isum = 1.0f / std::max(se, 1e-12f);
                         for (int j = 0; j < N; ++j) rowp[j] *= isum;
                     }
-                    cudaMemcpy(d_scores, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    cudaMemcpyAsync(d_scores, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice, vstream);
 #endif
                     cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                                  hd, N, N, &alpha,
@@ -540,7 +637,8 @@ public:
                                  d_oh + hoff, CUDA_R_32F, hd,
                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
                 }
-                cudaMemcpy(oh.data(), d_oh, oh.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpyAsync(oh.data(), d_oh, oh.size() * sizeof(float), cudaMemcpyDeviceToHost, vstream);
+                cudaStreamSynchronize(vstream);
                 for (int h = 0; h < n_heads; ++h) {
                     for (int i = 0; i < N; ++i) {
                         std::memcpy(&attn_out[((size_t)i * n_heads + h) * hd], &oh[((size_t)h * N + i) * hd], (size_t)hd * sizeof(float));
@@ -773,6 +871,49 @@ public:
     }
 
 private:
+    struct ImgCacheEntry {
+        uint64_t h1 = 0, h2 = 0;
+        size_t raw_bytes = 0;
+        int tokens = 0;
+        std::vector<uint16_t> bf16;
+    };
+    static constexpr size_t kMaxImgCacheEntries = 32;
+    static constexpr size_t kMaxImgCacheBytes   = 512ULL << 20;
+
+    bool cache_lookup(uint64_t h1, uint64_t h2, size_t raw_bytes,
+                      std::vector<uint16_t>& out_bf16, int& out_tokens) const {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        for (auto it = img_cache_.begin(); it != img_cache_.end(); ++it) {
+            if (it->h1 == h1 && it->h2 == h2 && it->raw_bytes == raw_bytes) {
+                out_bf16 = it->bf16;
+                out_tokens = it->tokens;
+                if (it != img_cache_.begin()) img_cache_.splice(img_cache_.begin(), img_cache_, it);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void cache_store(uint64_t h1, uint64_t h2, size_t raw_bytes,
+                     const std::vector<uint16_t>& bf16, int tokens) const {
+        const size_t eb = bf16.size() * sizeof(uint16_t);
+        if (eb > kMaxImgCacheBytes) return;
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        for (auto it = img_cache_.begin(); it != img_cache_.end(); ++it) {
+            if (it->h1 == h1 && it->h2 == h2 && it->raw_bytes == raw_bytes) {
+                img_cache_.splice(img_cache_.begin(), img_cache_, it);
+                return;
+            }
+        }
+        while (!img_cache_.empty() &&
+               (img_cache_.size() >= kMaxImgCacheEntries || img_cache_bytes_ + eb > kMaxImgCacheBytes)) {
+            img_cache_bytes_ -= img_cache_.back().bf16.size() * sizeof(uint16_t);
+            img_cache_.pop_back();
+        }
+        img_cache_.push_front(ImgCacheEntry{h1, h2, raw_bytes, tokens, bf16});
+        img_cache_bytes_ += eb;
+    }
+
     bool loaded_ = false;
     int cuda_dev_ = 0;
     NcVisionMode vision_mode_ = NcVisionMode::Auto;
@@ -783,6 +924,10 @@ private:
     NcGgufDir gguf_;
     std::vector<float> patch_embd_, pre_ln_, mm_input_norm_, mm_patch_merger_, img_break_;
     std::vector<std::vector<float>> ln1_, ln2_;
+    mutable std::mutex cache_mu_;
+    mutable std::mutex encode_mu_;
+    mutable std::list<ImgCacheEntry> img_cache_;
+    mutable size_t img_cache_bytes_ = 0;
 };
 
 } // namespace strata::nemochonk

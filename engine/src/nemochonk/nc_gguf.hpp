@@ -701,6 +701,31 @@ public:
         return true;
     }
 
+    bool read_tensor_bf16(const std::string& name, std::vector<uint16_t>& out, std::string& err) const {
+        auto it = tensors_.find(name);
+        if (it == tensors_.end()) { err = "missing GGUF tensor: " + name; return false; }
+        const auto& ti = it->second;
+        int64_t total = 1;
+        for (int64_t d : ti.dims) {
+            if (d <= 0 || total > INT64_MAX / d) { err = "GGUF tensor dims overflow for " + name; return false; }
+            total *= d;
+        }
+        if ((uint64_t)total > (1ULL << 32) || (uint64_t)total > SIZE_MAX / sizeof(uint16_t)) {
+            err = "GGUF tensor too large for bf16 load: " + name;
+            return false;
+        }
+        if (ti.qtype == NcQuantType::BF16) {
+            if ((uint64_t)total * 2ULL != ti.nbytes) { err = "GGUF BF16 size mismatch for " + name; return false; }
+            out.resize((size_t)total);
+            return read_raw(ti.shard_idx, ti.file_offset, out.data(), (size_t)total * 2u, err);
+        }
+        std::vector<float> tmp;
+        if (!read_tensor_f32(name, tmp, err)) return false;
+        out.resize(tmp.size());
+        for (size_t i = 0; i < tmp.size(); ++i) out[i] = nc_dq::f32_to_bf16_rn(tmp[i]);
+        return true;
+    }
+
 private:
     static constexpr uint64_t kMaxTensors    = 1ULL << 20;
     static constexpr uint64_t kMaxKv         = 1ULL << 20;

@@ -5382,7 +5382,7 @@ bool NcEngine::save_prefix_checkpoint() {
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
     for (int i = 0; i < cur_pos_; ++i) {
         int t = active_tokens_[(size_t)i];
-        if (t < 0 || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
+        if (t == -1 || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
     }
     if (impl_->mtp.loaded && (impl_->mtp.pos < 0 || impl_->mtp.pos > (int)impl_->prefix_kv.mtp_kv_tokens.size())) {
         return false;
@@ -5462,7 +5462,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         (!impl_->mtp.loaded || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)impl_->prefix_kv.mtp_kv_tokens.size()))) {
         bool match = true;
         for (int i = 0; i < cur_pos_; ++i) {
-            if (active_tokens_[(size_t)i] < 0 ||
+            if (active_tokens_[(size_t)i] == -1 ||
                 active_tokens_[(size_t)i] != token_ids[i] ||
                 impl_->prefix_kv.kv_tokens[(size_t)i] != token_ids[i]) {
                 match = false;
@@ -5644,17 +5644,19 @@ bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                        bool need_full_logits,
                                        std::vector<float>* out_last_logits,
                                        int* out_greedy_id,
-                                       std::string& err) {
-    return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err);
+                                       std::string& err,
+                                       const int* token_tags) {
+    return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err, token_tags);
 }
 
 bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                                   bool need_full_logits,
                                   std::vector<float>* out_last_logits,
                                   int* out_greedy_id,
-                                  std::string& err) {
+                                  std::string& err,
+                                  const int* token_tags) {
 #if defined(STRATA_FITQ_HAVE_CUDA)
-    if (tp2_) return tp2_->forward_input_impl(*this, token_ids, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err);
+    if (tp2_) return tp2_->forward_input_impl(*this, token_ids, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err, token_tags);
 #endif
     if (T <= 0) return true;
     if (!token_ids && !emb_bf16) {
@@ -5678,8 +5680,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         const int n_gpus = (int)impl_->gpus.size();
 
         // Update physical DSA KV token map and invalidate any prefix checkpoints whose KV range is overwritten
-        impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
-                                        chunk, impl_->checkpoints);
+        const int* kv_tags = token_ids ? (token_ids + done) : (token_tags ? (token_tags + done) : nullptr);
+        impl_->prefix_kv.on_trunk_write(cur_pos_, kv_tags, chunk, impl_->checkpoints);
 
         if (token_ids) {
             impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
@@ -5969,7 +5971,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         done += chunk;
         for (int ci = 0; ci < chunk; ++ci) {
-            active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
+            const int tok = token_ids ? token_ids[done - chunk + ci]
+                                      : (token_tags ? token_tags[done - chunk + ci] : -1);
+            active_tokens_.push_back(tok);
         }
 
         if (is_last_chunk) {
@@ -6397,16 +6401,26 @@ bool NcEngine::has_mmproj() const {
     return impl_ && impl_->mmproj.is_loaded();
 }
 
+bool NcEngine::mmproj_is_cpu() const {
+    return impl_ && impl_->mmproj.is_loaded() && impl_->mmproj.vision_mode() == NcVisionMode::Cpu;
+}
+
+bool NcEngine::lookup_cached_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
+                                        int& out_tokens, uint64_t& out_hash) const {
+    if (!has_mmproj()) return false;
+    return impl_->mmproj.lookup_cached_image_file(path, out_bf16, out_tokens, out_hash);
+}
+
 bool NcEngine::encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                                 int& out_tokens, std::string& err) const {
+                                 int& out_tokens, std::string& err, uint64_t* out_hash) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
-    return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err);
+    return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err, out_hash);
 }
 
 bool NcEngine::encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
-                                int& out_tokens, std::string& err) const {
+                                int& out_tokens, std::string& err, uint64_t* out_hash) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
-    return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err);
+    return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err, out_hash);
 }
 
 int NcEngine::parallel_slots() const {
@@ -6456,7 +6470,7 @@ int NcEngine::find_best_prefix_slot(const int* token_ids, int prompt_len, const 
         if (max_m > 0 && spos > 0 && spos <= max_m && (int)toks.size() == spos) {
             bool exact = true;
             for (int i = 0; i < spos; ++i) {
-                if (toks[(size_t)i] < 0 || toks[(size_t)i] != token_ids[i]) { exact = false; break; }
+                if (toks[(size_t)i] == -1 || toks[(size_t)i] != token_ids[i]) { exact = false; break; }
             }
             if (exact) m = spos;
         }

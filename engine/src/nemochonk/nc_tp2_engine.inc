@@ -657,7 +657,7 @@ struct NcEngine::Tp2 {
                 if (spos <= max_m) {
                     bool exact = true;
                     for (int i = 0; i < spos; ++i) {
-                        if (toks[(size_t)i] < 0 || toks[(size_t)i] != token_ids[i]) { exact = false; break; }
+                        if (toks[(size_t)i] == -1 || toks[(size_t)i] != token_ids[i]) { exact = false; break; }
                     }
                     if (exact) m = spos;
                 }
@@ -702,7 +702,7 @@ struct NcEngine::Tp2 {
             if ((int)imp.prefix_kv.kv_tokens.size() < e.cur_pos_) return true;
             for (int i = 0; i < e.cur_pos_; ++i) {
                 const int t = e.active_tokens_[(size_t)i];
-                if (t < 0 || imp.prefix_kv.kv_tokens[(size_t)i] != t) return true;
+                if (t == -1 || imp.prefix_kv.kv_tokens[(size_t)i] != t) return true;
             }
             NcEngine::Impl::PrefixCheckpoint cp;
             cp.pos = e.cur_pos_;
@@ -778,7 +778,7 @@ struct NcEngine::Tp2 {
             (int)ranks[0].impl_->prefix_kv.kv_tokens.size() >= root.cur_pos_) {
             bool match = true;
             for (int i = 0; i < root.cur_pos_; ++i) {
-                if (root.active_tokens_[(size_t)i] < 0 || root.active_tokens_[(size_t)i] != token_ids[i] ||
+                if (root.active_tokens_[(size_t)i] == -1 || root.active_tokens_[(size_t)i] != token_ids[i] ||
                     ranks[0].impl_->prefix_kv.kv_tokens[(size_t)i] != token_ids[i]) {
                     match = false; break;
                 }
@@ -1106,7 +1106,8 @@ struct NcEngine::Tp2 {
 
     bool forward_input_impl(NcEngine& root, const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits, std::vector<float>* out_last_logits,
-                            int* out_greedy_id, std::string& err) {
+                            int* out_greedy_id, std::string& err,
+                            const int* token_tags = nullptr) {
         if (T <= 0) return true;
         if (!token_ids && !emb_bf16) {
             err = "forward_input_impl: both token_ids and emb_bf16 are null";
@@ -1142,7 +1143,8 @@ struct NcEngine::Tp2 {
                 auto& imp = *e.impl_;
                 auto& g = imp.gpus[0];
                 if (!imp.ensure_slot_kv_mapped(gslot, cur_pos + chunk, e.cfg_, e.opts_, e.stats_, err)) return false;
-                imp.prefix_kv.on_trunk_write(cur_pos, token_ids ? (token_ids + done) : nullptr, chunk, imp.checkpoints);
+                const int* kv_tags = token_ids ? (token_ids + done) : (token_tags ? (token_tags + done) : nullptr);
+                imp.prefix_kv.on_trunk_write(cur_pos, kv_tags, chunk, imp.checkpoints);
                 if (token_ids) {
                     imp.stage_token_embeddings(token_ids + done, chunk, H, root.cfg_.vocab_size, imp.h_emb_stage);
                 } else {
@@ -1251,7 +1253,8 @@ struct NcEngine::Tp2 {
 
             done += chunk;
             for (int ci = 0; ci < chunk; ++ci) {
-                const int tok = token_ids ? token_ids[done - chunk + ci] : -1;
+                const int tok = token_ids ? token_ids[done - chunk + ci]
+                                          : (token_tags ? token_tags[done - chunk + ci] : -1);
                 root.active_tokens_.push_back(tok);
                 ranks[0].active_tokens_.push_back(tok);
                 ranks[1].active_tokens_.push_back(tok);

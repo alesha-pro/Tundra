@@ -3441,6 +3441,42 @@ static bool test_parallel_opts_validation() {
     return ok;
 }
 
+static bool test_mmproj_sentinel_and_prefix_reuse() {
+    bool ok = true;
+    const uint64_t hA = 0x123456789ABCDEF0ULL;
+    const uint64_t hB = 0xFEDCBA9876543210ULL;
+    int sA0 = nc_image_token_sentinel(hA, 0);
+    int sA1 = nc_image_token_sentinel(hA, 1);
+    int sB0 = nc_image_token_sentinel(hB, 0);
+    ok &= (sA0 <= -2 && sA1 <= -2 && sB0 <= -2);
+    ok &= (sA0 != sA1 && sA0 != sB0);
+    ok &= (sA0 == nc_image_token_sentinel(hA, 0));
+
+    struct DummyCp { int pos = 0; int mtp_pos = 0; std::vector<int> tokens; std::vector<int> mtp_tokens; };
+    NcPrefixKvTracker tr;
+    std::vector<DummyCp> cps;
+
+    // Turn 1: [1, 3, sA0, sA1, 13, 42, 4]
+    std::vector<int> turn1 = {1, 3, sA0, sA1, 13, 42, 4};
+    tr.on_trunk_write(0, turn1.data(), (int)turn1.size(), cps);
+    cps.push_back(DummyCp{(int)turn1.size(), 0, turn1, {}});
+
+    // Turn 2 with same image hash matches full Turn 1 prefix (all 7 tokens)!
+    std::vector<int> turn2_same = {1, 3, sA0, sA1, 13, 42, 4, 99, 100};
+    ok &= (tr.find_best_checkpoint_idx(turn2_same.data(), (int)turn2_same.size() - 1, false, cps) == 0);
+
+    // Turn 2 with different image hash must NOT match Turn 1 checkpoint!
+    std::vector<int> turn2_diff = {1, 3, sB0, sA1, 13, 42, 4, 99, 100};
+    ok &= (tr.find_best_checkpoint_idx(turn2_diff.data(), (int)turn2_diff.size() - 1, false, cps) == -1);
+
+    // Overwriting with untagged (-1) invalidates the checkpoint!
+    tr.on_trunk_write(2, nullptr, 2, cps);
+    ok &= cps.empty();
+
+    std::printf("[%s] Multimodal image sentinel & prefix-cache reuse/invalidation\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3496,6 +3532,7 @@ int main() {
     ok &= test_fitq2_tp2_shard_layout();
     ok &= test_cpu_vision_gemm_and_attn();
     ok &= test_parallel_opts_validation();
+    ok &= test_mmproj_sentinel_and_prefix_reuse();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

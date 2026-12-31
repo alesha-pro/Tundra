@@ -122,6 +122,16 @@ struct NcPlacementSummary {
 };
 
 
+// Deterministic negative sentinel token ID (<= -2) representing vision embedding `tok_idx` of an image with
+// content hash `img_hash`. Distinct from both valid vocab IDs (>= 0) and untagged unknown embeddings (-1).
+inline int nc_image_token_sentinel(uint64_t img_hash, int tok_idx) noexcept {
+    uint64_t x = img_hash ^ (static_cast<uint64_t>(tok_idx) * 0x9E3779B97F4A7C15ULL);
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return -2 - static_cast<int>(x & 0x3FFFFFFFULL);
+}
+
 // Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
 // prefix checkpoints are provably invalidated whenever physical KV slots are overwritten.
 struct NcPrefixKvTracker {
@@ -148,7 +158,7 @@ struct NcPrefixKvTracker {
         const size_t overlap_end = std::min(w1, kv_tokens.size());
         for (size_t i = w0; i < overlap_end; ++i) {
             const int new_tok = token_ids ? token_ids[i - w0] : -1;
-            if (new_tok < 0 || kv_tokens[i] != new_tok) {
+            if (new_tok == -1 || kv_tokens[i] != new_tok) {
                 diverged = true;
                 break;
             }
@@ -161,7 +171,7 @@ struct NcPrefixKvTracker {
                 const size_t chk_end = std::min(w1, (size_t)c.pos);
                 for (size_t i = w0; i < chk_end; ++i) {
                     const int new_tok = token_ids ? token_ids[i - w0] : -1;
-                    if (new_tok < 0 || i >= c.tokens.size() || c.tokens[i] != new_tok) return true;
+                    if (new_tok == -1 || i >= c.tokens.size() || c.tokens[i] != new_tok) return true;
                 }
                 return false;
             }),
@@ -228,7 +238,7 @@ struct NcPrefixKvTracker {
         if (cp.pos <= 0 || (int)cp.tokens.size() != cp.pos) return false;
         if ((int)kv_tokens.size() < cp.pos) return false;
         for (int i = 0; i < cp.pos; ++i) {
-            if (cp.tokens[(size_t)i] < 0 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
+            if (cp.tokens[(size_t)i] == -1 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
         }
         if (mtp_loaded) {
             if (cp.mtp_pos < 0 || (int)cp.mtp_tokens.size() != cp.mtp_pos) return false;
@@ -332,17 +342,22 @@ public:
 
     // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
     // an external vision projector) without touching the token embedding table.
+    // Optional `token_tags` (length T, strictly <= -2 via nc_image_token_sentinel) enables exact multimodal prefix reuse.
     bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                  bool need_full_logits,
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
-                                 std::string& err);
+                                 std::string& err,
+                                 const int* token_tags = nullptr);
 
     bool has_mmproj() const;
+    bool mmproj_is_cpu() const;
+    bool lookup_cached_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
+                                  int& out_tokens, uint64_t& out_hash) const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                           int& out_tokens, std::string& err) const;
+                           int& out_tokens, std::string& err, uint64_t* out_hash = nullptr) const;
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
-                          int& out_tokens, std::string& err) const;
+                          int& out_tokens, std::string& err, uint64_t* out_hash = nullptr) const;
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
@@ -413,7 +428,8 @@ private:
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
-                            std::string& err);
+                            std::string& err,
+                            const int* token_tags = nullptr);
 
     struct Impl;
     struct Tp2;

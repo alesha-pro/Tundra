@@ -326,7 +326,19 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
         inq.cv.notify_all();
     });
 
-    enum class JobState { IDLE, PREFILL, DECODE };
+    enum class JobState { IDLE, ENCODE_IMAGES, PREFILL, DECODE };
+    struct EncImg {
+        std::vector<uint16_t> bf16;
+        int tokens = 0;
+        uint64_t hash = 0;
+        bool ready = false;
+    };
+    struct MmOp {
+        bool is_img = false;
+        int exp_start = 0;
+        int len = 0;
+        int img_idx = -1;
+    };
     struct SlotJob {
         JobState state = JobState::IDLE;
         int64_t rid = 0;
@@ -339,6 +351,12 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
         strata::core::SlotHold hold_state{};
         std::vector<int> ids;
         std::vector<std::string> image_paths;
+        std::vector<EncImg> enc_imgs;
+        int img_next_enc = 0;
+        bool vision_in_flight = false;
+        std::vector<int> expanded_ids;
+        std::vector<MmOp> mm_ops;
+        int split_pos = 0;
         bool prefill_init = false;
         int prefill_done = 0;
         int reused = 0;
@@ -352,6 +370,119 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
     };
     std::vector<SlotJob> jobs((size_t)n_slots);
 
+    // Background worker for CPU-mode image encoding so brand-new images never stall active GPU decode slots.
+    struct VisionTask {
+        int slot = -1;
+        int64_t rid = -1;
+        int img_idx = 0;
+        std::string path;
+    };
+    struct VisionResult {
+        int slot = -1;
+        int64_t rid = -1;
+        int img_idx = 0;
+        bool ok = false;
+        std::string err;
+        std::vector<uint16_t> bf16;
+        int tokens = 0;
+        uint64_t hash = 0;
+        double enc_ms = 0.0;
+    };
+    struct VisionQueue {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<VisionTask> pending;
+        std::deque<VisionResult> done;
+        bool stop = false;
+    } vq;
+
+    std::thread vision_thread;
+    const bool async_cpu_vision = eng.mmproj_is_cpu();
+    if (async_cpu_vision) {
+        vision_thread = std::thread([&]() {
+            for (;;) {
+                VisionTask task;
+                {
+                    std::unique_lock<std::mutex> lk(vq.mu);
+                    vq.cv.wait(lk, [&]() { return vq.stop || !vq.pending.empty(); });
+                    if (vq.stop && vq.pending.empty()) break;
+                    task = std::move(vq.pending.front());
+                    vq.pending.pop_front();
+                }
+                VisionResult res;
+                res.slot = task.slot;
+                res.rid = task.rid;
+                res.img_idx = task.img_idx;
+                auto t0 = std::chrono::steady_clock::now();
+                res.ok = eng.encode_image_file(task.path, res.bf16, res.tokens, res.err, &res.hash);
+                res.enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                {
+                    std::lock_guard<std::mutex> lk(vq.mu);
+                    vq.done.push_back(std::move(res));
+                }
+                {
+                    std::lock_guard<std::mutex> ilk(inq.mu);
+                }
+                inq.cv.notify_all();
+            }
+        });
+    }
+
+    auto build_mm_plan = [&](SlotJob& j, std::string& perr) -> bool {
+        j.expanded_ids.clear();
+        j.mm_ops.clear();
+        std::vector<int> img_pos;
+        for (size_t i = 0; i < j.ids.size(); ++i) if (j.ids[i] == TekkenTokenizer::ID_IMG) img_pos.push_back((int)i);
+        const bool repl = (img_pos.size() == j.image_paths.size());
+        if (!repl && !img_pos.empty()) { perr = "image_count_mismatch"; return false; }
+
+        size_t img_tot = 0;
+        for (const auto& ei : j.enc_imgs) img_tot += (size_t)ei.tokens + 1u;
+        const size_t eff = repl ? (j.ids.size() - img_pos.size() + img_tot) : (j.ids.size() + img_tot);
+        if ((int)eff > opts.max_ctx) { perr = "prompt_exceeds_ctx"; return false; }
+        j.expanded_ids.reserve(eff);
+
+        auto push_text = [&](int src_off, int len) {
+            if (len <= 0) return;
+            const int es = (int)j.expanded_ids.size();
+            for (int i = 0; i < len; ++i) j.expanded_ids.push_back(j.ids[(size_t)(src_off + i)]);
+            if (!j.mm_ops.empty() && !j.mm_ops.back().is_img) j.mm_ops.back().len += len;
+            else j.mm_ops.push_back({false, es, len, -1});
+        };
+        auto push_img = [&](int k) {
+            const int ntok = j.enc_imgs[(size_t)k].tokens;
+            const uint64_t h = j.enc_imgs[(size_t)k].hash;
+            if (ntok > 0) {
+                const int es = (int)j.expanded_ids.size();
+                for (int t = 0; t < ntok; ++t) j.expanded_ids.push_back(nc_image_token_sentinel(h, t));
+                j.mm_ops.push_back({true, es, ntok, k});
+            }
+            const int es_end = (int)j.expanded_ids.size();
+            j.expanded_ids.push_back(TekkenTokenizer::ID_IMG_END);
+            if (!j.mm_ops.empty() && !j.mm_ops.back().is_img) j.mm_ops.back().len += 1;
+            else j.mm_ops.push_back({false, es_end, 1, -1});
+        };
+
+        if (repl) {
+            int cursor = 0;
+            for (size_t k = 0; k < j.image_paths.size(); ++k) {
+                const int pos = img_pos[k];
+                if (pos > cursor) push_text(cursor, pos - cursor);
+                push_img((int)k);
+                cursor = pos + 1;
+            }
+            if (cursor < (int)j.ids.size()) push_text(cursor, (int)j.ids.size() - cursor);
+        } else {
+            int fb = std::min<int>(1, (int)j.ids.size());
+            for (int i = (int)j.ids.size() - 1; i >= 0; --i) if (j.ids[(size_t)i] == TekkenTokenizer::ID_INST) { fb = i + 1; break; }
+            if (fb > 0) push_text(0, fb);
+            for (size_t k = 0; k < j.image_paths.size(); ++k) push_img((int)k);
+            if (fb < (int)j.ids.size()) push_text(fb, (int)j.ids.size() - fb);
+        }
+        j.effective_prompt_tokens = j.expanded_ids.size();
+        return true;
+    };
+
     auto emit_err = [&](int64_t rid, const std::string& msg) {
         std::printf("ERR %lld %s\n", (long long)rid, msg.c_str());
         std::printf("DONE %lld 0 0 0.00 0.00 error 0 0 0 0 0\n", (long long)rid);
@@ -363,7 +494,7 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
         const double tg_ms = (j.gen_cnt > 0)
             ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j.tg0).count()
             : 0.0;
-        if (save_cp && prompt_cache && j.req_cache_prompt && j.gen_cnt > 0 && j.image_paths.empty() &&
+        if (save_cp && prompt_cache && j.req_cache_prompt && j.gen_cnt > 0 &&
             std::strcmp(reason, "hold") != 0 && std::strcmp(reason, "stopped") != 0) {
             std::string serr;
             if (eng.select_slot(s, serr) && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
@@ -442,11 +573,44 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
             return true;
         }
 
-        const int slot = eng.find_best_prefix_slot(nj.ids.data(), (int)nj.ids.size(), busy);
         nj.rid = rid;
         nj.rng.seed(has_seed ? seed : nc_random_seed());
         nj.hold_state = strata::core::slot_hold_from(nj.hold_n, nj.hold_id, nj.hold_n > 0 && nj.hold_id >= 0);
         nj.effective_prompt_tokens = nj.ids.size();
+
+        if (!nj.image_paths.empty()) {
+            if (!eng.has_mmproj()) { emit_err(rid, "no_mmproj"); return true; }
+            std::vector<int> img_pos;
+            for (size_t i = 0; i < nj.ids.size(); ++i) if (nj.ids[i] == TekkenTokenizer::ID_IMG) img_pos.push_back((int)i);
+            if (!img_pos.empty() && img_pos.size() != nj.image_paths.size()) {
+                emit_err(rid, "image_count_mismatch");
+                return true;
+            }
+            nj.enc_imgs.resize(nj.image_paths.size());
+            bool all_cached = true;
+            for (size_t k = 0; k < nj.image_paths.size(); ++k) {
+                if (eng.lookup_cached_image_file(nj.image_paths[k], nj.enc_imgs[k].bf16,
+                                                 nj.enc_imgs[k].tokens, nj.enc_imgs[k].hash)) {
+                    nj.enc_imgs[k].ready = true;
+                } else {
+                    all_cached = false;
+                }
+            }
+            if (all_cached) {
+                std::string perr;
+                if (!build_mm_plan(nj, perr)) { emit_err(rid, perr); return true; }
+                const int slot = eng.find_best_prefix_slot(nj.expanded_ids.data(), (int)nj.expanded_ids.size(), busy);
+                nj.state = JobState::PREFILL;
+                jobs[(size_t)slot] = std::move(nj);
+                return true;
+            }
+            const int slot = eng.find_best_prefix_slot(nj.ids.data(), (int)nj.ids.size(), busy);
+            nj.state = JobState::ENCODE_IMAGES;
+            jobs[(size_t)slot] = std::move(nj);
+            return true;
+        }
+
+        const int slot = eng.find_best_prefix_slot(nj.ids.data(), (int)nj.ids.size(), busy);
         nj.state = JobState::PREFILL;
         jobs[(size_t)slot] = std::move(nj);
         return true;
@@ -454,15 +618,76 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
 
     int swap_current_slot = -1;
     for (;;) {
-        // Admit any queued GEN lines into free slots.
+        // Harvest any completed async CPU vision encodings first.
+        if (async_cpu_vision) {
+            std::deque<VisionResult> harvested;
+            {
+                std::lock_guard<std::mutex> lk(vq.mu);
+                harvested.swap(vq.done);
+            }
+            while (!harvested.empty()) {
+                VisionResult res = std::move(harvested.front());
+                harvested.pop_front();
+                if (res.slot < 0 || res.slot >= n_slots) continue;
+                auto& j = jobs[(size_t)res.slot];
+                if (j.state != JobState::ENCODE_IMAGES || j.rid != res.rid) continue;
+                j.vision_in_flight = false;
+                if (!res.ok) {
+                    emit_err(j.rid, res.err);
+                    j = SlotJob{};
+                    if (swap_current_slot == res.slot) swap_current_slot = -1;
+                    continue;
+                }
+                if (res.img_idx >= 0 && res.img_idx < (int)j.enc_imgs.size()) {
+                    j.enc_imgs[(size_t)res.img_idx].bf16 = std::move(res.bf16);
+                    j.enc_imgs[(size_t)res.img_idx].tokens = res.tokens;
+                    j.enc_imgs[(size_t)res.img_idx].hash = res.hash;
+                    j.enc_imgs[(size_t)res.img_idx].ready = true;
+                }
+                j.pp_ms += res.enc_ms;
+                bool all_ready = true;
+                for (const auto& ei : j.enc_imgs) if (!ei.ready) { all_ready = false; break; }
+                if (all_ready) {
+                    std::string perr;
+                    if (!build_mm_plan(j, perr)) {
+                        emit_err(j.rid, perr);
+                        j = SlotJob{};
+                        if (swap_current_slot == res.slot) swap_current_slot = -1;
+                    } else {
+                        j.state = JobState::PREFILL;
+                    }
+                }
+            }
+        }
+
+        // Admit any queued GEN lines into free slots (and sleep cleanly when all work is idle or waiting on async vision).
         {
             std::unique_lock<std::mutex> lk(inq.mu);
-            bool any_active = false;
-            for (int s = 0; s < n_slots; ++s) if (jobs[(size_t)s].state != JobState::IDLE) any_active = true;
-            if (!any_active && inq.gen_lines.empty()) {
-                if (inq.quit || inq.eof) break;
-                inq.cv.wait(lk, [&]() { return !inq.gen_lines.empty() || inq.quit || inq.eof; });
-                if (inq.quit || (inq.eof && inq.gen_lines.empty())) break;
+            bool any_gpu_work = false;
+            bool any_async_wait = false;
+            for (int s = 0; s < n_slots; ++s) {
+                const auto st = jobs[(size_t)s].state;
+                if (st == JobState::PREFILL || st == JobState::DECODE) any_gpu_work = true;
+                else if (st == JobState::ENCODE_IMAGES) {
+                    if (async_cpu_vision && jobs[(size_t)s].vision_in_flight) any_async_wait = true;
+                    else any_gpu_work = true;
+                }
+            }
+            if (!any_gpu_work && inq.gen_lines.empty()) {
+                if (!any_async_wait && (inq.quit || inq.eof)) break;
+                auto has_vision_done = [&]() {
+                    if (!async_cpu_vision) return false;
+                    std::lock_guard<std::mutex> vlk(vq.mu);
+                    return !vq.done.empty();
+                };
+                if (!has_vision_done()) {
+                    inq.cv.wait(lk, [&]() {
+                        return !inq.gen_lines.empty() || !inq.stopped_rids.empty() || inq.stop_all ||
+                               inq.quit || inq.eof || has_vision_done();
+                    });
+                }
+                if (inq.quit) break;
+                if (!any_async_wait && inq.eof && inq.gen_lines.empty() && !has_vision_done()) break;
             }
             if (inq.quit) break;
             while (!inq.gen_lines.empty()) {
@@ -485,16 +710,86 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
             }
         }
 
+        // Advance image encoding:
+        // - CPU vision mode: dispatch off main thread to VisionWorker so GPUs keep decoding at 100%.
+        // - GPU/Auto vision mode: encode at most ONE uncached image per tick (< 1s BF16 TC, 0 permanent VRAM),
+        //   yielding to active decode slots between images so no slot is ever starved.
+        bool did_sync_vision = false;
+        for (int s = 0; s < n_slots; ++s) {
+            auto& j = jobs[(size_t)s];
+            if (j.state != JobState::ENCODE_IMAGES) continue;
+            if (async_cpu_vision) {
+                if (!j.vision_in_flight) {
+                    int next_k = -1;
+                    for (int k = 0; k < (int)j.enc_imgs.size(); ++k) {
+                        if (!j.enc_imgs[(size_t)k].ready) { next_k = k; break; }
+                    }
+                    if (next_k >= 0) {
+                        j.vision_in_flight = true;
+                        {
+                            std::lock_guard<std::mutex> vlk(vq.mu);
+                            vq.pending.push_back({s, j.rid, next_k, j.image_paths[(size_t)next_k]});
+                        }
+                        vq.cv.notify_one();
+                    } else {
+                        std::string perr;
+                        if (!build_mm_plan(j, perr)) {
+                            emit_err(j.rid, perr);
+                            j = SlotJob{};
+                            if (swap_current_slot == s) swap_current_slot = -1;
+                        } else {
+                            j.state = JobState::PREFILL;
+                        }
+                    }
+                }
+            } else if (!did_sync_vision) {
+                int next_k = -1;
+                for (int k = 0; k < (int)j.enc_imgs.size(); ++k) {
+                    if (!j.enc_imgs[(size_t)k].ready) { next_k = k; break; }
+                }
+                if (next_k >= 0) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    std::string err;
+                    if (!eng.encode_image_file(j.image_paths[(size_t)next_k],
+                                               j.enc_imgs[(size_t)next_k].bf16,
+                                               j.enc_imgs[(size_t)next_k].tokens, err,
+                                               &j.enc_imgs[(size_t)next_k].hash)) {
+                        emit_err(j.rid, err);
+                        j = SlotJob{};
+                        if (swap_current_slot == s) swap_current_slot = -1;
+                        did_sync_vision = true;
+                        continue;
+                    }
+                    j.enc_imgs[(size_t)next_k].ready = true;
+                    j.pp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    did_sync_vision = true;
+                }
+                bool all_ready = true;
+                for (const auto& ei : j.enc_imgs) if (!ei.ready) { all_ready = false; break; }
+                if (all_ready) {
+                    std::string perr;
+                    if (!build_mm_plan(j, perr)) {
+                        emit_err(j.rid, perr);
+                        j = SlotJob{};
+                        if (swap_current_slot == s) swap_current_slot = -1;
+                    } else {
+                        j.state = JobState::PREFILL;
+                    }
+                }
+            }
+        }
+
         // Select which slots advance in this scheduling tick.
         int prefill_slot = -1;
         std::vector<int> decode_slots;
         if (!batch_mode) {
-            // Swap mode: run-to-completion on swap_current_slot so each request gets full single-stream speed
-            // and swaps occur only between turns/requests (minimizing PCIe swap overhead).
-            if (swap_current_slot < 0 || jobs[(size_t)swap_current_slot].state == JobState::IDLE) {
+            if (swap_current_slot < 0 || jobs[(size_t)swap_current_slot].state == JobState::IDLE ||
+                jobs[(size_t)swap_current_slot].state == JobState::ENCODE_IMAGES) {
                 swap_current_slot = -1;
                 for (int s = 0; s < n_slots; ++s) {
-                    if (jobs[(size_t)s].state != JobState::IDLE) { swap_current_slot = s; break; }
+                    if (jobs[(size_t)s].state == JobState::PREFILL || jobs[(size_t)s].state == JobState::DECODE) {
+                        swap_current_slot = s; break;
+                    }
                 }
             }
             if (swap_current_slot >= 0) {
@@ -508,7 +803,7 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
             }
         }
 
-        // 1. Advance ONE prefill chunk on prefill_slot (interleaving cleanly with any active decode slots!).
+        // 1. Advance ONE prefill chunk (text OR multimodal, 512-tok cap when another slot is decoding!).
         if (prefill_slot >= 0) {
             auto& j = jobs[(size_t)prefill_slot];
             std::string err;
@@ -517,122 +812,72 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
                 jobs[(size_t)prefill_slot] = SlotJob{};
                 continue;
             }
-            if (!j.image_paths.empty()) {
-                // Multimodal prefill: encode images (0-VRAM CPU mode when configured) and forward in full.
-                if (!eng.has_mmproj()) { emit_err(j.rid, "no_mmproj"); jobs[(size_t)prefill_slot] = SlotJob{}; continue; }
-                auto t0 = std::chrono::steady_clock::now();
-                std::vector<int> img_pos;
-                for (size_t i = 0; i < j.ids.size(); ++i) if (j.ids[i] == TekkenTokenizer::ID_IMG) img_pos.push_back((int)i);
-                const bool repl = (img_pos.size() == j.image_paths.size());
-                if (!repl && !img_pos.empty()) { emit_err(j.rid, "image_count_mismatch"); jobs[(size_t)prefill_slot] = SlotJob{}; continue; }
-                struct EncImg { std::vector<uint16_t> bf16; int tokens = 0; };
-                std::vector<EncImg> encs(j.image_paths.size());
-                size_t img_tot = 0;
-                bool ok_img = true;
-                for (size_t k = 0; k < j.image_paths.size(); ++k) {
-                    if (!eng.encode_image_file(j.image_paths[k], encs[k].bf16, encs[k].tokens, err)) {
-                        emit_err(j.rid, err); ok_img = false; break;
-                    }
-                    img_tot += (size_t)encs[k].tokens + 1;
-                }
-                if (!ok_img) { jobs[(size_t)prefill_slot] = SlotJob{}; continue; }
-                j.effective_prompt_tokens = repl ? (j.ids.size() - img_pos.size() + img_tot) : (j.ids.size() + img_tot);
-                if ((int)j.effective_prompt_tokens > opts.max_ctx) {
-                    emit_err(j.rid, "prompt_exceeds_ctx"); jobs[(size_t)prefill_slot] = SlotJob{}; continue;
-                }
-                eng.reset_state();
-                static const int kImgEnd = TekkenTokenizer::ID_IMG_END;
-                struct Op { bool is_img; const int* ids_p; const uint16_t* emb_p; int len; };
-                std::vector<Op> ops;
-                int cursor = 0;
-                if (repl) {
-                    for (size_t k = 0; k < j.image_paths.size(); ++k) {
-                        const int pos = img_pos[k];
-                        if (pos > cursor) ops.push_back({false, j.ids.data() + cursor, nullptr, pos - cursor});
-                        ops.push_back({true, nullptr, encs[k].bf16.data(), encs[k].tokens});
-                        ops.push_back({false, &kImgEnd, nullptr, 1});
-                        cursor = pos + 1;
-                    }
-                    if (cursor < (int)j.ids.size()) ops.push_back({false, j.ids.data() + cursor, nullptr, (int)j.ids.size() - cursor});
-                } else {
-                    int fb = std::min<int>(1, (int)j.ids.size());
-                    for (int i = (int)j.ids.size() - 1; i >= 0; --i) if (j.ids[(size_t)i] == TekkenTokenizer::ID_INST) { fb = i + 1; break; }
-                    if (fb > 0) ops.push_back({false, j.ids.data(), nullptr, fb});
-                    for (size_t k = 0; k < j.image_paths.size(); ++k) {
-                        ops.push_back({true, nullptr, encs[k].bf16.data(), encs[k].tokens});
-                        ops.push_back({false, &kImgEnd, nullptr, 1});
-                    }
-                    if (fb < (int)j.ids.size()) ops.push_back({false, j.ids.data() + fb, nullptr, (int)j.ids.size() - fb});
-                }
-                bool fwd_ok = true;
-                std::vector<float> logits;
-                const auto& st_pre = eng.stats();
-                const uint64_t eh0 = st_pre.vram_expert_hits + st_pre.peer_expert_hits;
-                const uint64_t el0 = st_pre.total_expert_lookups;
-                for (size_t oi = 0; oi < ops.size(); ++oi) {
-                    const bool is_last = (oi + 1 == ops.size());
-                    const bool need_lg = is_last && (j.max_new > 0) && (j.temp > 0.0f);
-                    const bool need_g  = is_last && (j.max_new > 0) && (j.temp <= 0.0f);
-                    if (ops[oi].is_img) {
-                        fwd_ok = eng.forward_embeddings_bf16(ops[oi].emb_p, ops[oi].len, need_lg, need_lg ? &logits : nullptr, need_g ? &j.next_id : nullptr, err);
-                    } else {
-                        fwd_ok = eng.forward_tokens(ops[oi].ids_p, ops[oi].len, need_lg, need_lg ? &logits : nullptr, need_g ? &j.next_id : nullptr, err);
-                    }
-                    if (!fwd_ok) { emit_err(j.rid, err); break; }
-                }
-                if (!fwd_ok) { jobs[(size_t)prefill_slot] = SlotJob{}; continue; }
-                const auto& st_post = eng.stats();
-                j.exp_hits += (st_post.vram_expert_hits + st_post.peer_expert_hits) - eh0;
-                j.exp_lookups += st_post.total_expert_lookups - el0;
-                j.pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                std::printf("PP %lld %zu %zu %.2f %.2f 0\n", (long long)j.rid, j.effective_prompt_tokens, j.effective_prompt_tokens,
-                            j.pp_ms, (double)j.effective_prompt_tokens / std::max(j.pp_ms / 1000.0, 1e-9));
-                std::fflush(stdout);
-                if (j.max_new == 0) { finish_job(prefill_slot, "length", false); continue; }
-                if (j.temp > 0.0f) j.next_id = sample_logits(logits, j.temp, j.top_p, j.min_p, j.top_k, j.rng);
-                j.tg0 = std::chrono::steady_clock::now();
-                std::printf("T %lld %d\n", (long long)j.rid, j.next_id);
-                std::fflush(stdout);
-                j.gen_cnt = 1;
-                strata::core::slot_hold_emitted(j.hold_state, j.next_id);
-                if (j.next_id == TekkenTokenizer::ID_EOS) finish_job(prefill_slot, "stop", false);
-                else if (strata::core::slot_hold_reached(j.hold_state, j.gen_cnt, j.max_new)) finish_job(prefill_slot, "hold", false);
-                else if (j.gen_cnt >= j.max_new) finish_job(prefill_slot, "length", false);
-                else j.state = JobState::DECODE;
-                continue;
-            }
+            const bool is_mm = !j.mm_ops.empty();
+            const std::vector<int>& seq = is_mm ? j.expanded_ids : j.ids;
+            const bool use_cache = prompt_cache && j.req_cache_prompt;
 
             if (!j.prefill_init) {
                 j.prefill_init = true;
-                const bool use_cache = prompt_cache && j.req_cache_prompt;
                 if (use_cache) {
-                    j.reused = eng.reuse_prefix(j.ids.data(), (int)j.ids.size(), err);
+                    j.reused = eng.reuse_prefix(seq.data(), (int)seq.size(), err);
                     if (j.reused < 0) { emit_err(j.rid, err); jobs[(size_t)prefill_slot] = SlotJob{}; continue; }
                 } else {
                     eng.reset_state();
                     j.reused = 0;
                 }
                 j.prefill_done = j.reused;
+                j.split_pos = use_cache
+                    ? nc_prefix_split_pos(seq.data(), (int)seq.size(), j.reused,
+                                          TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END)
+                    : 0;
                 if (j.reused > 0) {
-                    std::printf("PP %lld %d %zu 0.00 0.00 %d\n", (long long)j.rid, j.reused, j.ids.size(), j.reused);
+                    std::printf("PP %lld %d %zu 0.00 0.00 %d\n", (long long)j.rid, j.reused, seq.size(), j.reused);
                     std::fflush(stdout);
                 }
             }
 
-            const int rem = (int)j.ids.size() - j.prefill_done;
+            const int total_len = (int)seq.size();
+            const int rem = total_len - j.prefill_done;
             const int chunk_cap = (!decode_slots.empty() && batch_mode) ? std::min(512, eng.max_chunk()) : eng.max_chunk();
-            const int c = std::min(rem, std::max(1, chunk_cap));
-            const bool is_last = (j.prefill_done + c == (int)j.ids.size());
+            int c = std::min(rem, std::max(1, chunk_cap));
+            bool chunk_is_img = false;
+            int chunk_img_idx = -1;
+            int chunk_img_off = 0;
+            if (is_mm) {
+                for (const auto& op : j.mm_ops) {
+                    const int op_end = op.exp_start + op.len;
+                    if (j.prefill_done >= op.exp_start && j.prefill_done < op_end) {
+                        c = std::min(c, op_end - j.prefill_done);
+                        chunk_is_img = op.is_img;
+                        chunk_img_idx = op.img_idx;
+                        chunk_img_off = j.prefill_done - op.exp_start;
+                        break;
+                    }
+                }
+            }
+            if (j.split_pos > j.prefill_done && j.prefill_done + c > j.split_pos) {
+                c = j.split_pos - j.prefill_done;
+            }
+            const bool is_last = (j.prefill_done + c == total_len);
             const bool want_sample = is_last && (j.max_new > 0) && (j.temp > 0.0f);
             const bool want_greedy = is_last && (j.max_new > 0) && (j.temp <= 0.0f);
             auto t0 = std::chrono::steady_clock::now();
             const uint64_t eh0 = eng.stats().vram_expert_hits + eng.stats().peer_expert_hits;
             const uint64_t el0 = eng.stats().total_expert_lookups;
             bool ok_pp = false;
-            if (want_sample) {
-                ok_pp = eng.forward_and_sample(j.ids.data() + j.prefill_done, c, j.temp, j.top_p, j.min_p, j.top_k, j.rng(), &j.next_id, err);
+            if (chunk_is_img) {
+                std::vector<float> lg;
+                const uint16_t* ep = j.enc_imgs[(size_t)chunk_img_idx].bf16.data() + (size_t)chunk_img_off * (size_t)cfg.dim;
+                ok_pp = eng.forward_embeddings_bf16(ep, c, want_sample, want_sample ? &lg : nullptr,
+                                                    want_greedy ? &j.next_id : nullptr, err,
+                                                    seq.data() + j.prefill_done);
+                if (ok_pp && want_sample) {
+                    j.next_id = sample_logits(lg, j.temp, j.top_p, j.min_p, j.top_k, j.rng);
+                }
+            } else if (want_sample) {
+                ok_pp = eng.forward_and_sample(seq.data() + j.prefill_done, c, j.temp, j.top_p, j.min_p, j.top_k, j.rng(), &j.next_id, err);
             } else {
-                ok_pp = eng.forward_tokens(j.ids.data() + j.prefill_done, c, false, nullptr, want_greedy ? &j.next_id : nullptr, err);
+                ok_pp = eng.forward_tokens(seq.data() + j.prefill_done, c, false, nullptr, want_greedy ? &j.next_id : nullptr, err);
             }
             if (!ok_pp) { emit_err(j.rid, err); jobs[(size_t)prefill_slot] = SlotJob{}; continue; }
             j.exp_hits += (eng.stats().vram_expert_hits + eng.stats().peer_expert_hits) - eh0;
@@ -640,13 +885,22 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
             j.prefill_done += c;
             const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             j.pp_ms += dt_ms;
-            std::printf("PP %lld %d %zu %.2f %.2f %d\n", (long long)j.rid, j.prefill_done, j.ids.size(),
+            if (use_cache && j.split_pos > 0 && j.prefill_done == j.split_pos && eng.cur_pos() >= 16) {
+                eng.save_prefix_checkpoint();
+            }
+            std::printf("PP %lld %d %zu %.2f %.2f %d\n", (long long)j.rid, j.prefill_done, seq.size(),
                         j.pp_ms, (double)(j.prefill_done - j.reused) / std::max(j.pp_ms / 1000.0, 1e-9), j.reused);
             std::fflush(stdout);
 
             if (is_last) {
+                // Save end-of-prefill checkpoint BEFORE [THINK]...[/THINK] generation so Turn 2 reuses 99%+ of KV
+                // even when clients strip reasoning blocks from conversation history.
+                if (use_cache && eng.cur_pos() >= 16) eng.save_prefix_checkpoint();
+                // Release host-side image embeddings once prefill completes.
+                j.enc_imgs.clear();
+                j.enc_imgs.shrink_to_fit();
                 if (j.max_new == 0) {
-                    finish_job(prefill_slot, "length", true);
+                    finish_job(prefill_slot, "length", false);
                 } else {
                     j.tg0 = std::chrono::steady_clock::now();
                     std::printf("T %lld %d\n", (long long)j.rid, j.next_id);
@@ -770,6 +1024,15 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
         }
     }
 
+    if (async_cpu_vision) {
+        {
+            std::lock_guard<std::mutex> lk(vq.mu);
+            vq.stop = true;
+            vq.pending.clear();
+        }
+        vq.cv.notify_all();
+        if (vision_thread.joinable()) vision_thread.join();
+    }
     if (stdin_thread.joinable()) stdin_thread.join();
     return 0;
 }
@@ -1095,6 +1358,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) {
                 struct EncodedImg {
                     std::vector<uint16_t> bf16;
                     int tokens = 0;
+                    uint64_t hash = 0;
                 };
                 std::vector<EncodedImg> enc_imgs(image_paths.size());
                 size_t img_total_tokens = 0;
@@ -1105,7 +1369,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) {
                         stopped_prefill = true;
                         break;
                     }
-                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
+                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err, &enc_imgs[k].hash)) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         img_encode_err = true;
@@ -1131,102 +1395,116 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) {
                     continue;
                 }
 
-                const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
-                if (use_cache && first_img_pos > 0) {
-                    const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
-                    reused = eng.reuse_prefix(ids.data(), reuse_lim, err);
-                    if (reused < 0) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        continue;
+                // Build content-hashed expanded token stream so follow-up multimodal turns reuse cached KV across images.
+                struct PrefillOp {
+                    bool is_image = false;
+                    int exp_start = 0;
+                    int len = 0;
+                    int img_idx = -1;
+                };
+                std::vector<int> expanded_ids;
+                expanded_ids.reserve(effective_prompt_tokens);
+                std::vector<PrefillOp> ops;
+                auto push_text = [&](int src_off, int len) {
+                    if (len <= 0) return;
+                    const int es = (int)expanded_ids.size();
+                    for (int i = 0; i < len; ++i) expanded_ids.push_back(ids[(size_t)(src_off + i)]);
+                    if (!ops.empty() && !ops.back().is_image) ops.back().len += len;
+                    else ops.push_back({false, es, len, -1});
+                };
+                auto push_img = [&](int k) {
+                    const int ntok = enc_imgs[(size_t)k].tokens;
+                    const uint64_t h = enc_imgs[(size_t)k].hash;
+                    if (ntok > 0) {
+                        const int es = (int)expanded_ids.size();
+                        for (int t = 0; t < ntok; ++t) expanded_ids.push_back(nc_image_token_sentinel(h, t));
+                        ops.push_back({true, es, ntok, k});
                     }
-                    if (reused > first_img_pos) {
-                        eng.reset_state();
-                        reused = 0;
+                    const int es_end = (int)expanded_ids.size();
+                    expanded_ids.push_back(TekkenTokenizer::ID_IMG_END);
+                    if (!ops.empty() && !ops.back().is_image) ops.back().len += 1;
+                    else ops.push_back({false, es_end, 1, -1});
+                };
+                if (replace_placeholders) {
+                    int cur = 0;
+                    for (size_t k = 0; k < image_paths.size(); ++k) {
+                        if (img_pos[k] > cur) push_text(cur, img_pos[k] - cur);
+                        push_img((int)k);
+                        cur = img_pos[k] + 1;
                     }
+                    if (cur < (int)ids.size()) push_text(cur, (int)ids.size() - cur);
                 } else {
-                    eng.reset_state();
-                    reused = 0;
+                    if (fallback_pos > 0) push_text(0, fallback_pos);
+                    for (size_t k = 0; k < image_paths.size(); ++k) push_img((int)k);
+                    if (fallback_pos < (int)ids.size()) push_text(fallback_pos, (int)ids.size() - fallback_pos);
+                }
+
+                if (use_cache) reused = eng.reuse_prefix(expanded_ids.data(), (int)expanded_ids.size(), err);
+                else eng.reset_state();
+                if (reused < 0) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
                 }
                 if (reused > 0) {
                     std::printf("RESUME %d\n", reused);
                     std::fflush(stdout);
                 }
-
-                static const int kImgEndTok = TekkenTokenizer::ID_IMG_END;
-                struct PrefillOp {
-                    bool is_image = false;
-                    const int* ids_ptr = nullptr;
-                    const uint16_t* emb_ptr = nullptr;
-                    int len = 0;
-                };
-                std::vector<PrefillOp> ops;
-                int cur = reused;
-                if (replace_placeholders) {
-                    for (size_t k = 0; k < image_paths.size(); ++k) {
-                        if (img_pos[k] > cur) {
-                            ops.push_back({false, ids.data() + cur, nullptr, img_pos[k] - cur});
-                        }
-                        if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
-                        }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
-                        cur = img_pos[k] + 1;
-                    }
-                    if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
-                    }
-                } else {
-                    if (fallback_pos > cur) {
-                        ops.push_back({false, ids.data() + cur, nullptr, fallback_pos - cur});
-                    }
-                    for (size_t k = 0; k < image_paths.size(); ++k) {
-                        if (enc_imgs[k].tokens > 0) {
-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
-                        }
-                        ops.push_back({false, &kImgEndTok, nullptr, 1});
-                    }
-                    cur = fallback_pos;
-                    if (cur < (int)ids.size()) {
-                        ops.push_back({false, ids.data() + cur, nullptr, (int)ids.size() - cur});
-                    }
-                }
+                const int mm_split_pos = use_cache ? nc_prefix_split_pos(
+                    expanded_ids.data(), (int)expanded_ids.size(), reused,
+                    TekkenTokenizer::ID_EOS, TekkenTokenizer::ID_INST_END) : 0;
 
                 eng.reset_stats();
                 int forwarded = 0;
-                for (size_t oi = 0; oi < ops.size(); ++oi) {
-                    const auto& op = ops[oi];
-                    int op_off = 0;
-                    while (op_off < op.len) {
-                        if (is_stopped()) {
-                            stopped_prefill = true;
-                            break;
-                        }
-                        const int chunk = std::min(op.len - op_off, step_chunk);
-                        const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
-                        const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
-                        int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                        bool fwd_ok = op.is_image
-                            ? eng.forward_embeddings_bf16(op.emb_ptr + (size_t)op_off * (size_t)cfg.dim,
-                                                          chunk, want_logits,
-                                                          want_logits ? &logits : nullptr, greedy_ptr, err)
-                            : eng.forward_tokens(op.ids_ptr + op_off, chunk, want_logits,
-                                                 want_logits ? &logits : nullptr, greedy_ptr, err);
-                        if (!fwd_ok) {
-                            std::printf("ERR %s\n", err.c_str());
-                            std::fflush(stdout);
-                            prefill_err = true;
-                            break;
-                        }
-                        op_off += chunk;
-                        forwarded += chunk;
-                        const double cur_pp_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t0).count();
-                        const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)forwarded * 1000.0 / cur_pp_ms) : 0.0;
-                        std::printf("PP %d %zu %.2f %.2f\n", reused + forwarded, effective_prompt_tokens, cur_pp_ms, pp_tps);
-                        std::fflush(stdout);
+                int cur_exp = reused;
+                const int total_exp = (int)expanded_ids.size();
+                while (cur_exp < total_exp) {
+                    if (is_stopped()) {
+                        stopped_prefill = true;
+                        break;
                     }
-                    if (prefill_err || stopped_prefill) break;
+                    int chunk = std::min(total_exp - cur_exp, step_chunk);
+                    bool is_img_chunk = false;
+                    int img_k = -1, img_off = 0;
+                    for (const auto& op : ops) {
+                        const int op_end = op.exp_start + op.len;
+                        if (cur_exp >= op.exp_start && cur_exp < op_end) {
+                            chunk = std::min(chunk, op_end - cur_exp);
+                            is_img_chunk = op.is_image;
+                            img_k = op.img_idx;
+                            img_off = cur_exp - op.exp_start;
+                            break;
+                        }
+                    }
+                    if (mm_split_pos > cur_exp && cur_exp + chunk > mm_split_pos) {
+                        chunk = mm_split_pos - cur_exp;
+                    }
+                    const bool is_last = (cur_exp + chunk == total_exp);
+                    const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
+                    int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
+                    bool fwd_ok = is_img_chunk
+                        ? eng.forward_embeddings_bf16(enc_imgs[(size_t)img_k].bf16.data() + (size_t)img_off * (size_t)cfg.dim,
+                                                      chunk, want_logits,
+                                                      want_logits ? &logits : nullptr, greedy_ptr, err,
+                                                      expanded_ids.data() + cur_exp)
+                        : eng.forward_tokens(expanded_ids.data() + cur_exp, chunk, want_logits,
+                                             want_logits ? &logits : nullptr, greedy_ptr, err);
+                    if (!fwd_ok) {
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        prefill_err = true;
+                        break;
+                    }
+                    cur_exp += chunk;
+                    forwarded += chunk;
+                    if (mm_split_pos > 0 && cur_exp == mm_split_pos && eng.cur_pos() >= 16) {
+                        eng.save_prefix_checkpoint();
+                    }
+                    const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)forwarded * 1000.0 / cur_pp_ms) : 0.0;
+                    std::printf("PP %d %zu %.2f %.2f\n", cur_exp, effective_prompt_tokens, cur_pp_ms, pp_tps);
+                    std::fflush(stdout);
                 }
                 if (prefill_err) continue;
                 pp_ms = std::chrono::duration<double, std::milli>(
@@ -1287,7 +1565,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) {
                     std::chrono::steady_clock::now() - t0).count();
             }
 
-            if (use_cache && !stopped_prefill && image_paths.empty() && eng.cur_pos() >= 16) {
+            if (use_cache && !stopped_prefill && eng.cur_pos() >= 16) {
                 eng.save_prefix_checkpoint();
             }
             if (stopped_prefill) {
