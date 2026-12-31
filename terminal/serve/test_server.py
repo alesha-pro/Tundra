@@ -1139,7 +1139,7 @@ class TokenizeEndpoint(unittest.TestCase):
             body = {"messages": [{"role": "user", "content": parts}], "max_tokens": 2}
             status, counted = self.post("/tokenize", body)
             self.assertEqual(status, 200, counted)
-            self.assertEqual(counted["tokens"].count(marker), 5 + 8)
+            self.assertEqual(counted["tokens"].count(marker), 173 + 178)        # both are under min_pixels, so enlarged
             self.assertFalse(engine.last_prompt)
             self.assertFalse(list(Path(tmp).iterdir()))
             status, answer = self.post("/v1/chat/completions", body)
