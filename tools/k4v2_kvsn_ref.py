@@ -26,11 +26,12 @@ def f32_to_f16_bits(x: float) -> int:
     """Convert float to IEEE 754 binary16 bit pattern (uint16)."""
     if math.isnan(x):
         return 0x7E00
-    if x > 65504.0:
-        return 0x7C00
-    if x < -65504.0:
-        return 0xFC00
-    return struct.unpack("<H", struct.pack("<e", x))[0]
+    if math.isinf(x):
+        return 0x7C00 if x > 0.0 else 0xFC00
+    try:
+        return struct.unpack("<H", struct.pack("<e", x))[0]
+    except OverflowError:
+        return 0x7C00 if x > 0.0 else 0xFC00
 
 
 def f16_bits_to_f32(bits: int) -> float:
@@ -141,8 +142,13 @@ def round_trip_error(orig: Sequence[float], recon: Sequence[float]) -> dict[str,
         dot += fa * fb
         na += fa * fa
         nb += fb * fb
-    denom = math.sqrt(na) * math.sqrt(nb)
-    return {"max_abs": max_abs, "rmse": math.sqrt(sq_err / len(orig)), "cosine_sim": (dot / denom) if denom > 0.0 else 1.0}
+    if na == 0.0 and nb == 0.0:
+        cosine_sim = 1.0
+    elif na == 0.0 or nb == 0.0:
+        cosine_sim = 0.0
+    else:
+        cosine_sim = dot / (math.sqrt(na) * math.sqrt(nb))
+    return {"max_abs": max_abs, "rmse": math.sqrt(sq_err / len(orig)), "cosine_sim": cosine_sim}
 
 
 @dataclass(frozen=True)

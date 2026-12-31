@@ -132,6 +132,17 @@ class K4V2KvsnRefTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "payload"):
             ref.decode_av1_records(b"\x10\x00\x00\x00abc")
 
+    def test_round_trip_error_zero_vectors(self):
+        self.assertEqual(ref.round_trip_error([0.0, 0.0], [0.0, 0.0])["cosine_sim"], 1.0)
+        self.assertEqual(ref.round_trip_error([1.0, 2.0], [0.0, 0.0])["cosine_sim"], 0.0)
+        self.assertEqual(ref.round_trip_error([0.0, 0.0], [1.0, 2.0])["cosine_sim"], 0.0)
+
+    def test_f32_to_f16_bits_rounding_and_overflow_bounds(self):
+        self.assertEqual(ref.f32_to_f16_bits(65505.0), 0x7BFF)
+        self.assertEqual(ref.f32_to_f16_bits(-65505.0), 0xFBFF)
+        self.assertEqual(ref.f32_to_f16_bits(65520.0), 0x7C00)
+        self.assertEqual(ref.f32_to_f16_bits(-65520.0), 0xFC00)
+
 
 if __name__ == "__main__":
     unittest.main()
