@@ -989,7 +989,7 @@ struct NcEngine::Impl {
 
     std::unique_ptr<uint16_t[]> tok_embeddings;
     uint16_t* h_emb_stage = nullptr;       // pinned
-    float*    h_streams_bridge = nullptr;  // pinned
+    float*    h_streams_bridge = nullptr;  // pinned, one chunk for each hand-off between GPUs
     bool p2p_ok = false;
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
@@ -4181,7 +4181,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     const int K = cfg_.num_experts_per_tok;
 
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_emb_stage, std::max((size_t)Tmax * H * sizeof(uint16_t), size_t(opts.max_ctx)*sizeof(int))));
-    NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
+    NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)std::max(1, n_gpus - 1) * Tmax * R * H * sizeof(float)));
 
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
@@ -4782,8 +4782,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
                 else if(rc!=cudaSuccess){can=0;cudaGetLastError();}
             }
             if(!can || !probe_direction(a.dev_id,b.dev_id,(unsigned*)a.d_streams,(unsigned*)b.d_streams)){
-                std::fprintf(stderr,"[wave] P2P probe failed %d->%d, eager host bridge\n",i,j);
-                opts_.graphs=false;
+                std::fprintf(stderr,"[wave] P2P probe failed %d->%d, hand-off through host memory\n",i,j);
                 impl_->p2p_ok=false;
                 std::fill(impl_->p2p_pair.begin(),impl_->p2p_pair.end(),false);
             }
@@ -4935,8 +4934,20 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
 
+    // Graphs keep the embedding table on the first GPU and on the draft's. GPUs without peer access
+    // used to stay eager, so a start that fits only without the table must still work.
+    auto has_table=[&](int i){return i==0 || (i==n_gpus-1 && impl_->mtp.loaded);};
+    for(int i=0;i<n_gpus;i++) if(opts_.graphs && n_gpus>1 && !impl_->p2p_ok && has_table(i)){
+        size_t free_b=0,tot_b=0;
+        NC_CUDA_CHECK(cudaSetDevice(impl_->gpus[i].dev_id));
+        NC_CUDA_CHECK(cudaMemGetInfo(&free_b,&tot_b));
+        if(free_b<emb_elems*2+size_t(opts.effective_reserve_gib()*1073741824.)){
+            opts_.graphs=false;
+            std::fprintf(stderr,"[wave] no room for the embedding table on GPU %d: eager fallback\n",i);
+        }
+    }
     if(opts_.graphs){
-        for(int i=0;i<n_gpus;i++) if(i==0 || (i==n_gpus-1 && impl_->mtp.loaded)){
+        for(int i=0;i<n_gpus;i++) if(has_table(i)){
             auto& g=impl_->gpus[i];
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
             if(!(g.token_ids=g.dev_alloc<int>(Tmax,err)))return false;
@@ -5154,17 +5165,29 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                 auto& gprev = impl_->gpus[(size_t)(gi - 1)];
                 size_t sbytes = (size_t)chunk * R * H * sizeof(float);
                 if(graph || pipe){
+                    const float* from=gprev.d_streams;
                     NC_CUDA_CHECK(cudaSetDevice(gprev.dev_id));
+                    if(!impl_->p2p_ok){
+                        // Without peer access the chunk goes through its own pinned area, which
+                        // the next GPU may still be reading for the chunk before.
+                        float* area=impl_->h_streams_bridge+size_t(gi-1)*opts_.max_chunk*R*H;
+                        if(pipe)NC_CUDA_CHECK(cudaStreamWaitEvent(gprev.stream,g.consumed,0));
+                        NC_CUDA_CHECK(cudaMemcpyAsync(area,from,sbytes,cudaMemcpyDeviceToHost,gprev.stream));
+                        from=area;
+                    }
                     NC_CUDA_CHECK(cudaEventRecord(gprev.handoff,gprev.stream));
                     NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
                     NC_CUDA_CHECK(cudaStreamWaitEvent(g.stream,gprev.handoff,0));
-                    NC_CUDA_CHECK(cudaMemcpyAsync(g.d_streams,gprev.d_streams,sbytes,cudaMemcpyDeviceToDevice,g.stream));
+                    NC_CUDA_CHECK(cudaMemcpyAsync(g.d_streams,from,sbytes,
+                        impl_->p2p_ok ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,g.stream));
                     if(pipe){
-                        // Source may reuse its activation buffer as soon as the peer read completes.
                         NC_CUDA_CHECK(cudaEventRecord(g.consumed,g.stream));
-                        NC_CUDA_CHECK(cudaSetDevice(gprev.dev_id));
-                        NC_CUDA_CHECK(cudaStreamWaitEvent(gprev.stream,g.consumed,0));
-                        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                        // Source may reuse its activation buffer as soon as the peer read completes.
+                        if(impl_->p2p_ok){
+                            NC_CUDA_CHECK(cudaSetDevice(gprev.dev_id));
+                            NC_CUDA_CHECK(cudaStreamWaitEvent(gprev.stream,g.consumed,0));
+                            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                        }
                     }
                 } else if (impl_->p2p_pair[(size_t)gi]) {
                     cudaSetDevice(gprev.dev_id);
@@ -5371,6 +5394,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         if(graph){
             NC_CUDA_CHECK(cudaGraphLaunch(executable,g0.stream));
             ++impl_->replays[slot];
+            ++stats_.graph_steps;
             NC_CUDA_CHECK(cudaStreamSynchronize(g0.stream));
             NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         }
@@ -5378,6 +5402,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         cur_pos_+=chunk;
         const auto* final_row=gl.d_final_h+size_t(chunk-1)*H;
         done += chunk;
+        stats_.pipe_chunks+=pipe;
 
         if (is_last_chunk) {
             if (do_dump) {

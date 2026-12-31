@@ -1318,12 +1318,71 @@ static bool test_tp_slice_and_mqa_non4() {
     return ok;
 }
 
+// Three cards with every expert resident. The recorded decode and the pipelined prompt must run
+// with or without direct access between the cards, and give what the plain engine gives. Without
+// direct access, a card with no room for the embedding table beside its reserve stays eager.
+static bool test_split_pipe(const char* model) {
+    NcEngineOpts o;
+    o.model_dir=model; o.gpu_ids={0,1,2};
+    o.max_ctx=8704; o.max_chunk=256; o.cpu_threads=1;
+    o.placement="split"; o.dense_quant="q6all"; o.split_fast=true;
+    o.stable=o.freeze_cache=o.load_mtp=true; o.tp_mx_q8=0;
+    o.resolve_freeze();
+    std::vector<float> reference;
+    std::vector<int> text;
+    double reserve=0;
+    int direct=0;
+    cudaDeviceCanAccessPeer(&direct,1,0);
+    for(int mode=0;mode<(direct?3:4);++mode){
+        o.graphs=mode>0; o.split_pipe=mode>1;
+        if(mode==3)o.vram_reserve_gib=reserve;
+        NcEngine eng;
+        std::string err;
+        if(!eng.load(o,err)){std::fprintf(stderr,"%s\n",err.c_str());return false;}
+        std::vector<float> logits,v;
+        std::vector<int> said;
+        for(int turn=0;turn<2;++turn){
+            std::vector<int> p(5*256+turn*33);
+            for(int i=0;i<int(p.size());++i)p[i]=1300+turn*500+i%389;
+            int id;
+            if(!eng.forward_tokens(p.data(),int(p.size()),true,&v,&id,err))return false;
+            logits.insert(logits.end(),v.begin(),v.end());
+            for(int k=0;k<8;++k){
+                std::vector<int> out;
+                if(!eng.step_mtp_greedy(id,3,out,err) || out.empty())return false;
+                said.insert(said.end(),out.begin(),out.end());
+                id=out.back();
+            }
+            if(!eng.forward_tokens(&id,1,true,&v,&id,err))return false;
+            logits.insert(logits.end(),v.begin(),v.end());
+        }
+        const auto& s=eng.stats();
+        std::printf("[PASS/CHECK] split mode=%d recorded steps=%llu pipelined chunks=%llu\n",
+            mode,(unsigned long long)s.graph_steps,(unsigned long long)s.pipe_chunks);
+        if(bool(s.graph_steps)!=(mode==1 || mode==2) || s.pipe_chunks!=(mode==2?11:0) ||
+           eng.placement().total_vram_experts!=eng.placement().total_moe_experts)return false;
+        if(!mode){
+            text=said;
+            size_t free_b=0,total_b=0;
+            cudaSetDevice(2);
+            if(cudaMemGetInfo(&free_b,&total_b)!=cudaSuccess)return false;
+            reserve=free_b/1073741824.-.75;     // the table takes 1.5
+        }else if(said!=text)return false;
+        if(mode==1)reference=logits;
+        else if(mode==2 && (logits.size()!=reference.size() ||
+                std::memcmp(logits.data(),reference.data(),logits.size()*sizeof(float))))return false;
+    }
+    return true;
+}
+
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
         return test_split_live(argv[2],argv[3]) ? 0 : 1;
     if(argc==4 && !std::strcmp(argv[1],"--split-refill"))
         return test_split_refill(argv[2],argv[3]) ? 0 : 1;
+    if(argc==3 && !std::strcmp(argv[1],"--split-pipe"))
+        return test_split_pipe(argv[2]) ? 0 : 1;
     bool ok = true;
     ok &= test_live_cache();
     ok &= test_cvec_project();

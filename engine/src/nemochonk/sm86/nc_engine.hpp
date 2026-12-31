@@ -187,6 +187,7 @@ struct NcStats {
     uint64_t mtp_steps = 0;
     uint64_t cpu_groups = 0, draft_misses = 0, draft_lookups = 0, draft_calls = 0;
     uint64_t widths[4] = {}, reload_bytes = 0;
+    uint64_t graph_steps = 0, pipe_chunks = 0;   // recorded steps, prompt chunks that overlapped
     double draft_ms = 0, verify_ms = 0, hot_ms = 0, wait_ms = 0, draft_wait_ms = 0;
     uint64_t four_windows = 0, four_misses = 0, four_groups = 0;
     double four_hot_ms = 0, four_verify_ms = 0;
