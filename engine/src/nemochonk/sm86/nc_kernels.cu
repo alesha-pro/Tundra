@@ -1611,33 +1611,33 @@ __global__ void k_dsa_indexer_scores(const __nv_bfloat16* __restrict__ q_idx,
     const int q_pos = pos_start + t;
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int j = blockIdx.x * 4 + wid;
-    if (j > q_pos) return;
 
-    const __nv_bfloat16* k_row = idx_k_cache + (int64_t)j * 128;
     const __nv_bfloat16* q_tok = q_idx + (int64_t)t * idx_heads * 128;
     const __nv_bfloat16* w_tok = w_idx + (int64_t)t * idx_heads;
 
-    float k0 = nc_bf16_to_f32_dev(k_row[lane]);
-    float k1 = nc_bf16_to_f32_dev(k_row[lane + 32]);
-    float k2 = nc_bf16_to_f32_dev(k_row[lane + 64]);
-    float k3 = nc_bf16_to_f32_dev(k_row[lane + 96]);
+    for (int j = blockIdx.x * 4 + wid; j <= q_pos; j += gridDim.x * 4) {
+        const __nv_bfloat16* k_row = idx_k_cache + (int64_t)j * 128;
+        float k0 = nc_bf16_to_f32_dev(k_row[lane]);
+        float k1 = nc_bf16_to_f32_dev(k_row[lane + 32]);
+        float k2 = nc_bf16_to_f32_dev(k_row[lane + 64]);
+        float k3 = nc_bf16_to_f32_dev(k_row[lane + 96]);
 
-    float total = 0.0f;
-    for (int h = 0; h < idx_heads; ++h) {
-        const __nv_bfloat16* qh = q_tok + h * 128;
-        float dot = nc_bf16_to_f32_dev(qh[lane])      * k0
-                  + nc_bf16_to_f32_dev(qh[lane + 32]) * k1
-                  + nc_bf16_to_f32_dev(qh[lane + 64]) * k2
-                  + nc_bf16_to_f32_dev(qh[lane + 96]) * k3;
-        dot = warp_reduce_sum(dot);
-        if (lane == 0) {
-            float wh = nc_bf16_to_f32_dev(w_tok[h]) * w_scale;
-            total = fmaf(wh, fmaxf(0.0f, dot), total);
+        float total = 0.0f;
+        for (int h = 0; h < idx_heads; ++h) {
+            const __nv_bfloat16* qh = q_tok + h * 128;
+            float dot = nc_bf16_to_f32_dev(qh[lane])      * k0
+                      + nc_bf16_to_f32_dev(qh[lane + 32]) * k1
+                      + nc_bf16_to_f32_dev(qh[lane + 64]) * k2
+                      + nc_bf16_to_f32_dev(qh[lane + 96]) * k3;
+            dot = warp_reduce_sum(dot);
+            if (lane == 0) {
+                float wh = nc_bf16_to_f32_dev(w_tok[h]) * w_scale;
+                total = fmaf(wh, fmaxf(0.0f, dot), total);
+            }
         }
-    }
-    if (lane == 0) {
-        scores[(int64_t)t * score_stride + j] = total;
+        if (lane == 0) {
+            scores[(int64_t)t * score_stride + j] = total;
+        }
     }
 }
 
@@ -1852,9 +1852,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     }
     int max_kv = live ? capacity : pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-    dim3 grid((max_kv + 3) / 4, T);
     if (idx_type == NcKvType::BF16)
-        k_dsa_indexer_scores<<<grid, 128, 0, stream>>>(
+        k_dsa_indexer_scores<<<nc_kv::score_grid(max_kv, T, live), 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale, live);
     else
         nc_kv::score(idx_type, q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T,

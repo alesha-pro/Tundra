@@ -338,8 +338,39 @@ static bool test_dsa_ordered() {
             ok=ref.size()==K && std::equal(ref.begin(),ref.end(),result.begin()+t*K);
         }
     }
-    cudaFree(dq);cudaFree(dw);cudaFree(dk);cudaFree(scores);cudaFree(ids);cudaFree(live);
     std::printf("[PASS/CHECK] Stable DSA ties and live cutoffs exact=%d\n",int(ok));
+    // A recorded step bounds its grid and loops over the live keys. The scores must
+    // keep the bits of a call that is given the position, and stop at the live key.
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd(0.f,1.f);
+    for(auto* v:{&q,&w,&key})for(auto& x:*v)x=f32_to_bf16(nd(rng));
+    std::vector<uint32_t> got(rows*N),want(rows*N);
+    std::vector<int> want_ids(rows*K);
+    ok=ok && cudaMemcpy(dq,q.data(),2*q.size(),cudaMemcpyHostToDevice)==cudaSuccess &&
+       cudaMemcpy(dw,w.data(),2*w.size(),cudaMemcpyHostToDevice)==cudaSuccess &&
+       cudaMemcpy(dk,key.data(),2*key.size(),cudaMemcpyHostToDevice)==cudaSuccess;
+    for(int pos:{2046,8190,16383}){
+        if(!ok)break;
+        ok=cudaMemcpy(live,&pos,4,cudaMemcpyHostToDevice)==cudaSuccess &&
+           cudaMemset(scores,0xff,4*rows*N)==cudaSuccess;
+        if(!ok)break;
+        nc_dsa_indexer_topk(dq,dw,dk,scores,ids,0,rows,heads,D,K,0,live,N,true);
+        ok=cudaGetLastError()==cudaSuccess &&
+           cudaMemcpy(got.data(),scores,4*rows*N,cudaMemcpyDeviceToHost)==cudaSuccess &&
+           cudaMemcpy(result.data(),ids,4*rows*K,cudaMemcpyDeviceToHost)==cudaSuccess;
+        if(!ok)break;
+        nc_dsa_indexer_topk(dq,dw,dk,scores,ids,pos,rows,heads,D,K,0,nullptr,0,true);
+        ok=cudaGetLastError()==cudaSuccess &&
+           cudaMemcpy(want.data(),scores,4*rows*(pos+rows),cudaMemcpyDeviceToHost)==cudaSuccess &&
+           cudaMemcpy(want_ids.data(),ids,4*rows*K,cudaMemcpyDeviceToHost)==cudaSuccess && result==want_ids;
+        for(int t=0;t<rows && ok;t++){
+            auto row=got.begin()+t*N;
+            ok=std::equal(row,row+pos+t+1,want.begin()+t*(pos+rows)) &&
+               std::all_of(row+pos+t+1,row+N,[](uint32_t x){return x==~0u;});
+        }
+    }
+    cudaFree(dq);cudaFree(dw);cudaFree(dk);cudaFree(scores);cudaFree(ids);cudaFree(live);
+    std::printf("[PASS/CHECK] Recorded DSA scores keep their bits exact=%d\n",int(ok));
     return ok;
 }
 

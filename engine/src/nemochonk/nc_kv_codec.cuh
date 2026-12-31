@@ -92,32 +92,41 @@ __device__ __forceinline__ float load(const void* buf, size_t i) {
     return d * (nibble - 8);
 }
 
+// Blocks for the index scores of T rows, a warp for each key. A graph replays the grid it was
+// captured with, so a recorded step would launch a block for every four keys of --ctx, not of the
+// conversation. It takes 2048 blocks a row at most, as many as 8192 keys need, and each one walks
+// its share of the live keys.
+inline dim3 score_grid(int keys, int T, bool recorded) {
+    const int blocks = (keys + 3) / 4;
+    return dim3(recorded && blocks > 2048 ? 2048 : blocks, T);
+}
+
 // Keep the original BF16 scorers (including portable WMMA) unchanged.
 // For packed rows a warp reads a key once and reuses it across index heads.
 template<NcKvType F>
 static __global__ void score_kernel(const B* q, const B* w, const void* keys, float* scores,
                                     int pos, int stride, int heads, float scale, const int* live) {
-    const int t = blockIdx.y, j = blockIdx.x * 4 + threadIdx.x / 32;
-    if (j > (live ? *live : pos) + t) return;
-    const int lane = threadIdx.x & 31;
-    const size_t base = size_t(j) * 128 + lane;
-    const float k0 = load<F>(keys, base), k1 = load<F>(keys, base + 32);
-    const float k2 = load<F>(keys, base + 64), k3 = load<F>(keys, base + 96);
-    float total = 0;
-    for (int h = 0; h < heads; ++h) {
-        const B* a = q + (t * heads + h) * 128 + lane;
-        float dot = __bfloat162float(a[0]) * k0 + __bfloat162float(a[32]) * k1
-                  + __bfloat162float(a[64]) * k2 + __bfloat162float(a[96]) * k3;
-        #pragma unroll
-        for (int i = 16; i; i >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, i);
-        if (!lane) total = fmaf(__bfloat162float(w[t * heads + h]) * scale, fmaxf(dot, 0.f), total);
+    const int t = blockIdx.y, lane = threadIdx.x & 31, last = (live ? *live : pos) + t;
+    for (int j = blockIdx.x * 4 + threadIdx.x / 32; j <= last; j += gridDim.x * 4) {
+        const size_t base = size_t(j) * 128 + lane;
+        const float k0 = load<F>(keys, base), k1 = load<F>(keys, base + 32);
+        const float k2 = load<F>(keys, base + 64), k3 = load<F>(keys, base + 96);
+        float total = 0;
+        for (int h = 0; h < heads; ++h) {
+            const B* a = q + (t * heads + h) * 128 + lane;
+            float dot = __bfloat162float(a[0]) * k0 + __bfloat162float(a[32]) * k1
+                      + __bfloat162float(a[64]) * k2 + __bfloat162float(a[96]) * k3;
+            #pragma unroll
+            for (int i = 16; i; i >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, i);
+            if (!lane) total = fmaf(__bfloat162float(w[t * heads + h]) * scale, fmaxf(dot, 0.f), total);
+        }
+        if (!lane) scores[size_t(t) * stride + j] = total;
     }
-    if (!lane) scores[size_t(t) * stride + j] = total;
 }
 
 inline void score(NcKvType fmt, const B* q, const B* w, const void* keys, float* scores, int pos,
                   int T, int stride, int heads, float scale, cudaStream_t stream, const int* live = nullptr) {
-    const dim3 grid((stride + 3) / 4, T);
+    const dim3 grid = score_grid(stride, T, live);
     if (fmt == NcKvType::FP8)
         score_kernel<NcKvType::FP8><<<grid,128,0,stream>>>(q,w,keys,scores,pos,stride,heads,scale,live);
     else if (fmt == NcKvType::Q8_0)

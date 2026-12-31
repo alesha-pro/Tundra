@@ -121,6 +121,35 @@ template<NcKvType fmt> void packed() {
     cuda_check(cudaStreamDestroy(s));
     std::printf("PASS %s load8, finite scales, causal prefill, sparse live-position graph replay\n", nc_kv_type_name(fmt));
 }
+// A recorded step replays the grid it was captured with, so the grid must not grow with
+// --ctx. Its blocks walk the live keys: the scores keep the bits of a call that knows the
+// position, and nothing past the live key is written.
+template<NcKvType fmt> void recorded_scores() {
+    check(nc_kv::score_grid(8192, 4, true).x == 2048 && nc_kv::score_grid(262144, 4, true).x == 2048, "recorded grid is bounded");
+    check(nc_kv::score_grid(4099, 4, true).x == 1025 && nc_kv::score_grid(262144, 4, false).x == 65536, "other grids cover the keys");
+    constexpr int d = 128, h = 4, rows = 3, cap = 16387;
+    Buffer<B> raw(cap * d), q(rows * h * d), w(rows * h), keys(cap * nc_kv_row_bytes(d, fmt) / 2);
+    Buffer<float> got(rows * cap), want(rows * cap);
+    Buffer<int> live(1);
+    for (int i = 0; i < cap * d; ++i) raw.p[i] = B(3.f * std::sin(i * .7f + i / 911));
+    for (int i = 0; i < rows * h * d; ++i) q.p[i] = B(std::cos(i * .37f));
+    for (int i = 0; i < rows * h; ++i) w.p[i] = B(.5f + i % 5);
+    nc_kv::append(fmt, raw.p, nullptr, keys.p, nullptr, 0, cap, d, nullptr);
+    for (int pos : {2046, 8190, 16383}) {
+        cuda_check(cudaDeviceSynchronize());
+        *live.p = pos;
+        std::memset(got.p, 0xff, rows * cap * sizeof(float));
+        nc_kv::score(fmt, q.p, w.p, keys.p, got.p, 0, rows, cap, h, .04f, nullptr, live.p);
+        nc_kv::score(fmt, q.p, w.p, keys.p, want.p, pos, rows, pos + rows, h, .04f, nullptr);
+        cuda_check(cudaDeviceSynchronize());
+        for (int t = 0; t < rows; ++t) {
+            const int n = pos + t + 1;
+            check(!std::memcmp(got.p + t * cap, want.p + t * (pos + rows), n * sizeof(float)), "recorded scores keep their bits");
+            for (int j = n; j < cap; ++j) check(std::isnan(got.p[t * cap + j]), "recorded scores stop at the live key");
+        }
+    }
+    std::printf("PASS %s recorded scores\n", nc_kv_type_name(fmt));
+}
 } // namespace
 int main() {
     int n = 0;
@@ -131,4 +160,7 @@ int main() {
     packed<NcKvType::FP8>();
     packed<NcKvType::Q8_0>();
     packed<NcKvType::Q4_0>();
+    recorded_scores<NcKvType::FP8>();
+    recorded_scores<NcKvType::Q8_0>();
+    recorded_scores<NcKvType::Q4_0>();
 }
