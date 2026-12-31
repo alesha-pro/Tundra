@@ -1349,7 +1349,7 @@ struct NcEngine::Tp2 {
 
     bool step_mtp_impl(NcEngine& root, int last_token, int depth, const NcSamplingParams* sp,
                        std::mt19937_64* rng, std::vector<int>& out_tokens, std::string& err,
-                       int max_drafts, tundra::core::ReasoningGate* cvec_gate) {
+                       int max_drafts, tundra::core::ReasoningGate* cvec_gate, int stop_token = -1) {
         out_tokens.clear();
         const int draft_cap = (max_drafts >= 0) ? std::min(5, max_drafts) : 5;
         const int hard_cap = std::min(draft_cap, std::max(0, root.opts_.max_ctx - root.cur_pos_ - 1));
@@ -1512,13 +1512,15 @@ struct NcEngine::Tp2 {
             for (int d = 0; d < (int)draft_ids.size(); ++d) {
                 if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
                     out_tokens.push_back(draft_ids[(size_t)d]);
+                    if (stop_token >= 0 && draft_ids[(size_t)d] == stop_token) break;
                     accepted++;
                 } else {
                     out_tokens.push_back(target_ids[(size_t)d]);
                     break;
                 }
             }
-            if (accepted == (int)draft_ids.size()) {
+            if (accepted == (int)draft_ids.size() &&
+                (out_tokens.empty() || stop_token < 0 || out_tokens.back() != stop_token)) {
                 out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
             }
         } else {
@@ -1539,7 +1541,7 @@ struct NcEngine::Tp2 {
                 }, copy_err)) return nullptr;
                 return row.data();
             };
-            accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+            accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens, stop_token);
             if (accepted < 0) {
                 err = "TP2 MTP speculative sampling: logits copy failed: " + copy_err;
                 return false;
@@ -2108,13 +2110,13 @@ struct NcEngine::Tp2 {
                 const uint64_t drf0 = root.stats_.mtp_drafted;
                 if (items[b].temp <= 0.0f) {
                     if (!step_mtp_impl(root, items[b].last_token, root.opts_.mtp_depth, nullptr, nullptr,
-                                       out_tokens_per_item[b], err, items[b].max_drafts, nullptr)) return false;
+                                       out_tokens_per_item[b], err, items[b].max_drafts, nullptr, items[b].stop_token)) return false;
                 } else {
                     NcSamplingParams sp{items[b].temp, items[b].top_p, items[b].min_p, items[b].top_k};
                     std::mt19937_64 fallback_rng(42);
                     std::mt19937_64* rptr = items[b].rng ? items[b].rng : &fallback_rng;
                     if (!step_mtp_impl(root, items[b].last_token, root.opts_.mtp_depth, &sp, rptr,
-                                       out_tokens_per_item[b], err, items[b].max_drafts, nullptr)) return false;
+                                       out_tokens_per_item[b], err, items[b].max_drafts, nullptr, items[b].stop_token)) return false;
                 }
                 if (items[b].out_accepted) *items[b].out_accepted = (int)(root.stats_.mtp_accepted - acc0);
                 if (items[b].out_drafted)  *items[b].out_drafted  = (int)(root.stats_.mtp_drafted - drf0);
@@ -2288,18 +2290,23 @@ struct NcEngine::Tp2 {
         for (int b = 0; b < n_items; ++b) {
             const int K = (int)draft_ids[b].size();
             const int off = off_arr[b];
+            const int stop_tok = items[b].stop_token;
             if (items[b].temp <= 0.0f) {
                 int acc = 0;
                 for (int d = 0; d < K; ++d) {
                     if (target_ids[(size_t)(off + d)] == draft_ids[b][(size_t)d]) {
                         out_tokens_per_item[b].push_back(draft_ids[b][(size_t)d]);
+                        if (stop_tok >= 0 && draft_ids[b][(size_t)d] == stop_tok) break;
                         acc++;
                     } else {
                         out_tokens_per_item[b].push_back(target_ids[(size_t)(off + d)]);
                         break;
                     }
                 }
-                if (acc == K) out_tokens_per_item[b].push_back(target_ids[(size_t)(off + K)]);
+                if (acc == K &&
+                    (out_tokens_per_item[b].empty() || stop_tok < 0 || out_tokens_per_item[b].back() != stop_tok)) {
+                    out_tokens_per_item[b].push_back(target_ids[(size_t)(off + K)]);
+                }
                 accepted[b] = acc;
             } else {
                 row.resize((size_t)V);
@@ -2320,7 +2327,7 @@ struct NcEngine::Tp2 {
                 NcSamplingParams sp{items[b].temp, items[b].top_p, items[b].min_p, items[b].top_k};
                 std::mt19937_64 fallback_rng(42);
                 std::mt19937_64& rref = items[b].rng ? *items[b].rng : fallback_rng;
-                const int acc = nc_spec_verify_drafts(draft_ids[b], V, sp, target_logits, rref, out_tokens_per_item[b]);
+                const int acc = nc_spec_verify_drafts(draft_ids[b], V, sp, target_logits, rref, out_tokens_per_item[b], stop_tok);
                 if (acc < 0) { err = "TP2 batch MTP speculative sampling copy failed: " + copy_err; return false; }
                 accepted[b] = acc;
             }

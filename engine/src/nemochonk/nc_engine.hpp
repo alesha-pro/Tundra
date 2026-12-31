@@ -364,14 +364,15 @@ public:
     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
-                         int max_drafts = -1, tundra::core::ReasoningGate* cvec_gate = nullptr);
+                         int max_drafts = -1, tundra::core::ReasoningGate* cvec_gate = nullptr,
+                         int stop_token = -1);
 
     // Same draft + verify step for temperature > 0: each draft is accepted with its probability under the target
     // distribution `sp` and the first rejected one is resampled (nc_sampling.hpp), so out_tokens is distributed exactly
     // as plain sampling with the same parameters. Draws from `rng`.
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                          std::vector<int>& out_tokens, std::string& err, int max_drafts = -1,
-                         tundra::core::ReasoningGate* cvec_gate = nullptr);
+                         tundra::core::ReasoningGate* cvec_gate = nullptr, int stop_token = -1);
 
     // Multi-slot parallel execution (--parallel N, --parallel-mode batch|swap).
     struct BatchDecodeItem {
@@ -394,6 +395,7 @@ public:
         std::mt19937_64* rng = nullptr;
         int* out_accepted = nullptr;
         int* out_drafted = nullptr;
+        int stop_token = -1;
     };
     int parallel_slots() const;
     bool parallel_is_batch() const;
@@ -423,7 +425,7 @@ public:
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err, int max_drafts = -1,
-                       tundra::core::ReasoningGate* cvec_gate = nullptr);
+                       tundra::core::ReasoningGate* cvec_gate = nullptr, int stop_token = -1);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,

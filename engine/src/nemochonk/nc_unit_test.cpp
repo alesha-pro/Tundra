@@ -3473,7 +3473,27 @@ static bool test_mmproj_sentinel_and_prefix_reuse() {
     tr.on_trunk_write(2, nullptr, 2, cps);
     ok &= cps.empty();
 
-    std::printf("[%s] Multimodal image sentinel & prefix-cache reuse/invalidation\n", ok ? "PASS" : "FAIL");
+    // Speculative verification stop-token clamping must stop cleanly at stop_token
+    // without accepting drafts past EOS (preserving exact Turn 2 KV prefix continuity).
+    {
+        const int V = 8;
+        NcSamplingParams sp{1.0f, 1.0f, 0.0f, 0};
+        std::vector<int> drafts = {4, 2, 5}; // token 2 = EOS
+        std::vector<std::vector<float>> lgs(4, std::vector<float>(V, -30.0f));
+        lgs[0][4] = 30.0f; // accepts 4
+        lgs[1][2] = 30.0f; // accepts 2 (EOS)
+        lgs[2][5] = 30.0f; // would accept 5 if unclamped
+        lgs[3][6] = 30.0f;
+        auto get_lg = [&](int i) -> const float* { return lgs[(size_t)i].data(); };
+        std::mt19937_64 r1(123), r2(123);
+        std::vector<int> out_unclamped, out_clamped;
+        int acc_u = nc_spec_verify_drafts(drafts, V, sp, get_lg, r1, out_unclamped);
+        int acc_c = nc_spec_verify_drafts(drafts, V, sp, get_lg, r2, out_clamped, /*stop_token=*/2);
+        ok &= (acc_u == 3 && out_unclamped.size() == 4);
+        ok &= (acc_c == 1 && out_clamped.size() == 2 && out_clamped[0] == 4 && out_clamped[1] == 2);
+    }
+
+    std::printf("[%s] Multimodal image sentinel, prefix reuse & EOS spec clamp\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 

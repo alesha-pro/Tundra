@@ -483,6 +483,47 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
         return true;
     };
 
+    // Build expanded token prefix up to the first uncached image so slot routing matches
+    // existing multimodal KV prefixes (e.g. turns adding 1 new image onto 4 cached images).
+    auto build_partial_mm_prefix = [&](const SlotJob& j, std::vector<int>& out) {
+        out.clear();
+        std::vector<int> img_pos;
+        for (size_t i = 0; i < j.ids.size(); ++i) if (j.ids[i] == TekkenTokenizer::ID_IMG) img_pos.push_back((int)i);
+        const bool repl = (img_pos.size() == j.image_paths.size());
+        auto push_text = [&](int off, int len) {
+            for (int i = 0; i < len; ++i) out.push_back(j.ids[(size_t)(off + i)]);
+        };
+        auto push_img_or_stop = [&](int k) -> bool {
+            if (k < 0 || k >= (int)j.enc_imgs.size() || !j.enc_imgs[(size_t)k].ready) {
+                out.push_back(-1);
+                return false;
+            }
+            const int ntok = j.enc_imgs[(size_t)k].tokens;
+            const uint64_t h = j.enc_imgs[(size_t)k].hash;
+            for (int t = 0; t < ntok; ++t) out.push_back(nc_image_token_sentinel(h, t));
+            out.push_back(TekkenTokenizer::ID_IMG_END);
+            return true;
+        };
+        if (repl) {
+            int cursor = 0;
+            for (size_t k = 0; k < j.image_paths.size(); ++k) {
+                const int pos = img_pos[k];
+                if (pos > cursor) push_text(cursor, pos - cursor);
+                if (!push_img_or_stop((int)k)) return;
+                cursor = pos + 1;
+            }
+            if (cursor < (int)j.ids.size()) push_text(cursor, (int)j.ids.size() - cursor);
+        } else {
+            int fb = std::min<int>(1, (int)j.ids.size());
+            for (int i = (int)j.ids.size() - 1; i >= 0; --i) if (j.ids[(size_t)i] == TekkenTokenizer::ID_INST) { fb = i + 1; break; }
+            if (fb > 0) push_text(0, fb);
+            for (size_t k = 0; k < j.image_paths.size(); ++k) {
+                if (!push_img_or_stop((int)k)) return;
+            }
+            if (fb < (int)j.ids.size()) push_text(fb, (int)j.ids.size() - fb);
+        }
+    };
+
     auto emit_err = [&](int64_t rid, const std::string& msg) {
         std::printf("ERR %lld %s\n", (long long)rid, msg.c_str());
         std::printf("DONE %lld 0 0 0.00 0.00 error 0 0 0 0 0\n", (long long)rid);
@@ -604,7 +645,11 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
                 jobs[(size_t)slot] = std::move(nj);
                 return true;
             }
-            const int slot = eng.find_best_prefix_slot(nj.ids.data(), (int)nj.ids.size(), busy);
+            std::vector<int> partial_prefix;
+            build_partial_mm_prefix(nj, partial_prefix);
+            const int* match_ptr = (partial_prefix.size() > 1) ? partial_prefix.data() : nj.ids.data();
+            const int  match_len = (partial_prefix.size() > 1) ? (int)partial_prefix.size() : (int)nj.ids.size();
+            const int slot = eng.find_best_prefix_slot(match_ptr, match_len, busy);
             nj.state = JobState::ENCODE_IMAGES;
             jobs[(size_t)slot] = std::move(nj);
             return true;
@@ -617,6 +662,27 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
     };
 
     int swap_current_slot = -1;
+    auto transition_mm_to_prefill = [&](int s) {
+        auto& j = jobs[(size_t)s];
+        std::string perr;
+        if (!build_mm_plan(j, perr)) {
+            emit_err(j.rid, perr);
+            j = SlotJob{};
+            if (swap_current_slot == s) swap_current_slot = -1;
+            return;
+        }
+        bool busy_other[4] = {};
+        for (int t = 0; t < n_slots; ++t) {
+            busy_other[t] = (t != s && jobs[(size_t)t].state != JobState::IDLE);
+        }
+        const int best = eng.find_best_prefix_slot(j.expanded_ids.data(), (int)j.expanded_ids.size(), busy_other);
+        j.state = JobState::PREFILL;
+        if (best >= 0 && best < n_slots && best != s && jobs[(size_t)best].state == JobState::IDLE) {
+            jobs[(size_t)best] = std::move(j);
+            jobs[(size_t)s] = SlotJob{};
+            if (swap_current_slot == s) swap_current_slot = best;
+        }
+    };
     for (;;) {
         // Harvest any completed async CPU vision encodings first.
         if (async_cpu_vision) {
@@ -648,14 +714,7 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
                 bool all_ready = true;
                 for (const auto& ei : j.enc_imgs) if (!ei.ready) { all_ready = false; break; }
                 if (all_ready) {
-                    std::string perr;
-                    if (!build_mm_plan(j, perr)) {
-                        emit_err(j.rid, perr);
-                        j = SlotJob{};
-                        if (swap_current_slot == res.slot) swap_current_slot = -1;
-                    } else {
-                        j.state = JobState::PREFILL;
-                    }
+                    transition_mm_to_prefill(res.slot);
                 }
             }
         }
@@ -732,14 +791,7 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
                         }
                         vq.cv.notify_one();
                     } else {
-                        std::string perr;
-                        if (!build_mm_plan(j, perr)) {
-                            emit_err(j.rid, perr);
-                            j = SlotJob{};
-                            if (swap_current_slot == s) swap_current_slot = -1;
-                        } else {
-                            j.state = JobState::PREFILL;
-                        }
+                        transition_mm_to_prefill(s);
                     }
                 }
             } else if (!did_sync_vision) {
@@ -767,14 +819,7 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
                 bool all_ready = true;
                 for (const auto& ei : j.enc_imgs) if (!ei.ready) { all_ready = false; break; }
                 if (all_ready) {
-                    std::string perr;
-                    if (!build_mm_plan(j, perr)) {
-                        emit_err(j.rid, perr);
-                        j = SlotJob{};
-                        if (swap_current_slot == s) swap_current_slot = -1;
-                    } else {
-                        j.state = JobState::PREFILL;
-                    }
+                    transition_mm_to_prefill(s);
                 }
             }
         }
@@ -939,6 +984,7 @@ int run_serve_multi(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) 
                     mitems[b].rng = &j.rng;
                     mitems[b].out_accepted = &step_acc[b];
                     mitems[b].out_drafted = &step_drf[b];
+                    mitems[b].stop_token = TekkenTokenizer::ID_EOS;
                 }
                 const uint64_t eh0 = eng.stats().vram_expert_hits + eng.stats().peer_expert_hits;
                 const uint64_t el0 = eng.stats().total_expert_lookups;
@@ -1670,9 +1716,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache) {
                     }
                     const bool step_ok = temp <= 0.0f
                         ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err, step_max_drafts,
-                                              cvec_gate.enabled() ? &cvec_gate : nullptr)
+                                              cvec_gate.enabled() ? &cvec_gate : nullptr, TekkenTokenizer::ID_EOS)
                         : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err, step_max_drafts,
-                                              cvec_gate.enabled() ? &cvec_gate : nullptr);
+                                              cvec_gate.enabled() ? &cvec_gate : nullptr, TekkenTokenizer::ID_EOS);
                     if (!step_ok) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);

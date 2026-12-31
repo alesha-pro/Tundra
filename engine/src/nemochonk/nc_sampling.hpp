@@ -177,7 +177,8 @@ inline int nc_spec_accept_or_resample(const NcSamplingDist& d, int draft, std::m
 // was accepted, a bonus token sampled from the last position. Returns the number of accepted drafts, -1 on failure.
 template <class TargetLogitsFn>
 inline int nc_spec_verify_drafts(const std::vector<int>& drafts, int V, const NcSamplingParams& sp,
-                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens) {
+                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens,
+                                 int stop_token = -1) {
     NcSamplingDist d;
     int accepted = 0;
     for (size_t i = 0; i < drafts.size(); ++i) {
@@ -185,8 +186,9 @@ inline int nc_spec_verify_drafts(const std::vector<int>& drafts, int V, const Nc
         if (!lg) return -1;
         nc_sampling_dist(lg, V, sp, d);
         bool ok = false;
-        out_tokens.push_back(nc_spec_accept_or_resample(d, drafts[i], rng, ok));
-        if (!ok) return accepted;
+        const int tok = nc_spec_accept_or_resample(d, drafts[i], rng, ok);
+        out_tokens.push_back(tok);
+        if (!ok || (stop_token >= 0 && tok == stop_token)) return accepted;
         ++accepted;
     }
     const float* lg = target_logits((int)drafts.size());

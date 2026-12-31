@@ -6109,23 +6109,23 @@ void NcEngine::set_additive_cvec_row_scales(const float* scales, int count) {
 }
 
 bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err,
-                               int max_drafts, tundra::core::ReasoningGate* cvec_gate) {
-    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err, max_drafts, cvec_gate);
+                               int max_drafts, tundra::core::ReasoningGate* cvec_gate, int stop_token) {
+    return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err, max_drafts, cvec_gate, stop_token);
 }
 
 bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                                std::vector<int>& out_tokens, std::string& err, int max_drafts,
-                               tundra::core::ReasoningGate* cvec_gate) {
-    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err, max_drafts, cvec_gate);
+                               tundra::core::ReasoningGate* cvec_gate, int stop_token) {
+    return step_mtp_impl(last_token, depth, &sp, &rng, out_tokens, err, max_drafts, cvec_gate, stop_token);
 }
 
 // sp == nullptr: greedy verification (accept drafts while they equal the target argmax).
 // sp != nullptr: speculative sampling against the target distribution sp (nc_spec_verify_drafts).
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                              std::vector<int>& out_tokens, std::string& err, int max_drafts,
-                             tundra::core::ReasoningGate* cvec_gate) {
+                             tundra::core::ReasoningGate* cvec_gate, int stop_token) {
 #if defined(STRATA_FITQ_HAVE_CUDA)
-    if (tp2_) return tp2_->step_mtp_impl(*this, last_token, depth, sp, rng, out_tokens, err, max_drafts, cvec_gate);
+    if (tp2_) return tp2_->step_mtp_impl(*this, last_token, depth, sp, rng, out_tokens, err, max_drafts, cvec_gate, stop_token);
 #endif
     out_tokens.clear();
     const int draft_cap = (max_drafts >= 0) ? std::min(5, max_drafts) : 5;
@@ -6262,13 +6262,15 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         for (int d = 0; d < (int)draft_ids.size(); ++d) {
             if (target_ids[(size_t)d] == draft_ids[(size_t)d]) {
                 out_tokens.push_back(draft_ids[(size_t)d]);
+                if (stop_token >= 0 && draft_ids[(size_t)d] == stop_token) break;
                 accepted++;
             } else {
                 out_tokens.push_back(target_ids[(size_t)d]);
                 break;
             }
         }
-        if (accepted == (int)draft_ids.size()) {
+        if (accepted == (int)draft_ids.size() &&
+            (out_tokens.empty() || stop_token < 0 || out_tokens.back() != stop_token)) {
             out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
         }
     } else {
@@ -6285,7 +6287,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
             return row.data();
         };
-        accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+        accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens, stop_token);
         if (accepted < 0) {
             err = "MTP speculative sampling: logits copy failed: " + copy_err;
             return false;
@@ -6652,12 +6654,12 @@ bool NcEngine::step_batch_mtp(const BatchMtpItem* items, int n_items,
         const uint64_t acc0 = stats_.mtp_accepted;
         const uint64_t drf0 = stats_.mtp_drafted;
         if (items[i].temp <= 0.0f) {
-            if (!step_mtp_greedy(items[i].last_token, opts_.mtp_depth, out_tokens_per_item[i], err, items[i].max_drafts)) return false;
+            if (!step_mtp_greedy(items[i].last_token, opts_.mtp_depth, out_tokens_per_item[i], err, items[i].max_drafts, nullptr, items[i].stop_token)) return false;
         } else {
             NcSamplingParams sp{items[i].temp, items[i].top_p, items[i].min_p, items[i].top_k};
             std::mt19937_64 fallback_rng(42);
             std::mt19937_64* rptr = items[i].rng ? items[i].rng : &fallback_rng;
-            if (!step_mtp_sample(items[i].last_token, opts_.mtp_depth, sp, *rptr, out_tokens_per_item[i], err, items[i].max_drafts)) return false;
+            if (!step_mtp_sample(items[i].last_token, opts_.mtp_depth, sp, *rptr, out_tokens_per_item[i], err, items[i].max_drafts, nullptr, items[i].stop_token)) return false;
         }
         if (items[i].out_accepted) *items[i].out_accepted = (int)(stats_.mtp_accepted - acc0);
         if (items[i].out_drafted)  *items[i].out_drafted  = (int)(stats_.mtp_drafted - drf0);
