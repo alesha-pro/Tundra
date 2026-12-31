@@ -601,15 +601,20 @@ def _nano_cards(args: _Args, config, cfg: dict, label: str) -> None:
             args.drop("--gpus")                      # --gpus N takes the cards 0 to N-1, whatever --gpu-ids says
         else:
             args.put("--gpus", "4")
+        args.drop("--tp")                            # the engine's own flag stops the start when it names another count
         args.put("--placement", "tp4")
         args.put("--graphs")
         for flag, value in (("--chunk", "2048"), ("--tp-rsag", "1"), ("--tp-pp-bf16", "1"), ("--tp-stripes", "16")):
             if not given.has(flag):
                 args.put(flag, value)                # the prompt settings of engine/src/nemochonk/sm86/wave2.sh
     elif sm86 and config.split_named():
-        placement = given.value("--placement") or "auto"
-        if placement == "tp4" or (placement == "auto" and (given.value("--gpus") or str(len(ids))) == "4"):
+        placement, cards = given.value("--placement") or "auto", given.value("--gpus") or str(len(ids))
+        shared_layers = placement.startswith("tp") or (given.value("--tp") or "1") not in ("0", "1")
+        if placement == "auto" and (cards == "4" or (cards in ("2", "3") and given.value("--weights") == "fast")):
+            shared_layers = True                     # what the engine picks by itself
+        if shared_layers:
             args.drop("--gpus")
+            args.drop("--tp")
             args.drop("--graphs", 0)
             if ids:
                 args.put("--gpu-ids", ids[0])

@@ -383,6 +383,13 @@ class OtherFamilies(unittest.TestCase):
             named[where] = [*NANO_SM86.get(where, []), "--gpu-ids", "0,1,2"]
             self.assertIn("--gpu-ids 0,1,2 does not name four cards", refused(named, "--tp", "4")[0])
 
+    def test_nano_on_four_cards_over_the_engine_s_own_tp(self):
+        # the runner stops when its own --tp N names another count than --placement tp4
+        for where in ("args", "user_args"):
+            two = {**NANO_SM86, where: [*NANO_SM86.get(where, []), "--tp", "2"]}
+            started = nemochonk_kind.engine_args(modular_env.apply(two, asked("--tp", "4")), announce=False)
+            self.assertEqual(("--tp" in started, pair(started, "--placement"), pair(started, "--gpus")), (False, ["--placement", "tp4"], ["--gpus", "4"]))
+
     def test_nano_on_four_cards_has_no_layer_split_left(self):
         # each of these stops the engine's four-card mode, --stage-warm also when --stage-min alone was taken out
         tuning = (["--split-fast"], ["--split-pipe"], ["--split-early-cpu"], ["--split-segments"], ["--split-profile"], ["--split", "21"], ["--route-packet"], ["--cpu-q8"],
@@ -416,6 +423,12 @@ class OtherFamilies(unittest.TestCase):
         mine = {**NANO_SM86, "args": [*runs, "--gpu-ids", "4,5,6,7"], "user_args": ["--cache-budget", "8"]}
         started = nemochonk_kind.engine_args(modular_env.apply(mine, asked("--tp", "1")), announce=False)
         self.assertEqual((pair(started, "--gpu-ids"), pair(started, "--cache-budget"), started.count("--cache-budget")), (["--gpu-ids", "4"], ["--cache-budget", "8"], 1))
+        # the engine's own --tp N, --placement tp2 | tp3 and --weights fast on two or three cards share every layer too
+        one = parts(NANO_SM86["args"])
+        plain = [word for word in NANO_SM86["args"] if word not in ("--placement", "split")]
+        for words in ([*four, "--tp", "4"], [*plain, "--tp", "2"], [*plain, "--placement", "tp3"], [*plain, "--gpus", "2", "--weights", "fast"]):
+            started = modular_env.apply({**NANO_SM86, "args": words}, asked("--tp", "1"))["args"]
+            self.assertEqual(parts([word for word in started if word not in ("--weights", "fast")]), one, words)
         # without --tp the profile stays as it is, and a layer split on two cards is no tensor parallel
         self.assertEqual(modular_env.apply({**NANO_SM86, "args": runs}, asked("--no-tools"))["args"], runs)
         two = [*NANO_SM86["args"], "--gpus", "2"]
