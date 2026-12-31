@@ -4,6 +4,7 @@
 #include "../../image/vae/safetensors_lite.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <cstdint>
 #include <cstdio>
@@ -294,11 +295,47 @@ struct SafetensorsDir {
         }
     }
 
+    // A linear weight trained in FP8 is stored as its BF16 master copy and one power of two for
+    // every 32 values of a row (qscale_weight). The model only ever ran with the rounded values,
+    // so BF16, Q8 and Q6 have to start from them too. FP8 gets the same codes back.
+    bool round_as_trained(const std::string& name, const TensorLoc& loc, uint16_t* w, std::string& err) const {
+        if (name.size() < 7 || name.compare(name.size() - 7, 7, ".weight") != 0) return true;
+        const TensorLoc* sloc = find(name.substr(0, name.size() - 7) + ".qscale_weight");
+        if (!sloc) return true;
+        if (sloc->dtype != "F32" || loc.shape.size() != 2 || loc.shape[1] % 32 ||
+            sloc->shape != std::vector<int64_t>{loc.shape[0], loc.shape[1] / 32}) {
+            err = "invalid qscale: " + name;
+            return false;
+        }
+        std::vector<float> scales(sloc->nbytes / 4);
+        if (!read_into(*sloc, scales.data(), sloc->nbytes, err)) return false;
+        const auto bits = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); return int(u >> 16); };
+        const auto value = [](int b) { const uint32_t u = uint32_t(b) << 16; float x; std::memcpy(&x, &u, 4); return x; };
+        for (float s : scales) {
+            int e;
+            if (!std::isnormal(s) || std::frexp(s, &e) != 0.5f) { err = "invalid UE8M0 value in " + name; return false; }
+            // E4M3 has steps of 2^-9 below 2^-6. Few weights are that small.
+            const int least = bits(s / 64), most = bits(s * 448);
+            for (int i = 0; i < 32; ++i) {
+                const int mag = w[i] & 0x7fff;
+                if (mag < least) w[i] = uint16_t((w[i] & 0x8000) | bits(std::nearbyint(value(mag) / s * 512) * (s / 512)));
+            }
+            // From there up it keeps three mantissa bits, ties to even, and stops at 448.
+            for (int i = 0; i < 32; ++i) {
+                const int mag = w[i] & 0x7fff, near = (mag + 7 + (mag >> 4 & 1)) & ~15;
+                w[i] = uint16_t((w[i] & 0x8000) | (near < most ? near : most));
+            }
+            w += 32;
+        }
+        return true;
+    }
+
     bool read_bf16(const std::string& name, void* dst, size_t expected_elems, std::string& err) const {
         const TensorLoc* loc = find(name);
         if (!loc) { err = "missing tensor: " + name; return false; }
         if (loc->dtype == "BF16") {
-            return read_into(*loc, dst, expected_elems * 2, err);
+            return read_into(*loc, dst, expected_elems * 2, err) &&
+                   round_as_trained(name, *loc, static_cast<uint16_t*>(dst), err);
         }
         if (loc->dtype == "F32") {
             std::vector<float> f32(expected_elems);
