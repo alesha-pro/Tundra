@@ -121,6 +121,8 @@ void print_usage() {
         "  --peer-auto 0|1        Peer-Direct: measure both host links at start and make the card on the faster link the\n"
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
+        "  --tp auto|1|2          FITQ 2.0 2-GPU placement: auto (TP2 when P2P passes, else split), 1 (split), 2 (TP2)\n"
+        "  --tp-replicate-shared 0|1  TP2 MoE shared expert: 0=sharded (default on direct P2P), 1=replicated\n"
         "  --ctx N                Max KV context length (default: 262144)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
@@ -994,6 +996,14 @@ int main(int argc, char** argv) {
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_auto = std::atoi(nx().c_str()) != 0;
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
+        else if (a == "--tp") {
+            const std::string v = nx();
+            if (v == "auto" || v == "0") opts.tp_size = 0;
+            else if (v == "1" || v == "split") opts.tp_size = 1;
+            else if (v == "2" || v == "tp2") opts.tp_size = 2;
+            else { std::fprintf(stderr, "ERROR: --tp must be auto, 1, or 2 (got '%s')\n", v.c_str()); return 1; }
+        }
+        else if (a == "--tp-replicate-shared") opts.tp_replicate_shared = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--ctx" || a == "--max-context") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());

@@ -5,17 +5,21 @@
 #include "nc_eprof.hpp"
 #include "nc_elastic.hpp"
 #include "nc_fitq_loader.hpp"
+#include "nc_tp2.cuh"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -703,9 +707,14 @@ struct NcEngine::Impl {
     MtpWeights mtp;
 
     std::unique_ptr<uint8_t[]> tok_emb_raw;
+    const uint8_t* tok_emb_ext = nullptr;
     NcQuantType tok_emb_qtype = NcQuantType::BF16;
     size_t tok_emb_row_bytes = 0;
     std::vector<float> tok_emb_f32_tmp;
+    int tp_rank = -1;
+    int tp_world = 1;
+    int tp_vocab_shard = 0;
+    bool tp_replicate_shared = false;
     uint16_t* h_emb_stage = nullptr;       // pinned
     float*    h_streams_bridge = nullptr;  // pinned
     bool p2p_ok = false;
@@ -1010,11 +1019,12 @@ struct NcEngine::Impl {
     }
 
     void stage_token_embeddings(const int* ids, int T, int H, int V, uint16_t* dst_bf16) {
+        const uint8_t* emb_base = tok_emb_ext ? tok_emb_ext : tok_emb_raw.get();
         if (tok_emb_qtype == NcQuantType::BF16) {
             for (int t = 0; t < T; ++t) {
                 int tid = (ids[t] >= 0 && ids[t] < V) ? ids[t] : 0;
                 std::memcpy(dst_bf16 + (size_t)t * H,
-                            tok_emb_raw.get() + (size_t)tid * tok_emb_row_bytes,
+                            emb_base + (size_t)tid * tok_emb_row_bytes,
                             (size_t)H * 2);
             }
         } else {
@@ -1022,7 +1032,7 @@ struct NcEngine::Impl {
             for (int t = 0; t < T; ++t) {
                 int tid = (ids[t] >= 0 && ids[t] < V) ? ids[t] : 0;
                 nc_dq::dequant_row_f32(tok_emb_qtype,
-                                       tok_emb_raw.get() + (size_t)tid * tok_emb_row_bytes,
+                                       emb_base + (size_t)tid * tok_emb_row_bytes,
                                        tok_emb_f32_tmp.data(), H);
                 uint16_t* out = dst_bf16 + (size_t)t * H;
                 for (int i = 0; i < H; ++i) out[i] = nc_dq::f32_to_bf16_rn(tok_emb_f32_tmp[(size_t)i]);
@@ -2419,7 +2429,7 @@ struct NcEngine::Impl {
     void queue_moe_shared(GpuCtx& g, const MoeLayerWeights& m, const NcConfig& cfg,
                           const __nv_bfloat16* ffn_in, __nv_bfloat16* shared_out, int T,
                           const uint8_t* ffn_q8 = nullptr) {
-        const int I = cfg.expert_hidden_dim;
+        const int I = (m.shared_w1.N > 0) ? m.shared_w1.N : cfg.expert_hidden_dim;
         nc_linear(g.cublas, ffn_in, m.shared_w1, g.d_shared_inter, T, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
         uint8_t* sh_q8 = (T <= 6 && nc_qtype_is_kquant(m.shared_w2.qtype)) ? g.d_act_q8 : nullptr;
         nc_clamped_relu2_inplace(g.d_shared_inter, (int64_t)T * I, cfg.clamp_scale, g.stream, sh_q8, I);
@@ -3246,10 +3256,13 @@ struct NcEngine::Impl {
     }
 };
 
+#include "nc_tp2_engine.inc"
+
 NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
 NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
+    tp2_.reset();
     if (!impl_) return;
     if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
         std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
@@ -3301,7 +3314,12 @@ void NcEngine::unload() {
     impl_->dsa_caches.clear();
     impl_->mtp = MtpWeights{};
     impl_->tok_emb_raw.reset();
+    impl_->tok_emb_ext = nullptr;
     impl_->tok_emb_f32_tmp.clear();
+    impl_->tp_rank = -1;
+    impl_->tp_world = 1;
+    impl_->tp_vocab_shard = 0;
+    impl_->tp_replicate_shared = false;
     if (impl_->h_emb_stage) { cudaFreeHost(impl_->h_emb_stage); impl_->h_emb_stage = nullptr; }
     if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
     impl_->cpu_pool.reset();
@@ -3377,6 +3395,85 @@ NcHostLink nc_probe_host_link(int dev) {
 
 bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     unload();
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (opts.tp_size != 1 && opts.gpu_ids.size() == 2u &&
+        opts.peer_device < 0 && opts.split_block < 0 && opts.mmproj_path.empty()) {
+        strata::artifact::fitq::FitqProbeResult fprobe;
+        if (strata::artifact::fitq::probe_fitq_path(opts.model_dir, fprobe) &&
+            fprobe.is_fitq && fprobe.version == 2u) {
+            int dev_cnt = 0;
+            if (cudaGetDeviceCount(&dev_cnt) == cudaSuccess &&
+                opts.gpu_ids[0] >= 0 && opts.gpu_ids[0] < dev_cnt &&
+                opts.gpu_ids[1] >= 0 && opts.gpu_ids[1] < dev_cnt &&
+                opts.gpu_ids[0] != opts.gpu_ids[1]) {
+                NcFitqStore probe_fq;
+                NcConfig full_cfg;
+                std::string perr;
+                if (probe_fq.open(opts.model_dir, full_cfg, perr)) {
+                    probe_fq.release();
+                    const bool dims_ok =
+                        (full_cfg.n_heads % 2) == 0 &&
+                        (full_cfg.gdp_n_qk_heads % 2) == 0 &&
+                        (full_cfg.gdp_n_v_heads % 2) == 0 &&
+                        (full_cfg.hidden_dim % 256) == 0 &&
+                        (full_cfg.expert_hidden_dim % 256) == 0 &&
+                        (full_cfg.vocab_size % 256) == 0 &&
+                        (full_cfg.dim % 8) == 0 &&
+                        (full_cfg.expert_latent_dim % 4) == 0 &&
+                        !full_cfg.gdp_hh_outer;
+                    if (dims_ok) {
+                        const bool disable_p2p = (std::getenv("NC_DISABLE_P2P") != nullptr);
+                        const bool direct_p2p = !disable_p2p && tp2::probe_p2p_pair(opts.gpu_ids[0], opts.gpu_ids[1]);
+                        const bool want_tp2 = (opts.tp_size == 2) || (opts.tp_size == 0 && direct_p2p);
+                        if (want_tp2) {
+                            const bool rep_shared = (opts.tp_replicate_shared >= 0)
+                                ? (opts.tp_replicate_shared != 0)
+                                : !direct_p2p;
+                            auto tp = std::make_unique<Tp2>();
+                            std::string tp_err;
+                            if (tp->init(*this, opts, full_cfg, direct_p2p, rep_shared, tp_err)) {
+                                tp2_ = std::move(tp);
+                                return true;
+                            }
+                            if (opts.tp_size == 2) {
+                                err = tp_err;
+                                return false;
+                            }
+                            if (!opts.quiet) {
+                                std::fprintf(stderr, "[nc] FITQ 2.0 TP2 unavailable (%s); falling back to layer-split\n",
+                                             tp_err.c_str());
+                            }
+                            unload();
+                        }
+                    } else if (opts.tp_size == 2) {
+                        err = "FITQ 2.0 TP2 requires even head counts and hidden/expert/vocab dims divisible by 256";
+                        return false;
+                    }
+                }
+            } else if (opts.tp_size == 2) {
+                err = "FITQ 2.0 TP2 requires two distinct valid GPU IDs";
+                return false;
+            }
+        } else if (opts.tp_size == 2) {
+            err = "--tp 2 currently requires a FITQ 2.0 checkpoint";
+            return false;
+        }
+    } else if (opts.tp_size == 2) {
+        err = "--tp 2 requires --gpus 2 (without --peer-device, --split, or --mmproj)";
+        return false;
+    }
+#else
+    if (opts.tp_size == 2) {
+        err = "--tp 2 requires a CUDA FITQ 2.0 build";
+        return false;
+    }
+#endif
+    return load_impl(opts, -1, 1, false, nullptr, err);
+}
+
+bool NcEngine::load_impl(const NcEngineOpts& opts, int tp_rank, int tp_world, bool tp_rep_shared,
+                         const uint8_t* shared_tok_emb, std::string& err) {
+    unload();
     opts_ = opts;
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
@@ -3387,7 +3484,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             impl_->seg_graphs_on = false;
         }
 #endif
-        if (impl_->seg_graphs_on) std::fprintf(stderr, "[nc] --cuda-graph: GDP decode / verify segments run as CUDA graphs\n");
+        if (impl_->seg_graphs_on && !opts.quiet) std::fprintf(stderr, "[nc] --cuda-graph: GDP decode / verify segments run as CUDA graphs\n");
     }
     auto t0 = std::chrono::steady_clock::now();
 
@@ -3402,7 +3499,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 return false;
             }
             if (opts.peer_device >= 0) {
-                err = "FITQ 2.0 checkpoints use multi-GPU pipeline split (--gpus), not --peer-device";
+                err = "FITQ 2.0 checkpoints use multi-GPU pipeline split or TP2 (--gpus), not --peer-device";
                 return false;
             }
             impl_->is_fitq = true;
@@ -3411,6 +3508,19 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
     }
 #endif
+    const NcConfig full_cfg = cfg_;
+    const bool is_tp = (impl_->is_fitq && tp_world > 1 && tp_rank >= 0);
+    if (is_tp) {
+        cfg_.n_heads           = full_cfg.n_heads / tp_world;
+        cfg_.gdp_n_qk_heads    = full_cfg.gdp_n_qk_heads / tp_world;
+        cfg_.gdp_n_v_heads     = full_cfg.gdp_n_v_heads / tp_world;
+        cfg_.hidden_dim        = full_cfg.hidden_dim / tp_world;
+        cfg_.expert_hidden_dim = full_cfg.expert_hidden_dim / tp_world;
+        impl_->tp_rank = tp_rank;
+        impl_->tp_world = tp_world;
+        impl_->tp_vocab_shard = full_cfg.vocab_size / tp_world;
+        impl_->tp_replicate_shared = tp_rep_shared;
+    }
     if (!impl_->is_fitq) {
         impl_->is_gguf = NcGgufDir::is_gguf_path(opts.model_dir);
         if (impl_->is_gguf) {
@@ -3545,19 +3655,20 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     impl_->p2p_pair.assign((size_t)n_gpus, false);
     int p2p_links = 0;
-    for (int i = 1; i < n_gpus; ++i) {
-        int can_ab = 0, can_ba = 0;
-        cudaDeviceCanAccessPeer(&can_ab, impl_->gpus[(size_t)(i - 1)].dev_id, impl_->gpus[(size_t)i].dev_id);
-        cudaDeviceCanAccessPeer(&can_ba, impl_->gpus[(size_t)i].dev_id, impl_->gpus[(size_t)(i - 1)].dev_id);
-        if (can_ab && can_ba) {
-            cudaSetDevice(impl_->gpus[(size_t)(i - 1)].dev_id);
-            cudaError_t e0 = cudaDeviceEnablePeerAccess(impl_->gpus[(size_t)i].dev_id, 0);
-            cudaSetDevice(impl_->gpus[(size_t)i].dev_id);
-            cudaError_t e1 = cudaDeviceEnablePeerAccess(impl_->gpus[(size_t)(i - 1)].dev_id, 0);
-            if ((e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
-                (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled)) {
-                impl_->p2p_pair[(size_t)i] = true;
-                p2p_links++;
+    const bool disable_p2p = (std::getenv("NC_DISABLE_P2P") != nullptr);
+    for (int i = 1; i < n_gpus && !disable_p2p; ++i) {
+        const int dev_a = impl_->gpus[(size_t)(i - 1)].dev_id;
+        const int dev_b = impl_->gpus[(size_t)i].dev_id;
+        if (tp2::probe_p2p_pair(dev_a, dev_b)) {
+            impl_->p2p_pair[(size_t)i] = true;
+            p2p_links++;
+        } else {
+            int can_ab = 0, can_ba = 0;
+            cudaDeviceCanAccessPeer(&can_ab, dev_a, dev_b);
+            cudaDeviceCanAccessPeer(&can_ba, dev_b, dev_a);
+            if (can_ab && can_ba && !opts.quiet) {
+                std::fprintf(stderr, "[nc] warning: P2P integrity probe failed between GPU %d and GPU %d; using host-staged bridge\n",
+                             dev_a, dev_b);
             }
             cudaGetLastError();
         }
@@ -3693,7 +3804,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     if (impl_->is_fitq) {
         impl_->tok_emb_qtype = NcQuantType::BF16;
         impl_->tok_emb_row_bytes = (size_t)cfg_.dim * 2;
-        if (!impl_->fitq->read_embeddings_bf16(impl_->tok_emb_raw, cfg_.vocab_size, cfg_.dim, err)) return false;
+        if (shared_tok_emb != nullptr) {
+            impl_->tok_emb_ext = shared_tok_emb;
+        } else {
+            if (!impl_->fitq->read_embeddings_bf16(impl_->tok_emb_raw, cfg_.vocab_size, cfg_.dim, err)) return false;
+        }
     } else
 #endif
     if (impl_->is_gguf) {
@@ -3822,7 +3937,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_attn_split_ml = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * 2, err))) return false;
 
         if (!(g.d_dense_inter   = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.hidden_dim, err))) return false;
-        if (!(g.d_shared_inter  = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * I, err))) return false;
+        const int shared_inter_dim = (is_tp && tp_rep_shared) ? full_cfg.expert_hidden_dim : I;
+        if (!(g.d_shared_inter  = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * shared_inter_dim, err))) return false;
         if (!(g.d_router_logits = g.dev_alloc<float>((size_t)Tmax * cfg_.num_experts, err))) return false;
         if (!(g.d_topk_ids      = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_topk_wts      = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
@@ -3933,24 +4049,26 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 #if defined(STRATA_FITQ_HAVE_CUDA)
     auto fitq_load_dsa = [&](int gi, GpuCtx& g, const std::string& mp, DsaWeights& d, std::string& lerr) -> bool {
         auto& fq = *impl_->fitq;
+        const int full_q_dim = full_cfg.n_heads * full_cfg.head_dim;
         const int q_dim = cfg_.n_heads * cfg_.head_dim;
+        const int q_off = is_tp ? (tp_rank * q_dim) : 0;
         const int kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
         const int idx_k_dim = cfg_.dsa_head_dim;
         const int idx_w_dim = cfg_.dsa_n_heads;
         bool stacked = false;
-        std::vector<std::pair<std::string, int>> dsa_items = {
-            {mp + ".q_proj", q_dim},
-            {mp + ".k_proj", kv_dim},
-            {mp + ".v_proj", kv_dim},
+        std::vector<NcFitqStore::StackedSliceItem> dsa_items = {
+            {mp + ".q_proj", full_q_dim, q_off, q_dim},
+            {mp + ".k_proj", kv_dim, 0, kv_dim},
+            {mp + ".v_proj", kv_dim, 0, kv_dim},
         };
-        if (!fq.upload_stacked_linear(gi, g.stream, dsa_items, H, d.w_fused_in, stacked, lerr)) return false;
+        if (!fq.upload_stacked_linear_slice(gi, g.stream, dsa_items, H, d.w_fused_in, stacked, lerr)) return false;
         d.fused_in_mode = stacked ? 3 : 0;
         if (!stacked) {
-            if (!fq.upload_linear(gi, g.stream, mp + ".q_proj", q_dim, H, d.wq, lerr)) return false;
+            if (!fq.upload_linear_slice(gi, g.stream, mp + ".q_proj", full_q_dim, H, q_off, q_dim, 0, H, d.wq, lerr)) return false;
             if (!fq.upload_linear(gi, g.stream, mp + ".k_proj", kv_dim, H, d.wk, lerr)) return false;
             if (!fq.upload_linear(gi, g.stream, mp + ".v_proj", kv_dim, H, d.wv, lerr)) return false;
         }
-        if (!fq.upload_linear(gi, g.stream, mp + ".o_proj", H, q_dim, d.wo, lerr)) return false;
+        if (!fq.upload_linear_slice(gi, g.stream, mp + ".o_proj", H, full_q_dim, 0, H, q_off, q_dim, d.wo, lerr)) return false;
         if (!fq.upload_linear(gi, g.stream, mp + ".indexer_wk", idx_k_dim, H, d.idx_wk, lerr)) return false;
         if (!fq.upload_linear(gi, g.stream, mp + ".indexer_weights_proj", idx_w_dim, H, d.idx_w_proj, lerr)) return false;
         if (!fq.upload_bf16_vec(gi, g.stream, mp + ".indexer_q_input_norm.weight", (size_t)H, d.idx_q_norm_w, lerr)) return false;
@@ -3977,9 +4095,21 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!fq.upload_linear(gi, g.stream, fp + ".routed_expert_down_proj", L, H, m.down_proj, lerr)) return false;
         if (!fq.upload_bf16_vec(gi, g.stream, fp + ".routed_expert_norm.weight", (size_t)L, m.latent_norm, lerr)) return false;
         if (!fq.upload_linear(gi, g.stream, fp + ".routed_expert_up_proj", H, L, m.up_proj, lerr)) return false;
-        if (!fq.upload_linear(gi, g.stream, fp + ".shared_w1", I, H, m.shared_w1, lerr)) return false;
-        if (!fq.upload_linear(gi, g.stream, fp + ".shared_w2", H, I, m.shared_w2, lerr)) return false;
-        if (!fq.upload_moe_experts(gi, g.stream, fp + ".experts", cfg_, m.fitq_moe, m.fitq_moe_bytes, lerr)) return false;
+        if (is_tp && !tp_rep_shared) {
+            const int full_I = full_cfg.expert_hidden_dim;
+            const int sh_off = tp_rank * I;
+            if (!fq.upload_linear_slice(gi, g.stream, fp + ".shared_w1", full_I, H, sh_off, I, 0, H, m.shared_w1, lerr)) return false;
+            if (!fq.upload_linear_slice(gi, g.stream, fp + ".shared_w2", H, full_I, 0, H, sh_off, I, m.shared_w2, lerr)) return false;
+        } else {
+            const int full_I = full_cfg.expert_hidden_dim;
+            if (!fq.upload_linear(gi, g.stream, fp + ".shared_w1", full_I, H, m.shared_w1, lerr)) return false;
+            if (!fq.upload_linear(gi, g.stream, fp + ".shared_w2", H, full_I, m.shared_w2, lerr)) return false;
+        }
+        if (is_tp) {
+            if (!fq.upload_moe_experts_sharded(gi, g.stream, fp + ".experts", full_cfg, tp_rank, tp_world, m.fitq_moe, m.fitq_moe_bytes, lerr)) return false;
+        } else {
+            if (!fq.upload_moe_experts(gi, g.stream, fp + ".experts", cfg_, m.fitq_moe, m.fitq_moe_bytes, lerr)) return false;
+        }
         m.vram_slots = E;
         return true;
     };
@@ -4020,30 +4150,49 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                      bw.attn_conn.d_read_logit, bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit, err)) return false;
             if (spec.mixer == MixerKind::GDP) {
                 const std::string mp = p + "mixer.";
+                const int full_dq = full_cfg.gdp_q_dim();
+                const int full_dk = full_cfg.gdp_k_dim();
+                const int full_dv = full_cfg.gdp_v_dim();
+                const int full_dg = full_cfg.gdp_o_dim();
+                const int dq = cfg_.gdp_q_dim();
+                const int dk = cfg_.gdp_k_dim();
+                const int dv = cfg_.gdp_v_dim();
+                const int dg = cfg_.gdp_o_dim();
+                const int q0 = is_tp ? (tp_rank * dq) : 0;
+                const int k0 = is_tp ? (tp_rank * dk) : 0;
+                const int v0 = is_tp ? (tp_rank * dv) : 0;
+                const int g0 = is_tp ? (tp_rank * dg) : 0;
                 bool stacked = false;
-                std::vector<std::pair<std::string, int>> gdp_items = {
-                    {mp + "q_proj", cfg_.gdp_q_dim()},
-                    {mp + "k_proj", cfg_.gdp_k_dim()},
-                    {mp + "v_proj", cfg_.gdp_v_dim()},
-                    {mp + "o_gate_proj", cfg_.gdp_o_dim()},
+                std::vector<NcFitqStore::StackedSliceItem> gdp_items = {
+                    {mp + "q_proj", full_dq, q0, dq},
+                    {mp + "k_proj", full_dk, k0, dk},
+                    {mp + "v_proj", full_dv, v0, dv},
+                    {mp + "o_gate_proj", full_dg, g0, dg},
                 };
-                if (!fq.upload_stacked_linear(gi, g.stream, gdp_items, H, bw.gdp.w_fused_in, stacked, err)) return false;
+                if (!fq.upload_stacked_linear_slice(gi, g.stream, gdp_items, H, bw.gdp.w_fused_in, stacked, err)) return false;
                 bw.gdp.fused_in_mode = stacked ? 4 : 0;
                 if (!stacked) {
-                    if (!fq.upload_linear(gi, g.stream, mp + "q_proj", cfg_.gdp_q_dim(), H, bw.gdp.wq, err)) return false;
-                    if (!fq.upload_linear(gi, g.stream, mp + "k_proj", cfg_.gdp_k_dim(), H, bw.gdp.wk, err)) return false;
-                    if (!fq.upload_linear(gi, g.stream, mp + "v_proj", cfg_.gdp_v_dim(), H, bw.gdp.wv, err)) return false;
-                    if (!fq.upload_linear(gi, g.stream, mp + "o_gate_proj", cfg_.gdp_o_dim(), H, bw.gdp.wo_gate, err)) return false;
+                    if (!fq.upload_linear_slice(gi, g.stream, mp + "q_proj", full_dq, H, q0, dq, 0, H, bw.gdp.wq, err)) return false;
+                    if (!fq.upload_linear_slice(gi, g.stream, mp + "k_proj", full_dk, H, k0, dk, 0, H, bw.gdp.wk, err)) return false;
+                    if (!fq.upload_linear_slice(gi, g.stream, mp + "v_proj", full_dv, H, v0, dv, 0, H, bw.gdp.wv, err)) return false;
+                    if (!fq.upload_linear_slice(gi, g.stream, mp + "o_gate_proj", full_dg, H, g0, dg, 0, H, bw.gdp.wo_gate, err)) return false;
                 }
-                if (!fq.upload_linear(gi, g.stream, mp + "decay_proj", cfg_.gdp_n_v_heads, H, bw.gdp.w_decay, err)) return false;
-                if (!fq.upload_linear(gi, g.stream, mp + "beta_proj", cfg_.gdp_n_v_heads * cfg_.gdp_num_householder, H, bw.gdp.w_beta, err)) return false;
-                if (!fq.upload_conv1d_split(gi, g.stream, mp + "conv1d.weight",
-                                            cfg_.gdp_q_dim(), cfg_.gdp_k_dim(), cfg_.gdp_v_dim(),
-                                            bw.gdp.q_conv1d, bw.gdp.k_conv1d, bw.gdp.v_conv1d, err)) return false;
-                if (!fq.upload_f32_vec(gi, g.stream, mp + "A_log", (size_t)cfg_.gdp_n_v_heads, bw.gdp.A_log, err)) return false;
-                if (!fq.upload_f32_vec(gi, g.stream, mp + "dt_bias", (size_t)cfg_.gdp_n_v_heads, bw.gdp.dt_bias, err)) return false;
-                if (!fq.upload_bf16_vec(gi, g.stream, mp + "o_norm.weight", (size_t)cfg_.gdp_o_dim(), bw.gdp.o_norm, err)) return false;
-                if (!fq.upload_linear(gi, g.stream, mp + "o_proj", H, cfg_.gdp_o_dim(), bw.gdp.wo, err)) return false;
+                const int full_nh = full_cfg.gdp_n_v_heads;
+                const int nh = cfg_.gdp_n_v_heads;
+                const int nh0 = is_tp ? (tp_rank * nh) : 0;
+                const int full_nb = full_nh * full_cfg.gdp_num_householder;
+                const int nb = nh * cfg_.gdp_num_householder;
+                const int nb0 = is_tp ? (tp_rank * nb) : 0;
+                if (!fq.upload_linear_slice(gi, g.stream, mp + "decay_proj", full_nh, H, nh0, nh, 0, H, bw.gdp.w_decay, err)) return false;
+                if (!fq.upload_linear_slice(gi, g.stream, mp + "beta_proj", full_nb, H, nb0, nb, 0, H, bw.gdp.w_beta, err)) return false;
+                if (!fq.upload_conv1d_split_slice(gi, g.stream, mp + "conv1d.weight",
+                                                  full_dq, full_dk, full_dv,
+                                                  is_tp ? tp_rank : 0, is_tp ? tp_world : 1,
+                                                  bw.gdp.q_conv1d, bw.gdp.k_conv1d, bw.gdp.v_conv1d, err)) return false;
+                if (!fq.upload_f32_vec_slice(gi, g.stream, mp + "A_log", (size_t)full_nh, (size_t)nh0, (size_t)nh, bw.gdp.A_log, err)) return false;
+                if (!fq.upload_f32_vec_slice(gi, g.stream, mp + "dt_bias", (size_t)full_nh, (size_t)nh0, (size_t)nh, bw.gdp.dt_bias, err)) return false;
+                if (!fq.upload_bf16_vec_slice(gi, g.stream, mp + "o_norm.weight", (size_t)full_dg, (size_t)g0, (size_t)dg, bw.gdp.o_norm, err)) return false;
+                if (!fq.upload_linear_slice(gi, g.stream, mp + "o_proj", H, full_dg, 0, H, g0, dg, bw.gdp.wo, err)) return false;
 
                 auto& gs = impl_->gdp_states[(size_t)spec.gdp_idx];
                 if (!(gs.q_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_q_dim() * 3, err))) return false;
@@ -4066,8 +4215,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!fq.upload_bf16_vec(gi, g.stream, p + "ffn_norm.weight", (size_t)H, bw.ffn_norm, err)) return false;
                 if (!fq.upload_wide_conn(gi, g.stream, p + "ffn_connection", R,
                                          bw.ffn_conn.d_read_logit, bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit, err)) return false;
-                if (!fq.upload_linear(gi, g.stream, p + "ffn.w1", cfg_.hidden_dim, H, bw.dense.w1, err)) return false;
-                if (!fq.upload_linear(gi, g.stream, p + "ffn.w2", H, cfg_.hidden_dim, bw.dense.w2, err)) return false;
+                const int full_hid = full_cfg.hidden_dim;
+                const int hid0 = is_tp ? (tp_rank * cfg_.hidden_dim) : 0;
+                if (!fq.upload_linear_slice(gi, g.stream, p + "ffn.w1", full_hid, H, hid0, cfg_.hidden_dim, 0, H, bw.dense.w1, err)) return false;
+                if (!fq.upload_linear_slice(gi, g.stream, p + "ffn.w2", H, full_hid, 0, H, hid0, cfg_.hidden_dim, bw.dense.w2, err)) return false;
             } else if (spec.ffn == FfnKind::MOE) {
                 if (!fq.upload_bf16_vec(gi, g.stream, p + "ffn_norm.weight", (size_t)H, bw.ffn_norm, err)) return false;
                 if (!fq.upload_wide_conn(gi, g.stream, p + "ffn_connection", R,
@@ -4206,7 +4357,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const int last_gi = n_gpus - 1;
             if (!fq.upload_f32_vec(last_gi, gl.stream, fq.text_prefix + "wide_residual_readout.read_logit", (size_t)R, gl.d_readout_logit, err)) return false;
             if (!fq.upload_bf16_vec(last_gi, gl.stream, fq.text_prefix + "norm.weight", (size_t)H, gl.d_final_norm_w, err)) return false;
-            if (!fq.upload_linear(last_gi, gl.stream, "lm_head", cfg_.vocab_size, H, gl.output_w, err)) return false;
+            if (is_tp) {
+                const int v_sub = impl_->tp_vocab_shard;
+                if (!fq.upload_linear_slice(last_gi, gl.stream, "lm_head", full_cfg.vocab_size, H,
+                                            tp_rank * v_sub, v_sub, 0, H, gl.output_w, err)) return false;
+            } else {
+                if (!fq.upload_linear(last_gi, gl.stream, "lm_head", cfg_.vocab_size, H, gl.output_w, err)) return false;
+            }
         } else
 #endif
         if (impl_->is_gguf) {
@@ -4220,7 +4377,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
-        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * cfg_.vocab_size, err))) return false;
+        const int logits_vocab = is_tp ? impl_->tp_vocab_shard : cfg_.vocab_size;
+        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * logits_vocab, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
@@ -4296,7 +4454,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
 #if defined(STRATA_FITQ_HAVE_CUDA)
     if (impl_->is_fitq) {
-        if (!impl_->fitq->prewarm_workspaces(6, cfg_, err)) return false;
+        NcConfig pw_cfg = cfg_;
+        if (is_tp && tp_rep_shared) pw_cfg.expert_hidden_dim = full_cfg.expert_hidden_dim;
+        const int pw_vocab = is_tp ? impl_->tp_vocab_shard : cfg_.vocab_size;
+        if (!impl_->fitq->prewarm_workspaces(6, pw_cfg, err, pw_vocab)) return false;
         // All weights are now resident in VRAM (and embeddings in tok_emb_raw); unmap shards & free manifest metadata.
         impl_->fitq->archive.close();
     }
@@ -4777,6 +4938,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 }
 
 void NcEngine::reset_state() {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) { tp2_->reset_state(*this); return; }
+#endif
     cur_pos_ = 0;
     active_tokens_.clear();
     if (impl_->suffix_drafter) {
@@ -4807,6 +4971,9 @@ void NcEngine::reset_state() {
 }
 
 bool NcEngine::save_prefix_checkpoint() {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->save_prefix_checkpoint(*this);
+#endif
     std::string err;
     if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
@@ -4875,6 +5042,9 @@ bool NcEngine::save_prefix_checkpoint() {
 }
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->reuse_prefix(*this, token_ids, prompt_len, err);
+#endif
     (void)err;
     if (!token_ids || prompt_len <= 1) {
         reset_state();
@@ -4968,6 +5138,9 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 bool NcEngine::forward_and_sample(const int* token_ids, int T,
                                   float temp, float top_p, float min_p, int top_k,
                                   uint64_t rng_seed, int* out_id, std::string& err) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->forward_and_sample(*this, token_ids, T, temp, top_p, min_p, top_k, rng_seed, out_id, err);
+#endif
     if (!out_id) { err = "forward_and_sample: out_id is null"; return false; }
     if (temp <= 0.0f) {
         return forward_tokens(token_ids, T, false, nullptr, out_id, err);
@@ -5077,6 +5250,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                   std::vector<float>* out_last_logits,
                                   int* out_greedy_id,
                                   std::string& err) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->forward_input_impl(*this, token_ids, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err);
+#endif
     if (T <= 0) return true;
     if (!token_ids && !emb_bf16) {
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
@@ -5440,6 +5616,17 @@ const tundra::core::AdditiveCvecData* NcEngine::additive_cvec_data() const {
 
 void NcEngine::set_cvec_cache_key(uint64_t key) {
     if (!impl_) return;
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) {
+        if (impl_->active_cvec_key != key) {
+            impl_->active_cvec_key = key;
+            tp2_->ranks[0].set_cvec_cache_key(key);
+            tp2_->ranks[1].set_cvec_cache_key(key);
+            reset_state();
+        }
+        return;
+    }
+#endif
     if (impl_->active_cvec_key != key) {
         impl_->active_cvec_key = key;
         impl_->checkpoints.clear();
@@ -5450,6 +5637,15 @@ void NcEngine::set_cvec_cache_key(uint64_t key) {
 
 void NcEngine::set_additive_cvec_uniform_scale(float alpha) {
     if (!impl_ || !impl_->additive_cvec.loaded()) return;
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) {
+        tp2_->ranks[0].set_additive_cvec_uniform_scale(alpha);
+        tp2_->ranks[1].set_additive_cvec_uniform_scale(alpha);
+        impl_->cvec_scale_is_uniform = true;
+        impl_->cvec_last_uniform = alpha;
+        return;
+    }
+#endif
     if (impl_->cvec_scale_is_uniform && impl_->cvec_last_uniform == alpha) return;
     for (auto& g : impl_->gpus) {
         if (!g.d_cvec_row_scales || g.cvec_row_scale_cap <= 0) continue;
@@ -5471,6 +5667,15 @@ void NcEngine::set_additive_cvec_uniform_scale(float alpha) {
 
 void NcEngine::set_additive_cvec_row_scales(const float* scales, int count) {
     if (!impl_ || !impl_->additive_cvec.loaded() || !scales || count <= 0) return;
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) {
+        tp2_->ranks[0].set_additive_cvec_row_scales(scales, count);
+        tp2_->ranks[1].set_additive_cvec_row_scales(scales, count);
+        impl_->cvec_scale_is_uniform = (count == 1);
+        if (count == 1) impl_->cvec_last_uniform = scales[0];
+        return;
+    }
+#endif
     if (count == 1) {
         set_additive_cvec_uniform_scale(scales[0]);
         return;
@@ -5512,6 +5717,9 @@ bool NcEngine::step_mtp_sample(int last_token, int depth, const NcSamplingParams
 bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                              std::vector<int>& out_tokens, std::string& err, int max_drafts,
                              tundra::core::ReasoningGate* cvec_gate) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->step_mtp_impl(*this, last_token, depth, sp, rng, out_tokens, err, max_drafts, cvec_gate);
+#endif
     out_tokens.clear();
     const int draft_cap = (max_drafts >= 0) ? std::min(5, max_drafts) : 5;
     const int hard_cap = std::min(draft_cap, std::max(0, opts_.max_ctx - cur_pos_ - 1)); // history holds up to 1 + 5 = 6 positions

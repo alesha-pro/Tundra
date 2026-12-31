@@ -134,7 +134,7 @@ struct NcFitqStore {
         return true;
     }
 
-    bool prewarm_workspaces(int max_decode_t, const NcConfig& cfg, std::string& err) {
+    bool prewarm_workspaces(int max_decode_t, const NcConfig& cfg, std::string& err, int vocab_out_n = -1) {
         const uint32_t M = static_cast<uint32_t>(std::max(1, max_decode_t));
         const uint32_t K_dense = static_cast<uint32_t>(std::max({cfg.dim, 2 * cfg.dim, cfg.hidden_dim,
                                                                  cfg.expert_hidden_dim,
@@ -148,6 +148,7 @@ struct NcFitqStore {
         const uint32_t I = static_cast<uint32_t>(cfg.expert_hidden_dim);
         const uint32_t E = static_cast<uint32_t>(cfg.num_experts);
         const uint32_t a8 = std::max<uint32_t>(128u, archive.a8_block_size());
+        const uint32_t head_n = static_cast<uint32_t>(vocab_out_n > 0 ? vocab_out_n : cfg.vocab_size);
         for (size_t gi = 0; gi < workspaces.size(); ++gi) {
             const cudaError_t rc = cudaSetDevice(gpu_dev_ids[gi]);
             if (rc != cudaSuccess) {
@@ -156,7 +157,7 @@ struct NcFitqStore {
             }
             auto& ws = *workspaces[gi];
             const uint32_t n_out = (gi + 1u == workspaces.size())
-                ? std::max<uint32_t>(N_dense, static_cast<uint32_t>(cfg.vocab_size))
+                ? std::max<uint32_t>(N_dense, head_n)
                 : N_dense;
             // Pre-size decode / MTP-verify scratch so --cuda-graph captures incur zero cudaMalloc.
             if (!ws.ensure_act(M, K_dense, a8, err)) return false;
@@ -328,36 +329,60 @@ struct NcFitqStore {
         return true;
     }
 
-    bool upload_bf16_vec(int gi, cudaStream_t stream, const std::string& name, size_t count,
-                         __nv_bfloat16*& d_out, std::string& err) {
+    bool upload_bf16_vec_slice(int gi, cudaStream_t stream, const std::string& name,
+                               size_t full_count, size_t off, size_t sub_count,
+                               __nv_bfloat16*& d_out, std::string& err) {
+        if (off + sub_count > full_count) {
+            err = "FITQ BF16 slice out of range: " + name;
+            return false;
+        }
         const FitqTensor* t = archive.find(name);
         if (!t) { err = "FITQ missing BF16 tensor: " + name; return false; }
         std::vector<uint16_t> bf;
-        if (!read_exact_as_bf16(*t, count, bf, err)) return false;
-        d_out = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, count * sizeof(__nv_bfloat16), err));
+        if (!read_exact_as_bf16(*t, full_count, bf, err)) return false;
+        d_out = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, sub_count * sizeof(__nv_bfloat16), err));
         if (!d_out) return false;
-        const cudaError_t rc = cudaMemcpyAsync(d_out, bf.data(), count * 2u, cudaMemcpyHostToDevice, stream);
+        const cudaError_t rc = cudaMemcpyAsync(d_out, bf.data() + off, sub_count * 2u, cudaMemcpyHostToDevice, stream);
         if (rc != cudaSuccess) { err = std::string("cudaMemcpyAsync(bf16): ") + cudaGetErrorString(rc); return false; }
+        return cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
+    bool upload_bf16_vec(int gi, cudaStream_t stream, const std::string& name, size_t count,
+                         __nv_bfloat16*& d_out, std::string& err) {
+        return upload_bf16_vec_slice(gi, stream, name, count, 0u, count, d_out, err);
+    }
+
+    bool upload_f32_vec_slice(int gi, cudaStream_t stream, const std::string& name,
+                              size_t full_count, size_t off, size_t sub_count,
+                              float*& d_out, std::string& err) {
+        if (off + sub_count > full_count) {
+            err = "FITQ F32 slice out of range: " + name;
+            return false;
+        }
+        const FitqTensor* t = archive.find(name);
+        if (!t) { err = "FITQ missing F32 tensor: " + name; return false; }
+        std::vector<float> vals;
+        if (!read_exact_as_f32(*t, full_count, vals, err)) return false;
+        d_out = static_cast<float*>(dev_alloc_bytes(gi, sub_count * sizeof(float), err));
+        if (!d_out) return false;
+        const cudaError_t rc = cudaMemcpyAsync(d_out, vals.data() + off, sub_count * sizeof(float), cudaMemcpyHostToDevice, stream);
+        if (rc != cudaSuccess) { err = std::string("cudaMemcpyAsync(f32): ") + cudaGetErrorString(rc); return false; }
         return cudaStreamSynchronize(stream) == cudaSuccess;
     }
 
     bool upload_f32_vec(int gi, cudaStream_t stream, const std::string& name, size_t count,
                         float*& d_out, std::string& err) {
-        const FitqTensor* t = archive.find(name);
-        if (!t) { err = "FITQ missing F32 tensor: " + name; return false; }
-        std::vector<float> vals;
-        if (!read_exact_as_f32(*t, count, vals, err)) return false;
-        d_out = static_cast<float*>(dev_alloc_bytes(gi, count * sizeof(float), err));
-        if (!d_out) return false;
-        const cudaError_t rc = cudaMemcpyAsync(d_out, vals.data(), count * sizeof(float), cudaMemcpyHostToDevice, stream);
-        if (rc != cudaSuccess) { err = std::string("cudaMemcpyAsync(f32): ") + cudaGetErrorString(rc); return false; }
-        return cudaStreamSynchronize(stream) == cudaSuccess;
+        return upload_f32_vec_slice(gi, stream, name, count, 0u, count, d_out, err);
     }
 
-    const uint32_t* get_or_upload_sign_in(int gi, cudaStream_t stream, const std::string& sign_name, std::string& err) {
+    const uint32_t* get_or_upload_sign_in_slice(int gi, cudaStream_t stream, const std::string& sign_name,
+                                                uint32_t col0, uint32_t col_n, std::string& err) {
         if (sign_name.empty()) return nullptr;
+        const std::string key = (col0 == 0u && col_n == 0u)
+            ? sign_name
+            : (sign_name + "#c" + std::to_string(col0) + ":" + std::to_string(col_n));
         auto& cache = shared_signs[(size_t)gi];
-        const auto it = cache.find(sign_name);
+        const auto it = cache.find(key);
         if (it != cache.end()) return it->second;
 
         const FitqTensor* st = archive.find(sign_name);
@@ -367,15 +392,34 @@ struct NcFitqStore {
         }
         std::vector<uint8_t> raw;
         if (!archive.read_part_bytes(st->bits, raw, err)) return nullptr;
-        uint32_t* d_ptr = static_cast<uint32_t*>(dev_alloc_bytes(gi, align256(raw.size()), err));
+        const uint8_t* src_ptr = raw.data();
+        size_t copy_bytes = raw.size();
+        if (col_n > 0u) {
+            if ((col0 & 31u) != 0u || (col_n & 31u) != 0u) {
+                err = "FITQ sign_in slice not 32-bit aligned: " + sign_name;
+                return nullptr;
+            }
+            const size_t byte_off = static_cast<size_t>(col0 / 32u) * 4u;
+            copy_bytes = static_cast<size_t>(col_n / 32u) * 4u;
+            if (byte_off + copy_bytes > raw.size()) {
+                err = "FITQ sign_in slice out of range: " + sign_name;
+                return nullptr;
+            }
+            src_ptr = raw.data() + byte_off;
+        }
+        uint32_t* d_ptr = static_cast<uint32_t*>(dev_alloc_bytes(gi, align256(copy_bytes), err));
         if (!d_ptr) return nullptr;
-        const cudaError_t rc = cudaMemcpyAsync(d_ptr, raw.data(), raw.size(), cudaMemcpyHostToDevice, stream);
+        const cudaError_t rc = cudaMemcpyAsync(d_ptr, src_ptr, copy_bytes, cudaMemcpyHostToDevice, stream);
         if (rc != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
             err = "FITQ upload sign_in failed: " + sign_name;
             return nullptr;
         }
-        cache.emplace(sign_name, d_ptr);
+        cache.emplace(key, d_ptr);
         return d_ptr;
+    }
+
+    const uint32_t* get_or_upload_sign_in(int gi, cudaStream_t stream, const std::string& sign_name, std::string& err) {
+        return get_or_upload_sign_in_slice(gi, stream, sign_name, 0u, 0u, err);
     }
 
     bool upload_fitq_matrix_into(int gi, cudaStream_t stream, const FitqTensor& t,
@@ -448,15 +492,17 @@ struct NcFitqStore {
         return true;
     }
 
-    // Thread-safe host packer producing the exact 256-byte-aligned OutputMajor device layout of fitq_upload_matrix.
-    // Performs zero CUDA API calls so MoE expert layers can transpose & pack in parallel before a single H2D DMA.
-    bool pack_fitq_matrix_to_host(const FitqTensor& t,
-                                  const uint32_t* d_sin_shared,
-                                  uint8_t* h_dst,
-                                  uint8_t* d_dst,
-                                  size_t buf_bytes,
-                                  FitqDeviceMatrix& out_mat,
-                                  std::string& err) const {
+    // Thread-safe host packer for a 2D slice [row0..row0+N_sub) x [col0..col0+K_sub) producing the exact
+    // 256-byte-aligned OutputMajor device layout of fitq_upload_matrix (zero CUDA calls).
+    bool pack_fitq_matrix_slice_to_host(const FitqTensor& t,
+                                        uint32_t row0, uint32_t N_sub,
+                                        uint32_t col0, uint32_t K_sub,
+                                        const uint32_t* d_sin_shared,
+                                        uint8_t* h_dst,
+                                        uint8_t* d_dst,
+                                        size_t buf_bytes,
+                                        FitqDeviceMatrix& out_mat,
+                                        std::string& err) const {
         out_mat = FitqDeviceMatrix{};
         if (t.kind != FitqKind::Packed && t.kind != FitqKind::Plain8) {
             err = "FITQ tensor " + t.name + " is not packed or plain8";
@@ -474,12 +520,27 @@ struct NcFitqStore {
         }
         const uint32_t N = static_cast<uint32_t>(t.shape[0]);
         const uint32_t K = static_cast<uint32_t>(t.shape[1]);
-        if (N == 0u || K == 0u || (N % 16u) != 0u || (K % 16u) != 0u) {
-            err = "FITQ matrix dims not multiples of 16: " + t.name;
+        if (N_sub == 0u || K_sub == 0u || row0 + N_sub > N || col0 + K_sub > K ||
+            (N % 16u) != 0u || (K % 16u) != 0u ||
+            (row0 % 16u) != 0u || (N_sub % 16u) != 0u ||
+            (col0 % 16u) != 0u || (K_sub % 16u) != 0u) {
+            err = "FITQ matrix slice dims invalid or not multiples of 16: " + t.name;
+            return false;
+        }
+        if (t.rot_in > 1u && ((col0 % t.rot_in) != 0u || (K_sub % t.rot_in) != 0u || (col0 & 31u) != 0u || (K_sub & 31u) != 0u)) {
+            err = "FITQ column slice not aligned to rot_in for " + t.name;
+            return false;
+        }
+        if (t.rot_out > 1u && ((row0 % t.rot_out) != 0u || (N_sub % t.rot_out) != 0u || (row0 & 31u) != 0u || (N_sub & 31u) != 0u)) {
+            err = "FITQ row slice not aligned to rot_out for " + t.name;
+            return false;
+        }
+        if (!t.output_mask.empty() && ((row0 & 31u) != 0u || (N_sub & 31u) != 0u)) {
+            err = "FITQ row slice not aligned to output_mask word boundary for " + t.name;
             return false;
         }
         if (t.rot_in > 1u && d_sin_shared == nullptr) {
-            err = "FITQ pack_fitq_matrix_to_host requires pre-uploaded d_sin_shared for " + t.name;
+            err = "FITQ pack_fitq_matrix_slice_to_host requires pre-uploaded d_sin_shared for " + t.name;
             return false;
         }
 
@@ -516,17 +577,22 @@ struct NcFitqStore {
             if (!archive.read_output_mask_bits(t, mask_bits, err)) return false;
         }
 
-        const size_t w_bytes = is_plain8
+        const size_t full_w_bytes = is_plain8
             ? (static_cast<size_t>(N) * static_cast<size_t>(K))
             : (static_cast<size_t>(N / 16u) * static_cast<size_t>(K / 16u) * static_cast<size_t>(spec->W) * 4u);
-        const size_t sr_bytes = static_cast<size_t>(N) * sizeof(float);
-        const size_t sout_bytes = (t.rot_out > 1u) ? (((static_cast<size_t>(N) + 31u) / 32u) * 4u) : 0u;
-        const size_t mask_bytes = !mask_bits.empty() ? (((static_cast<size_t>(N) + 31u) / 32u) * 4u) : 0u;
-        if (w_sz < w_bytes || sr_sz < sr_bytes || (t.rot_out > 1u && sout_sz < sout_bytes)) {
+        const size_t sub_w_bytes = is_plain8
+            ? (static_cast<size_t>(N_sub) * static_cast<size_t>(K_sub))
+            : (static_cast<size_t>(N_sub / 16u) * static_cast<size_t>(K_sub / 16u) * static_cast<size_t>(spec->W) * 4u);
+        const size_t sr_bytes = static_cast<size_t>(N_sub) * sizeof(float);
+        const size_t sout_bytes = (t.rot_out > 1u) ? (((static_cast<size_t>(N_sub) + 31u) / 32u) * 4u) : 0u;
+        const size_t mask_bytes = !mask_bits.empty() ? (((static_cast<size_t>(N_sub) + 31u) / 32u) * 4u) : 0u;
+        if (w_sz < full_w_bytes || sr_sz < static_cast<size_t>(row0 + N_sub) * sizeof(float) ||
+            (t.rot_out > 1u && sout_sz < static_cast<size_t>((row0 + N_sub + 31u) / 32u) * 4u) ||
+            (!mask_bits.empty() && mask_bits.size() < static_cast<size_t>((row0 + N_sub + 31u) / 32u))) {
             err = "FITQ truncated payload for " + t.name;
             return false;
         }
-        const size_t need = align256(w_bytes) + align256(sr_bytes) +
+        const size_t need = align256(sub_w_bytes) + align256(sr_bytes) +
                             (sout_bytes ? align256(sout_bytes) : 0u) +
                             (mask_bytes ? align256(mask_bytes) : 0u);
         if (need > buf_bytes) {
@@ -536,43 +602,67 @@ struct NcFitqStore {
 
         size_t off = 0;
         void* d_w = d_dst + off;
-        if (!is_plain8 && t.tile_order == strata::quant::fitq::TileOrder::InputMajor) {
-            const size_t nt = N / 16u;
-            const size_t kt = K / 16u;
-            const size_t W = static_cast<size_t>(spec->W);
-            const auto* src = reinterpret_cast<const uint32_t*>(w_ptr);
-            auto* dst = reinterpret_cast<uint32_t*>(h_dst + off);
-            for (size_t i = 0; i < nt; ++i) {
-                for (size_t j = 0; j < kt; ++j) {
-                    std::memcpy(dst + (i * kt + j) * W, src + (j * nt + i) * W, W * sizeof(uint32_t));
+        if (is_plain8) {
+            if (col0 == 0u && K_sub == K) {
+                std::memcpy(h_dst + off, w_ptr + static_cast<size_t>(row0) * K, sub_w_bytes);
+            } else {
+                for (uint32_t r = 0u; r < N_sub; ++r) {
+                    std::memcpy(h_dst + off + static_cast<size_t>(r) * K_sub,
+                                w_ptr + static_cast<size_t>(row0 + r) * K + col0,
+                                K_sub);
                 }
             }
         } else {
-            std::memcpy(h_dst + off, w_ptr, w_bytes);
+            const size_t nt = N / 16u;
+            const size_t kt = K / 16u;
+            const size_t i0 = row0 / 16u;
+            const size_t j0 = col0 / 16u;
+            const size_t nt_sub = N_sub / 16u;
+            const size_t kt_sub = K_sub / 16u;
+            const size_t W = static_cast<size_t>(spec->W);
+            const auto* src = reinterpret_cast<const uint32_t*>(w_ptr);
+            auto* dst = reinterpret_cast<uint32_t*>(h_dst + off);
+            if (t.tile_order == strata::quant::fitq::TileOrder::InputMajor) {
+                for (size_t i = 0; i < nt_sub; ++i) {
+                    for (size_t j = 0; j < kt_sub; ++j) {
+                        std::memcpy(dst + (i * kt_sub + j) * W,
+                                    src + ((j0 + j) * nt + (i0 + i)) * W,
+                                    W * sizeof(uint32_t));
+                    }
+                }
+            } else if (col0 == 0u && K_sub == K) {
+                std::memcpy(dst, src + (i0 * kt) * W, sub_w_bytes);
+            } else {
+                for (size_t i = 0; i < nt_sub; ++i) {
+                    std::memcpy(dst + (i * kt_sub) * W,
+                                src + ((i0 + i) * kt + j0) * W,
+                                kt_sub * W * sizeof(uint32_t));
+                }
+            }
         }
-        off += align256(w_bytes);
+        off += align256(sub_w_bytes);
 
         float* d_sr = reinterpret_cast<float*>(d_dst + off);
-        std::memcpy(h_dst + off, sr_ptr, sr_bytes);
+        std::memcpy(h_dst + off, reinterpret_cast<const float*>(sr_ptr) + row0, sr_bytes);
         off += align256(sr_bytes);
 
         const uint32_t* d_sout = nullptr;
         if (sout_bytes > 0u) {
             d_sout = reinterpret_cast<const uint32_t*>(d_dst + off);
-            std::memcpy(h_dst + off, sout_ptr, sout_bytes);
+            std::memcpy(h_dst + off, reinterpret_cast<const uint32_t*>(sout_ptr) + (row0 / 32u), sout_bytes);
             off += align256(sout_bytes);
         }
 
         const uint32_t* d_omask = nullptr;
         if (mask_bytes > 0u) {
             d_omask = reinterpret_cast<const uint32_t*>(d_dst + off);
-            std::memcpy(h_dst + off, mask_bits.data(), mask_bytes);
+            std::memcpy(h_dst + off, mask_bits.data() + (row0 / 32u), mask_bytes);
             off += align256(mask_bytes);
         }
 
         out_mat.code = code;
-        out_mat.N = N;
-        out_mat.K = K;
+        out_mat.N = N_sub;
+        out_mat.K = K_sub;
         out_mat.rot_in = t.rot_in;
         out_mat.rot_out = t.rot_out;
         out_mat.a8_block_size = archive.a8_block_size();
@@ -587,31 +677,52 @@ struct NcFitqStore {
         return true;
     }
 
-    // Vertically stack compatible FITQ 2.0 projections sharing (code, K, rot_in, sign_in, rot_out) into one matrix.
-    // Folds per-sub-tensor `unit` into `s_row` (`unit = 1.0f`) so output is mathematically identical.
-    // Sets `stacked = false` and returns true if any tensor is incompatible (caller falls back to separate loads).
-    bool upload_stacked_linear(int gi, cudaStream_t stream,
-                               const std::vector<std::pair<std::string, int>>& items,
-                               int expect_K, NcLinearWeight& out, bool& stacked, std::string& err) {
+    bool pack_fitq_matrix_to_host(const FitqTensor& t,
+                                  const uint32_t* d_sin_shared,
+                                  uint8_t* h_dst,
+                                  uint8_t* d_dst,
+                                  size_t buf_bytes,
+                                  FitqDeviceMatrix& out_mat,
+                                  std::string& err) const {
+        if (t.shape.size() != 2) {
+            err = "FITQ tensor " + t.name + " is not 2D";
+            return false;
+        }
+        return pack_fitq_matrix_slice_to_host(
+            t, 0u, static_cast<uint32_t>(t.shape[0]), 0u, static_cast<uint32_t>(t.shape[1]),
+            d_sin_shared, h_dst, d_dst, buf_bytes, out_mat, err);
+    }
+
+    struct StackedSliceItem {
+        std::string name;
+        int full_N = 0;
+        int row0 = 0;
+        int sub_N = 0;
+    };
+
+    // Vertically stack row-sliced FITQ 2.0 projections sharing (code, K, rot_in, sign_in, rot_out) into one matrix.
+    bool upload_stacked_linear_slice(int gi, cudaStream_t stream,
+                                     const std::vector<StackedSliceItem>& items,
+                                     int expect_K, NcLinearWeight& out, bool& stacked, std::string& err) {
         stacked = false;
         if (items.size() < 2u) return true;
         std::vector<const FitqTensor*> ts;
         ts.reserve(items.size());
         int total_N = 0;
         bool any_mask = false;
-        for (const auto& [name, exp_n] : items) {
-            const FitqTensor* t = find_linear_tensor(name);
+        for (const auto& it : items) {
+            const FitqTensor* t = find_linear_tensor(it.name);
             if (!t) {
-                err = "FITQ missing linear tensor: " + name;
+                err = "FITQ missing linear tensor: " + it.name;
                 return false;
             }
-            if (t->shape.size() != 2 || t->shape[0] != exp_n || t->shape[1] != expect_K) {
-                err = "FITQ linear shape mismatch for " + t->name + ": expected [" +
-                      std::to_string(exp_n) + "," + std::to_string(expect_K) + "]";
+            if (t->shape.size() != 2 || t->shape[0] != it.full_N || t->shape[1] != expect_K ||
+                it.row0 < 0 || it.sub_N <= 0 || it.row0 + it.sub_N > it.full_N) {
+                err = "FITQ linear slice shape mismatch for " + t->name;
                 return false;
             }
             ts.push_back(t);
-            total_N += exp_n;
+            total_N += it.sub_N;
             if (!t->output_mask.empty()) any_mask = true;
         }
 
@@ -631,7 +742,8 @@ struct NcFitqStore {
             if (ti.kind != t0.kind) return true;
             if (!is_plain8 && ti.code != t0.code) return true;
             if (ti.rot_in != t0.rot_in || ti.sign_in != t0.sign_in || ti.rot_out != t0.rot_out) return true;
-            if (items[i].second <= 0 || (static_cast<uint32_t>(items[i].second) % row_align) != 0u) return true;
+            if ((static_cast<uint32_t>(items[i].row0) % row_align) != 0u ||
+                (static_cast<uint32_t>(items[i].sub_N) % row_align) != 0u) return true;
         }
 
         const uint32_t N_tot = static_cast<uint32_t>(total_N);
@@ -648,10 +760,12 @@ struct NcFitqStore {
         std::vector<uint32_t> h_sout(t0.rot_out > 1u ? (N_tot / 32u) : 0u, 0u);
         std::vector<uint32_t> h_mask(any_mask ? (N_tot / 32u) : 0u, 0xFFFFFFFFu);
 
-        uint32_t row_off = 0u;
+        uint32_t dst_row = 0u;
         for (size_t idx = 0; idx < ts.size(); ++idx) {
             const FitqTensor& t = *ts[idx];
-            const uint32_t Ni = static_cast<uint32_t>(items[idx].second);
+            const uint32_t full_Ni = static_cast<uint32_t>(items[idx].full_N);
+            const uint32_t src_r0 = static_cast<uint32_t>(items[idx].row0);
+            const uint32_t sub_Ni = static_cast<uint32_t>(items[idx].sub_N);
             std::vector<uint8_t> w_raw, sr_raw, sout_raw;
             auto view_part = [&](const strata::artifact::fitq::FitqPartLoc& loc,
                                  std::vector<uint8_t>& owned,
@@ -672,46 +786,51 @@ struct NcFitqStore {
             const uint8_t* sout_ptr = nullptr; size_t sout_sz = 0;
             if (is_plain8) {
                 if (!view_part(t.u8, w_raw, w_ptr, w_sz)) return false;
-                const size_t need_w = static_cast<size_t>(Ni) * static_cast<size_t>(K);
-                if (w_sz < need_w) { err = "FITQ truncated plain8 weights for " + t.name; return false; }
-                std::memcpy(h_weights.data() + static_cast<size_t>(row_off) * K, w_ptr, need_w);
+                if (w_sz < static_cast<size_t>(full_Ni) * K) { err = "FITQ truncated plain8 weights for " + t.name; return false; }
+                std::memcpy(h_weights.data() + static_cast<size_t>(dst_row) * K,
+                            w_ptr + static_cast<size_t>(src_r0) * K,
+                            static_cast<size_t>(sub_Ni) * K);
             } else {
                 if (!view_part(t.streams, w_raw, w_ptr, w_sz)) return false;
-                const size_t nti = Ni / 16u;
-                const size_t need_w = nti * kt * W * 4u;
-                if (w_sz < need_w) { err = "FITQ truncated packed weights for " + t.name; return false; }
-                auto* dst_u32 = reinterpret_cast<uint32_t*>(h_weights.data()) + static_cast<size_t>(row_off / 16u) * kt * W;
+                const size_t full_nt = full_Ni / 16u;
+                const size_t i0 = src_r0 / 16u;
+                const size_t sub_nt = sub_Ni / 16u;
+                if (w_sz < full_nt * kt * W * 4u) { err = "FITQ truncated packed weights for " + t.name; return false; }
+                auto* dst_u32 = reinterpret_cast<uint32_t*>(h_weights.data()) + static_cast<size_t>(dst_row / 16u) * kt * W;
                 const auto* src_u32 = reinterpret_cast<const uint32_t*>(w_ptr);
                 if (t.tile_order == strata::quant::fitq::TileOrder::InputMajor) {
-                    for (size_t i = 0; i < nti; ++i) {
+                    for (size_t i = 0; i < sub_nt; ++i) {
                         for (size_t j = 0; j < kt; ++j) {
-                            std::memcpy(dst_u32 + (i * kt + j) * W, src_u32 + (j * nti + i) * W, W * sizeof(uint32_t));
+                            std::memcpy(dst_u32 + (i * kt + j) * W,
+                                        src_u32 + (j * full_nt + (i0 + i)) * W,
+                                        W * sizeof(uint32_t));
                         }
                     }
                 } else {
-                    std::memcpy(dst_u32, src_u32, need_w);
+                    std::memcpy(dst_u32, src_u32 + (i0 * kt) * W, sub_nt * kt * W * sizeof(uint32_t));
                 }
             }
             if (!view_part(t.s_row, sr_raw, sr_ptr, sr_sz)) return false;
-            if (sr_sz < static_cast<size_t>(Ni) * sizeof(float)) { err = "FITQ truncated s_row for " + t.name; return false; }
-            const float* sr_f = reinterpret_cast<const float*>(sr_ptr);
+            if (sr_sz < static_cast<size_t>(src_r0 + sub_Ni) * sizeof(float)) { err = "FITQ truncated s_row for " + t.name; return false; }
+            const float* sr_f = reinterpret_cast<const float*>(sr_ptr) + src_r0;
             const float unit_i = is_plain8 ? 1.0f : t.unit;
-            for (uint32_t r = 0u; r < Ni; ++r) {
-                h_srow[row_off + r] = sr_f[r] * unit_i;
+            for (uint32_t r = 0u; r < sub_Ni; ++r) {
+                h_srow[dst_row + r] = sr_f[r] * unit_i;
             }
             if (t0.rot_out > 1u) {
                 if (!view_part(t.out_signs, sout_raw, sout_ptr, sout_sz)) return false;
-                const size_t sb = static_cast<size_t>(Ni / 32u) * 4u;
-                if (sout_sz < sb) { err = "FITQ truncated out_signs for " + t.name; return false; }
-                std::memcpy(h_sout.data() + (row_off / 32u), sout_ptr, sb);
+                const size_t sb = static_cast<size_t>(sub_Ni / 32u) * 4u;
+                if (sout_sz < static_cast<size_t>((src_r0 + sub_Ni) / 32u) * 4u) { err = "FITQ truncated out_signs for " + t.name; return false; }
+                std::memcpy(h_sout.data() + (dst_row / 32u),
+                            reinterpret_cast<const uint32_t*>(sout_ptr) + (src_r0 / 32u), sb);
             }
             if (any_mask && !t.output_mask.empty()) {
                 std::vector<uint32_t> mb;
                 if (!archive.read_output_mask_bits(t, mb, err)) return false;
-                if (mb.size() < Ni / 32u) { err = "FITQ truncated output_mask for " + t.name; return false; }
-                std::memcpy(h_mask.data() + (row_off / 32u), mb.data(), static_cast<size_t>(Ni / 32u) * 4u);
+                if (mb.size() < (src_r0 + sub_Ni) / 32u) { err = "FITQ truncated output_mask for " + t.name; return false; }
+                std::memcpy(h_mask.data() + (dst_row / 32u), mb.data() + (src_r0 / 32u), static_cast<size_t>(sub_Ni / 32u) * 4u);
             }
-            row_off += Ni;
+            dst_row += sub_Ni;
         }
 
         const uint32_t* d_sin = get_or_upload_sign_in(gi, stream, t0.sign_in, err);
@@ -759,41 +878,99 @@ struct NcFitqStore {
         return true;
     }
 
-    bool upload_linear(int gi, cudaStream_t stream, const std::string& base_name,
-                       int expect_N, int expect_K, NcLinearWeight& out, std::string& err) {
+    bool upload_stacked_linear(int gi, cudaStream_t stream,
+                               const std::vector<std::pair<std::string, int>>& items,
+                               int expect_K, NcLinearWeight& out, bool& stacked, std::string& err) {
+        std::vector<StackedSliceItem> slices;
+        slices.reserve(items.size());
+        for (const auto& [name, n] : items) slices.push_back({name, n, 0, n});
+        return upload_stacked_linear_slice(gi, stream, slices, expect_K, out, stacked, err);
+    }
+
+    bool upload_linear_slice(int gi, cudaStream_t stream, const std::string& base_name,
+                             int full_N, int full_K, int row0, int N_sub, int col0, int K_sub,
+                             NcLinearWeight& out, std::string& err) {
         const FitqTensor* t = find_linear_tensor(base_name);
         if (!t) {
             err = "FITQ missing linear tensor: " + base_name;
             return false;
         }
-        if (t->shape.size() != 2 || t->shape[0] != expect_N || t->shape[1] != expect_K) {
-            err = "FITQ linear shape mismatch for " + t->name + ": expected [" +
-                  std::to_string(expect_N) + "," + std::to_string(expect_K) + "]";
+        if (t->shape.size() != 2 || t->shape[0] != full_N || t->shape[1] != full_K ||
+            row0 < 0 || N_sub <= 0 || row0 + N_sub > full_N ||
+            col0 < 0 || K_sub <= 0 || col0 + K_sub > full_K) {
+            err = "FITQ linear slice shape mismatch for " + t->name;
             return false;
         }
         out = NcLinearWeight{};
-        out.N = expect_N;
-        out.K = expect_K;
+        out.N = N_sub;
+        out.K = K_sub;
         if (t->kind == FitqKind::Exact) {
             std::vector<uint16_t> bf;
-            const size_t elems = static_cast<size_t>(expect_N) * static_cast<size_t>(expect_K);
-            if (!read_exact_as_bf16(*t, elems, bf, err)) return false;
-            out.bf16 = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, elems * sizeof(__nv_bfloat16), err));
+            const size_t full_elems = static_cast<size_t>(full_N) * static_cast<size_t>(full_K);
+            if (!read_exact_as_bf16(*t, full_elems, bf, err)) return false;
+            const size_t sub_elems = static_cast<size_t>(N_sub) * static_cast<size_t>(K_sub);
+            std::vector<uint16_t> sub(sub_elems);
+            for (int r = 0; r < N_sub; ++r) {
+                std::memcpy(sub.data() + static_cast<size_t>(r) * K_sub,
+                            bf.data() + static_cast<size_t>(row0 + r) * full_K + col0,
+                            static_cast<size_t>(K_sub) * sizeof(uint16_t));
+            }
+            out.bf16 = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, sub_elems * sizeof(__nv_bfloat16), err));
             if (!out.bf16) return false;
-            const cudaError_t rc = cudaMemcpyAsync(out.bf16, bf.data(), elems * 2u, cudaMemcpyHostToDevice, stream);
+            const cudaError_t rc = cudaMemcpyAsync(out.bf16, sub.data(), sub_elems * 2u, cudaMemcpyHostToDevice, stream);
             if (rc != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess) {
-                err = "FITQ upload exact linear failed: " + t->name;
+                err = "FITQ upload exact linear slice failed: " + t->name;
                 return false;
             }
             out.qtype = NcQuantType::BF16;
             return true;
         }
 
-        // Packed or Plain8 FITQ2 matrix
+        // Packed or Plain8 FITQ2 slice
+        if (row0 == 0 && N_sub == full_N && col0 == 0 && K_sub == full_K) {
+            FitqUploadMatrixDesc probe_desc{};
+            probe_desc.code = (t->kind == FitqKind::Plain8) ? FitqCode::Plain8 : t->code;
+            probe_desc.N = static_cast<uint32_t>(full_N);
+            probe_desc.K = static_cast<uint32_t>(full_K);
+            probe_desc.rot_in = t->rot_in;
+            probe_desc.rot_out = t->rot_out;
+            static const uint32_t kDummyWord = 1u;
+            probe_desc.d_sign_in_shared = (t->rot_in > 1u) ? &kDummyWord : nullptr;
+            probe_desc.h_sign_out = (t->rot_out > 1u) ? &kDummyWord : nullptr;
+            probe_desc.h_output_mask = !t->output_mask.empty() ? &kDummyWord : nullptr;
+            const size_t dev_bytes = strata::kernels::fitq::fitq_matrix_device_bytes(probe_desc);
+            if (dev_bytes == 0u) {
+                err = "FITQ fitq_matrix_device_bytes returned 0 for " + t->name;
+                return false;
+            }
+            void* d_buf = dev_alloc_bytes(gi, dev_bytes, err);
+            if (!d_buf) return false;
+            FitqDeviceMatrix mat{};
+            if (!upload_fitq_matrix_into(gi, stream, *t, d_buf, dev_bytes, mat, err)) return false;
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                err = "FITQ sync failed after uploading " + t->name;
+                return false;
+            }
+            matrices.push_back(mat);
+            out.qtype = NcQuantType::FITQ2;
+            out.fitq_mat = &matrices.back();
+            out.fitq_ws = workspaces[(size_t)gi].get();
+            ++fitq_linear_count;
+            return true;
+        }
+
+        const uint32_t* d_sin = nullptr;
+        if (t->rot_in > 1u) {
+            d_sin = (col0 == 0 && K_sub == full_K)
+                ? get_or_upload_sign_in(gi, stream, t->sign_in, err)
+                : get_or_upload_sign_in_slice(gi, stream, t->sign_in,
+                                              static_cast<uint32_t>(col0), static_cast<uint32_t>(K_sub), err);
+            if (!d_sin) return false;
+        }
         FitqUploadMatrixDesc probe_desc{};
         probe_desc.code = (t->kind == FitqKind::Plain8) ? FitqCode::Plain8 : t->code;
-        probe_desc.N = static_cast<uint32_t>(expect_N);
-        probe_desc.K = static_cast<uint32_t>(expect_K);
+        probe_desc.N = static_cast<uint32_t>(N_sub);
+        probe_desc.K = static_cast<uint32_t>(K_sub);
         probe_desc.rot_in = t->rot_in;
         probe_desc.rot_out = t->rot_out;
         static const uint32_t kDummyWord = 1u;
@@ -801,17 +978,23 @@ struct NcFitqStore {
         probe_desc.h_sign_out = (t->rot_out > 1u) ? &kDummyWord : nullptr;
         probe_desc.h_output_mask = !t->output_mask.empty() ? &kDummyWord : nullptr;
         const size_t dev_bytes = strata::kernels::fitq::fitq_matrix_device_bytes(probe_desc);
-        if (dev_bytes == 0) {
-            err = "FITQ fitq_matrix_device_bytes returned 0 for " + t->name;
+        if (dev_bytes == 0u) {
+            err = "FITQ fitq_matrix_device_bytes returned 0 for slice of " + t->name;
             return false;
         }
-        void* d_buf = dev_alloc_bytes(gi, dev_bytes, err);
+        uint8_t* d_buf = static_cast<uint8_t*>(dev_alloc_bytes(gi, dev_bytes, err));
         if (!d_buf) return false;
 
+        std::vector<uint8_t> h_stage(dev_bytes);
         FitqDeviceMatrix mat{};
-        if (!upload_fitq_matrix_into(gi, stream, *t, d_buf, dev_bytes, mat, err)) return false;
-        if (cudaStreamSynchronize(stream) != cudaSuccess) {
-            err = "FITQ sync failed after uploading " + t->name;
+        if (!pack_fitq_matrix_slice_to_host(*t, static_cast<uint32_t>(row0), static_cast<uint32_t>(N_sub),
+                                            static_cast<uint32_t>(col0), static_cast<uint32_t>(K_sub),
+                                            d_sin, h_stage.data(), d_buf, dev_bytes, mat, err)) {
+            return false;
+        }
+        if (cudaMemcpyAsync(d_buf, h_stage.data(), dev_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "FITQ H2D upload failed for slice of " + t->name;
             return false;
         }
         matrices.push_back(mat);
@@ -822,29 +1005,49 @@ struct NcFitqStore {
         return true;
     }
 
+    bool upload_linear(int gi, cudaStream_t stream, const std::string& base_name,
+                       int expect_N, int expect_K, NcLinearWeight& out, std::string& err) {
+        return upload_linear_slice(gi, stream, base_name, expect_N, expect_K, 0, expect_N, 0, expect_K, out, err);
+    }
+
+    bool upload_conv1d_split_slice(int gi, cudaStream_t stream, const std::string& name,
+                                   int full_dq, int full_dk, int full_dv, int rank, int tp_size,
+                                   __nv_bfloat16*& q_conv, __nv_bfloat16*& k_conv, __nv_bfloat16*& v_conv,
+                                   std::string& err) {
+        if (tp_size <= 0 || rank < 0 || rank >= tp_size ||
+            (full_dq % tp_size) != 0 || (full_dk % tp_size) != 0 || (full_dv % tp_size) != 0) {
+            err = "FITQ conv1d slice invalid tp_size for " + name;
+            return false;
+        }
+        const FitqTensor* t = archive.find(name);
+        if (!t) { err = "FITQ missing conv1d tensor: " + name; return false; }
+        const size_t full_nq = static_cast<size_t>(full_dq) * 4u;
+        const size_t full_nk = static_cast<size_t>(full_dk) * 4u;
+        const size_t full_nv = static_cast<size_t>(full_dv) * 4u;
+        std::vector<uint16_t> bf;
+        if (!read_exact_as_bf16(*t, full_nq + full_nk + full_nv, bf, err)) return false;
+        const size_t sub_nq = full_nq / static_cast<size_t>(tp_size);
+        const size_t sub_nk = full_nk / static_cast<size_t>(tp_size);
+        const size_t sub_nv = full_nv / static_cast<size_t>(tp_size);
+        q_conv = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, sub_nq * 2u, err));
+        k_conv = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, sub_nk * 2u, err));
+        v_conv = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, sub_nv * 2u, err));
+        if (!q_conv || !k_conv || !v_conv) return false;
+        if (cudaMemcpyAsync(q_conv, bf.data() + static_cast<size_t>(rank) * sub_nq, sub_nq * 2u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(k_conv, bf.data() + full_nq + static_cast<size_t>(rank) * sub_nk, sub_nk * 2u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(v_conv, bf.data() + full_nq + full_nk + static_cast<size_t>(rank) * sub_nv, sub_nv * 2u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "FITQ upload conv1d slice failed: " + name;
+            return false;
+        }
+        return true;
+    }
+
     bool upload_conv1d_split(int gi, cudaStream_t stream, const std::string& name,
                              int dq, int dk, int dv,
                              __nv_bfloat16*& q_conv, __nv_bfloat16*& k_conv, __nv_bfloat16*& v_conv,
                              std::string& err) {
-        const FitqTensor* t = archive.find(name);
-        if (!t) { err = "FITQ missing conv1d tensor: " + name; return false; }
-        const size_t nq = static_cast<size_t>(dq) * 4u;
-        const size_t nk = static_cast<size_t>(dk) * 4u;
-        const size_t nv = static_cast<size_t>(dv) * 4u;
-        std::vector<uint16_t> bf;
-        if (!read_exact_as_bf16(*t, nq + nk + nv, bf, err)) return false;
-        q_conv = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, nq * 2u, err));
-        k_conv = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, nk * 2u, err));
-        v_conv = static_cast<__nv_bfloat16*>(dev_alloc_bytes(gi, nv * 2u, err));
-        if (!q_conv || !k_conv || !v_conv) return false;
-        if (cudaMemcpyAsync(q_conv, bf.data(), nq * 2u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-            cudaMemcpyAsync(k_conv, bf.data() + nq, nk * 2u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-            cudaMemcpyAsync(v_conv, bf.data() + nq + nk, nv * 2u, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-            cudaStreamSynchronize(stream) != cudaSuccess) {
-            err = "FITQ upload conv1d failed: " + name;
-            return false;
-        }
-        return true;
+        return upload_conv1d_split_slice(gi, stream, name, dq, dk, dv, 0, 1, q_conv, k_conv, v_conv, err);
     }
 
     bool upload_wide_conn(int gi, cudaStream_t stream, const std::string& prefix, int R,
@@ -858,12 +1061,18 @@ struct NcFitqStore {
         return true;
     }
 
-    bool upload_moe_experts(int gi, cudaStream_t stream, const std::string& exp_prefix,
-                            const NcConfig& cfg,
-                            const FitqMoeLayerDevice*& out_layer, size_t& out_bytes, std::string& err) {
-        const uint32_t E = static_cast<uint32_t>(cfg.num_experts);
-        const uint32_t L = static_cast<uint32_t>(cfg.expert_latent_dim);
-        const uint32_t I = static_cast<uint32_t>(cfg.expert_hidden_dim);
+    bool upload_moe_experts_sharded(int gi, cudaStream_t stream, const std::string& exp_prefix,
+                                    const NcConfig& full_cfg, int rank, int tp_size,
+                                    const FitqMoeLayerDevice*& out_layer, size_t& out_bytes, std::string& err) {
+        const uint32_t E = static_cast<uint32_t>(full_cfg.num_experts);
+        const uint32_t L = static_cast<uint32_t>(full_cfg.expert_latent_dim);
+        const uint32_t I_full = static_cast<uint32_t>(full_cfg.expert_hidden_dim);
+        if (tp_size <= 0 || rank < 0 || rank >= tp_size || (I_full % static_cast<uint32_t>(tp_size)) != 0u) {
+            err = "FITQ MoE TP sharding invalid tp_size";
+            return false;
+        }
+        const uint32_t I_sub = I_full / static_cast<uint32_t>(tp_size);
+        const uint32_t I_off = static_cast<uint32_t>(rank) * I_sub;
 
         std::vector<const FitqTensor*> w1_t(E, nullptr), w2_t(E, nullptr);
         std::vector<size_t> w1_off(E, 0), w1_sz(E, 0), w2_off(E, 0), w2_sz(E, 0);
@@ -887,10 +1096,10 @@ struct NcFitqStore {
                 err = "FITQ MoE expert " + ep + " must be packed or plain8";
                 return false;
             }
-            if (w1_t[e]->shape.size() != 2 || w1_t[e]->shape[0] != static_cast<int64_t>(I) ||
+            if (w1_t[e]->shape.size() != 2 || w1_t[e]->shape[0] != static_cast<int64_t>(I_full) ||
                 w1_t[e]->shape[1] != static_cast<int64_t>(L) ||
                 w2_t[e]->shape.size() != 2 || w2_t[e]->shape[0] != static_cast<int64_t>(L) ||
-                w2_t[e]->shape[1] != static_cast<int64_t>(I)) {
+                w2_t[e]->shape[1] != static_cast<int64_t>(I_full)) {
                 err = "FITQ MoE expert shape mismatch at " + ep;
                 return false;
             }
@@ -902,11 +1111,11 @@ struct NcFitqStore {
                 all_share_w1_sign = false;
             }
 
-            auto calc_sz = [](const FitqTensor& t) -> size_t {
+            auto calc_sz = [](const FitqTensor& t, uint32_t N_sub, uint32_t K_sub) -> size_t {
                 FitqUploadMatrixDesc d{};
                 d.code = (t.kind == FitqKind::Plain8) ? FitqCode::Plain8 : t.code;
-                d.N = static_cast<uint32_t>(t.shape[0]);
-                d.K = static_cast<uint32_t>(t.shape[1]);
+                d.N = N_sub;
+                d.K = K_sub;
                 d.rot_in = t.rot_in;
                 d.rot_out = t.rot_out;
                 d.d_sign_in_shared = (t.rot_in > 1u) ? &kDummyWord : nullptr;
@@ -914,8 +1123,8 @@ struct NcFitqStore {
                 d.h_output_mask = !t.output_mask.empty() ? &kDummyWord : nullptr;
                 return strata::kernels::fitq::fitq_matrix_device_bytes(d);
             };
-            w1_sz[e] = calc_sz(*w1_t[e]);
-            w2_sz[e] = calc_sz(*w2_t[e]);
+            w1_sz[e] = calc_sz(*w1_t[e], I_sub, L);
+            w2_sz[e] = calc_sz(*w2_t[e], L, I_sub);
             if (w1_sz[e] == 0 || w2_sz[e] == 0) {
                 err = "FITQ invalid MoE expert matrix size at " + ep;
                 return false;
@@ -939,12 +1148,12 @@ struct NcFitqStore {
         FitqMoeLayerDevice layer{};
         layer.n_experts = E;
         layer.hidden_dim = L;
-        layer.inter_dim = I;
+        layer.inter_dim = I_sub;
         layer.a8_block_size = archive.a8_block_size();
         layer.fused_gate_up = true;
         layer.interleaved_gate_up = false;
         layer.activation = FitqMoeActivation::Relu2;
-        layer.relu2_clamp_scale = cfg.clamp_scale;
+        layer.relu2_clamp_scale = full_cfg.clamp_scale;
         if (all_share_w1_sign) {
             layer.shared_gu_rot_in = shared_w1_rot;
             layer.d_shared_gu_sign_in = get_or_upload_sign_in(gi, stream, shared_w1_sign, err);
@@ -980,12 +1189,14 @@ struct NcFitqStore {
                 if (!w1_sin[e]) return false;
             }
             if (w2_t[e]->rot_in > 1u) {
-                w2_sin[e] = get_or_upload_sign_in(gi, stream, w2_t[e]->sign_in, err);
+                w2_sin[e] = (tp_size == 1)
+                    ? get_or_upload_sign_in(gi, stream, w2_t[e]->sign_in, err)
+                    : get_or_upload_sign_in_slice(gi, stream, w2_t[e]->sign_in, I_off, I_sub, err);
                 if (!w2_sin[e]) return false;
             }
         }
 
-        // Batch experts in bounded ~150 MiB host chunks, transposing & packing in parallel across CPU cores
+        // Batch experts in bounded host chunks, transposing & packing in parallel across CPU cores
         // and uploading each batch in a single contiguous H2D DMA transfer.
         constexpr uint32_t kBatch = 64u;
         size_t max_batch_bytes = 0u;
@@ -996,7 +1207,8 @@ struct NcFitqStore {
             max_batch_bytes = std::max(max_batch_bytes, b_end - b_start);
         }
         std::vector<uint8_t> h_stage(max_batch_bytes);
-        const uint32_t n_threads = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+        const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+        const uint32_t n_threads = std::min<uint32_t>(tp_size > 1 ? 4u : 8u, hw);
 
         for (uint32_t e0 = 0u; e0 < E; e0 += kBatch) {
             const uint32_t e1 = std::min<uint32_t>(E, e0 + kBatch);
@@ -1011,14 +1223,14 @@ struct NcFitqStore {
                 for (uint32_t e = e0 + tid; e < e1; e += n_workers) {
                     if (failed.load(std::memory_order_relaxed)) return;
                     std::string lerr;
-                    if (!pack_fitq_matrix_to_host(*w1_t[e], w1_sin[e],
-                                                  h_stage.data() + (w1_off[e] - b_start),
-                                                  d_base + w1_off[e], w1_sz[e],
-                                                  layer.h_gate_up[e], lerr) ||
-                        !pack_fitq_matrix_to_host(*w2_t[e], w2_sin[e],
-                                                  h_stage.data() + (w2_off[e] - b_start),
-                                                  d_base + w2_off[e], w2_sz[e],
-                                                  layer.h_down[e], lerr)) {
+                    if (!pack_fitq_matrix_slice_to_host(*w1_t[e], I_off, I_sub, 0u, L, w1_sin[e],
+                                                        h_stage.data() + (w1_off[e] - b_start),
+                                                        d_base + w1_off[e], w1_sz[e],
+                                                        layer.h_gate_up[e], lerr) ||
+                        !pack_fitq_matrix_slice_to_host(*w2_t[e], 0u, L, I_off, I_sub, w2_sin[e],
+                                                        h_stage.data() + (w2_off[e] - b_start),
+                                                        d_base + w2_off[e], w2_sz[e],
+                                                        layer.h_down[e], lerr)) {
                         failed.store(true, std::memory_order_relaxed);
                         std::lock_guard<std::mutex> lk(err_mu);
                         if (first_err.empty()) first_err = lerr;
@@ -1067,6 +1279,12 @@ struct NcFitqStore {
         out_bytes = total_bytes;
         fitq_expert_count += E;
         return true;
+    }
+
+    bool upload_moe_experts(int gi, cudaStream_t stream, const std::string& exp_prefix,
+                            const NcConfig& cfg,
+                            const FitqMoeLayerDevice*& out_layer, size_t& out_bytes, std::string& err) {
+        return upload_moe_experts_sharded(gi, stream, exp_prefix, cfg, 0, 1, out_layer, out_bytes, err);
     }
 };
 

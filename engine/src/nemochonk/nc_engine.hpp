@@ -30,6 +30,8 @@ struct NcEngineOpts {
     int peer_device = -1;               // >=0: asymmetric Peer Experts GPU (all dense/KV on gpu_ids[0], cold MoE tier on peer_device)
     int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware mapped-flag handoff
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
+    int tp_size = 0;                    // --tp 0|1|2: 0 = auto (FITQ 2.0 TP2 on 2 P2P GPUs, else layer-split), 1 = split, 2 = force TP2
+    int tp_replicate_shared = -1;       // --tp-replicate-shared -1|0|1: -1 = auto (shard on direct P2P, replicate on host fallback)
     int max_ctx = 262144;               // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
@@ -105,6 +107,9 @@ struct NcPlacementSummary {
     int peer_slots_per_moe = 0;
     int total_peer_experts = 0;
     bool peer_direct_signal = false;
+    int tp_size = 1;
+    bool tp_direct_p2p = false;
+    bool tp_replicate_shared = false;
     bool mtp_loaded = false;
     bool eprof_loaded = false;
 };
@@ -371,7 +376,11 @@ private:
                             std::string& err);
 
     struct Impl;
+    struct Tp2;
+    bool load_impl(const NcEngineOpts& opts, int tp_rank, int tp_world, bool tp_rep_shared,
+                   const uint8_t* shared_tok_emb, std::string& err);
     std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Tp2> tp2_;
     NcConfig cfg_;
     NcEngineOpts opts_;
     NcPlacementSummary placement_;

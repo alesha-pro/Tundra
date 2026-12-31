@@ -3266,6 +3266,93 @@ static bool test_hf_fitq_config_parser() {
     return ok;
 }
 
+static bool test_fitq2_tp2_shard_layout() {
+    // Verify NemoChonk TP2 halving keeps every FITQ 2.0 sharded dimension aligned to the 128-element Hadamard block.
+    NcConfig cfg;
+    bool ok = true;
+    ok &= (cfg.n_heads % 2 == 0) && (((cfg.n_heads / 2) * cfg.head_dim) % 128 == 0);
+    ok &= (cfg.gdp_n_qk_heads % 2 == 0) && (cfg.gdp_n_v_heads % 2 == 0);
+    ok &= ((cfg.gdp_q_dim() / 2) % 128 == 0) && ((cfg.gdp_k_dim() / 2) % 128 == 0);
+    ok &= ((cfg.gdp_v_dim() / 2) % 128 == 0) && ((cfg.gdp_o_dim() / 2) % 128 == 0);
+    ok &= ((cfg.hidden_dim / 2) % 128 == 0) && ((cfg.expert_hidden_dim / 2) % 128 == 0);
+    ok &= ((cfg.vocab_size / 2) % 128 == 0);
+
+    // Verify 16x16 tile extraction matches for both InputMajor and OutputMajor row/col sharding.
+    constexpr size_t N = 256, K = 256, W = 12;
+    constexpr size_t nt = N / 16, kt = K / 16;
+    std::vector<uint32_t> om(nt * kt * W), im(nt * kt * W);
+    for (size_t i = 0; i < nt; ++i) {
+        for (size_t j = 0; j < kt; ++j) {
+            for (size_t w = 0; w < W; ++w) {
+                const uint32_t val = static_cast<uint32_t>((i << 16) | (j << 8) | w);
+                om[(i * kt + j) * W + w] = val;
+                im[(j * nt + i) * W + w] = val;
+            }
+        }
+    }
+    auto check_slice = [&](size_t row0, size_t n_sub, size_t col0, size_t k_sub) -> bool {
+        const size_t i0 = row0 / 16, j0 = col0 / 16;
+        const size_t nt_s = n_sub / 16, kt_s = k_sub / 16;
+        std::vector<uint32_t> from_om(nt_s * kt_s * W), from_im(nt_s * kt_s * W);
+        for (size_t i = 0; i < nt_s; ++i) {
+            for (size_t j = 0; j < kt_s; ++j) {
+                std::memcpy(&from_om[(i * kt_s + j) * W], &om[((i0 + i) * kt + (j0 + j)) * W], W * sizeof(uint32_t));
+                std::memcpy(&from_im[(i * kt_s + j) * W], &im[((j0 + j) * nt + (i0 + i)) * W], W * sizeof(uint32_t));
+            }
+        }
+        return from_om == from_im;
+    };
+    ok &= check_slice(0, N / 2, 0, K) && check_slice(N / 2, N / 2, 0, K);
+    ok &= check_slice(0, N, 0, K / 2) && check_slice(0, N, K / 2, K / 2);
+
+    // Verify block-128 Hadamard + sign_out + output_mask + s_row additivity under K-sharding (row-parallel TP2).
+    auto fwht128 = [](std::vector<double>& v) {
+        for (size_t b = 0; b < v.size(); b += 128) {
+            for (size_t len = 1; len < 128; len <<= 1) {
+                for (size_t i = b; i < b + 128; i += 2 * len) {
+                    for (size_t j = 0; j < len; ++j) {
+                        const double a = v[i + j], c = v[i + j + len];
+                        v[i + j] = a + c;
+                        v[i + j + len] = a - c;
+                    }
+                }
+            }
+        }
+    };
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    std::vector<double> Wmat(N * K), x(K), srow(N), sout(N), mask(N);
+    for (double& v : Wmat) v = dist(rng);
+    for (double& v : x) v = dist(rng);
+    for (double& v : srow) v = 0.5 + std::fabs(dist(rng));
+    for (size_t i = 0; i < N; ++i) {
+        sout[i] = (rng() & 1) ? 1.0 : -1.0;
+        mask[i] = (i % 7 == 0) ? 0.0 : 1.0;
+    }
+    auto eval_range = [&](size_t c0, size_t c1) {
+        std::vector<double> y(N, 0.0);
+        for (size_t r = 0; r < N; ++r) {
+            double acc = 0.0;
+            for (size_t c = c0; c < c1; ++c) acc += Wmat[r * K + c] * x[c];
+            y[r] = acc;
+        }
+        fwht128(y);
+        for (size_t r = 0; r < N; ++r) y[r] = y[r] * sout[r] * srow[r] * mask[r];
+        return y;
+    };
+    auto y_full = eval_range(0, K);
+    auto y_r0   = eval_range(0, K / 2);
+    auto y_r1   = eval_range(K / 2, K);
+    double max_err = 0.0;
+    for (size_t r = 0; r < N; ++r) {
+        max_err = std::max(max_err, std::fabs(y_full[r] - (y_r0[r] + y_r1[r])));
+    }
+    ok &= (max_err < 1e-11);
+    std::printf("[%s] FITQ2 TP2 shard layout & block-128 Hadamard additivity (max_err=%.3e)\n",
+                ok ? "PASS" : "FAIL", max_err);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3318,6 +3405,7 @@ int main() {
     ok &= test_ncx_tmax_clamp_11238();
     ok &= test_iq1s_codec_parity();
     ok &= test_hf_fitq_config_parser();
+    ok &= test_fitq2_tp2_shard_layout();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
