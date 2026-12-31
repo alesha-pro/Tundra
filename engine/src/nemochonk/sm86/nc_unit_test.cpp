@@ -1000,6 +1000,76 @@ static bool test_split_policy() {
     return true;
 }
 
+// The serve loop's calls on token vectors alone, checked against the rows the KV caches would really hold.
+static bool test_prefix_history() {
+    using Tok = TekkenTokenizer;
+    struct Point { int pos=0; uint64_t cvec_key=0, lora_key=0; std::vector<int> state; };
+    NcPrefixHistory<Point> h;
+    std::vector<int> kv;
+    bool ok=true;
+    auto feed=[&](const std::vector<int>& ids,int to){
+        const auto from=ids.begin()+long(kv.size());
+        if(h.capture)h.tokens.insert(h.tokens.end(),from,ids.begin()+to);
+        kv.insert(kv.end(),from,ids.begin()+to);
+    };
+    uint64_t key=0, lora=0;
+    auto save=[&]{ if(h.can_save(int(kv.size())))h.save({int(kv.size()),key,lora,kv}); };
+    auto turn=[&](std::vector<int> ids,bool drafts=false){
+        const int n=int(ids.size());
+        const auto* at=h.resume(ids.data(),n,key,lora);
+        if(at)kv=at->state;
+        else { h.clear(); h.capture=true; kv.clear(); }
+        const int reused=int(kv.size());
+        ok &= reused<n && std::equal(kv.begin(),kv.end(),ids.begin());
+        const int split=nc_prefix_split_pos(ids.data(),n,reused,Tok::ID_EOS,Tok::ID_INST_END);
+        if(split){ feed(ids,split); save(); }
+        feed(ids,n); save();
+        // Accepted drafts reach the KV caches without passing through forward_tokens.
+        if(drafts)kv.insert(kv.end(),{900,901,902});
+        ids.push_back(903); ids.insert(ids.begin()+n,kv.begin()+n,kv.end());
+        feed(ids,int(ids.size())); save();
+        return reused;
+    };
+    auto message=[](std::vector<int>& ids,int open,int close,int first,int count){
+        ids.push_back(open);
+        for(int i=0;i<count;++i)ids.push_back(first+i);
+        ids.push_back(close);
+    };
+    // Issue #22: five turns, reasoning off. The empty [THINK][/THINK] tail is not repeated by the next request.
+    std::vector<int> chat{Tok::ID_BOS}, last;
+    const int want[]={0,326,653,980,1307}, length[]={328,655,982,1309,1636};
+    for(int t=0;t<5;++t){
+        message(chat,Tok::ID_INST,Tok::ID_INST_END,1000,323);
+        last=chat; last.push_back(Tok::ID_THINK); last.push_back(Tok::ID_THINK_END);
+        const int got=turn(last);
+        std::printf("  turn %d: %d tokens, %d reused\n",t+1,int(last.size()),got);
+        ok &= int(last.size())==length[t] && got==want[t];
+        chat.push_back(1500); chat.push_back(Tok::ID_EOS);
+    }
+    ok &= turn(last)==1634;                              // the same request again
+    auto edited=last; edited[400]=7777;
+    ok &= turn(edited)==326;                             // an old message changed
+    key=7; ok &= turn(edited)==0 && turn(edited)==1634;  // under another control vector it starts over
+    key=0; ok &= turn(edited)==0;
+    lora=9; ok &= turn(edited)==0 && turn(edited)==1634; // and so under other LoRA scales
+    lora=0; ok &= turn(edited)==0;
+    ok &= turn({Tok::ID_BOS,Tok::ID_INST,42,Tok::ID_INST_END})==0;
+    // Agent turns with reasoning and accepted drafts: only the reply and the new tool result are read.
+    std::vector<int> agent{Tok::ID_BOS};
+    message(agent,Tok::ID_INST,Tok::ID_INST_END,2000,300);
+    for(int t=0;t<5;++t){
+        const int before=t?int(agent.size()):0;
+        if(t){
+            message(agent,Tok::ID_THINK,Tok::ID_THINK_END,3000,20);
+            agent.push_back(Tok::ID_TOOL_CALLS); agent.push_back(3100+t); agent.push_back(Tok::ID_EOS);
+            message(agent,Tok::ID_TOOL_RESULTS,Tok::ID_TOOL_RESULTS_END,4000+t,500);
+        }
+        ok &= turn(agent,true)==before && h.saved.size()<=h.kMax;
+    }
+    std::printf("[PASS/CHECK] prefix history: issue 22 turns, retry, edit, new chat, tool turns exact=%d\n",int(ok));
+    return ok;
+}
+
 // Optional checkpoint test on one 24 GiB card. Staging guarantees the same
 // prefill arithmetic when four slots move between the fixed and borrowed sets.
 // Each cycle appends to the existing state rather than resetting the engine.
@@ -1336,6 +1406,7 @@ int main(int argc,char** argv) {
     ok &= test_q8_block32_linear();
     ok &= test_split_q6();
     ok &= test_split_policy();
+    ok &= test_prefix_history();
     ok &= test_grouped_cpu_mxfp4();
     ok &= test_sk_gpu_vs_cpu_parity();
     ok &= test_parallel_moe_router();

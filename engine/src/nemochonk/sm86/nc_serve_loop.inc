@@ -595,8 +595,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache = true)
                         break;
                     }
                     off += chunk;
-                    // The Ampere backend keeps a single strict prefix. Saving
-                    // the entire request instead would prevent an exact retry.
+                    // An exact retry resumes here: the point saved after the whole
+                    // request leaves nothing to read.
 #ifdef NC_SM86_HTTP
                     constexpr int min_checkpoint = 1;
 #else
