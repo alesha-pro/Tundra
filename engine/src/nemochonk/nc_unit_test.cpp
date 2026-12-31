@@ -3424,6 +3424,23 @@ static bool test_cpu_vision_gemm_and_attn() {
     return ok;
 }
 
+static bool test_parallel_opts_validation() {
+    NcEngine eng;
+    NcEngineOpts bad_n;
+    bad_n.parallel_slots = 5;
+    std::string err;
+    bool ok = !eng.load(bad_n, err) && err.find("--parallel") != std::string::npos;
+
+    NcEngineOpts bad_m;
+    bad_m.parallel_slots = 2;
+    bad_m.parallel_mode = "bogus";
+    err.clear();
+    ok &= !eng.load(bad_m, err) && err.find("--parallel-mode") != std::string::npos;
+
+    std::printf("[%s] Multi-slot parallel option validation (batch|swap, 1..4)\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3478,6 +3495,7 @@ int main() {
     ok &= test_hf_fitq_config_parser();
     ok &= test_fitq2_tp2_shard_layout();
     ok &= test_cpu_vision_gemm_and_attn();
+    ok &= test_parallel_opts_validation();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

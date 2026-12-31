@@ -482,6 +482,7 @@ struct GpuCtx {
     NcLinearWeight output_w;
     __nv_bfloat16* d_final_h = nullptr;
     __nv_bfloat16* d_saved_last_h = nullptr;
+    __nv_bfloat16* d_mtp_prev_h = nullptr;
     __nv_bfloat16* d_mtp_concat = nullptr;
     __nv_bfloat16* d_mtp_x = nullptr;
     __nv_bfloat16* d_mtp_res = nullptr;
@@ -706,6 +707,67 @@ struct NcEngine::Impl {
     std::vector<DsaCache> dsa_caches;
     MtpWeights mtp;
 
+    // Extra per-slot GPU state banks for --parallel N --parallel-mode batch (indices 1..N-1).
+    // Heap-allocated via unique_ptr so device pointers and NcVmmRange addresses stay fixed for CUDA graphs.
+    struct GpuSlotBank {
+        std::vector<GdpState> gdp_states;
+        std::vector<DsaCache> dsa_caches;
+        DsaCache mtp_cache;
+        std::vector<DsaCache*> elastic_dsas;
+        int kv_mapped_tokens = 0;
+        __nv_bfloat16* d_saved_last_h = nullptr;
+        __nv_bfloat16* d_mtp_x = nullptr;
+        NcRollbackDesc* d_rb_desc = nullptr;
+        int n_rb_desc = 0;
+        size_t rb_max_bytes = 0;
+    };
+    std::vector<std::unique_ptr<GpuSlotBank>> extra_slots;
+
+    // Per-slot metadata & optional host-RAM state snapshot (used for --parallel-mode swap and non-TP2 slots).
+    struct HostSlotSnap {
+        bool valid = false;
+        int cur_pos = 0;
+        int mtp_pos = 0;
+        std::vector<int> active_tokens;
+        std::vector<std::vector<uint8_t>> gdp_q, gdp_k, gdp_v, gdp_ssm;
+        std::vector<std::vector<uint8_t>> dsa_k, dsa_v, dsa_idx;
+        std::vector<uint8_t> mtp_k, mtp_v, mtp_idx;
+        std::vector<uint16_t> saved_last_h;
+        double mtp_accept_ema = 0.70;
+        int mtp_eff_depth = 3;
+        int mtp_cooldown = 0;
+        uint64_t last_use = 0;
+    };
+    int active_slot_idx = 0;
+    uint64_t slot_lru_clock = 0;
+    std::vector<HostSlotSnap> swap_slots;
+
+    GdpState& slot_gdp_state(int slot, int gdp_idx) {
+        return (slot <= 0 || (size_t)(slot - 1) >= extra_slots.size())
+            ? gdp_states[(size_t)gdp_idx]
+            : extra_slots[(size_t)(slot - 1)]->gdp_states[(size_t)gdp_idx];
+    }
+    DsaCache& slot_dsa_cache(int slot, int dsa_idx) {
+        return (slot <= 0 || (size_t)(slot - 1) >= extra_slots.size())
+            ? dsa_caches[(size_t)dsa_idx]
+            : extra_slots[(size_t)(slot - 1)]->dsa_caches[(size_t)dsa_idx];
+    }
+    DsaCache& slot_mtp_cache(int slot) {
+        return (slot <= 0 || (size_t)(slot - 1) >= extra_slots.size())
+            ? mtp.cache
+            : extra_slots[(size_t)(slot - 1)]->mtp_cache;
+    }
+    __nv_bfloat16* slot_saved_last_h(int slot) {
+        return (slot <= 0 || (size_t)(slot - 1) >= extra_slots.size())
+            ? gpus.back().d_saved_last_h
+            : extra_slots[(size_t)(slot - 1)]->d_saved_last_h;
+    }
+    __nv_bfloat16* slot_mtp_x(int slot) {
+        return (slot <= 0 || (size_t)(slot - 1) >= extra_slots.size())
+            ? gpus.back().d_mtp_x
+            : extra_slots[(size_t)(slot - 1)]->d_mtp_x;
+    }
+
     std::unique_ptr<uint8_t[]> tok_emb_raw;
     const uint8_t* tok_emb_ext = nullptr;
     NcQuantType tok_emb_qtype = NcQuantType::BF16;
@@ -878,7 +940,8 @@ struct NcEngine::Impl {
         return true;
     }
 
-    bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
+    bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err,
+                         std::vector<DsaCache*>* target_elastic = nullptr, int* target_mapped = nullptr) {
         dc.kv_type = opts.kv_type;
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
         if (!opts.elastic) {
@@ -902,8 +965,10 @@ struct NcEngine::Impl {
         dc.idx_k_cache = reinterpret_cast<__nv_bfloat16*>(dc.idx_vmm.base());
         const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
         if (!map_dsa_to_tokens(g, dc, cfg, init_tok, nullptr, 0, err)) return false;
-        g.elastic_dsas.push_back(&dc);
-        g.kv_mapped_tokens = std::max(g.kv_mapped_tokens, init_tok);
+        auto& elist = target_elastic ? *target_elastic : g.elastic_dsas;
+        int& mapped = target_mapped ? *target_mapped : g.kv_mapped_tokens;
+        elist.push_back(&dc);
+        mapped = std::max(mapped, init_tok);
         return true;
     }
 
@@ -926,6 +991,113 @@ struct NcEngine::Impl {
                 mp->promo_count = 0;
             }
         }
+    }
+
+    bool ensure_slot_kv_mapped(int slot, int need_tokens, const NcConfig& cfg, const NcEngineOpts& opts,
+                               NcStats& stats, std::string& err) {
+        if (slot <= 0 || (size_t)(slot - 1) >= extra_slots.size()) {
+            return ensure_kv_mapped(need_tokens, cfg, opts, stats, err);
+        }
+        if (!opts.elastic) return true;
+        auto& sb = *extra_slots[(size_t)(slot - 1)];
+        const int step = std::max(1024, opts.kv_init_tokens);
+        const int target = std::min(opts.max_ctx, ((need_tokens + step - 1) / step) * step);
+        if (sb.elastic_dsas.empty() || target <= sb.kv_mapped_tokens) return true;
+        const size_t reserve_bytes = std::max<size_t>(256ULL << 20, (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0));
+        auto& g = gpus[0];
+        drain_elastic_gpu(g);
+        for (DsaCache* dc : sb.elastic_dsas) {
+            if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, reserve_bytes, err)) return false;
+        }
+        sb.kv_mapped_tokens = target;
+        return true;
+    }
+
+    void shrink_slot_kv_to_init(int slot, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats) {
+        if (slot <= 0 || (size_t)(slot - 1) >= extra_slots.size()) {
+            shrink_kv_to_init(cfg, opts, stats);
+            return;
+        }
+        if (!opts.elastic) return;
+        auto& sb = *extra_slots[(size_t)(slot - 1)];
+        const int init_tok = std::min(opts.max_ctx, std::max(256, opts.kv_init_tokens));
+        if (sb.elastic_dsas.empty() || sb.kv_mapped_tokens <= init_tok) return;
+        auto& g = gpus[0];
+        drain_elastic_gpu(g);
+        const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, opts.kv_type);
+        for (DsaCache* dc : sb.elastic_dsas) {
+            const uint64_t gran = dc->k_vmm.granularity();
+            auto shrink_one = [&](NcVmmRange& r, size_t row_bytes) {
+                const int64_t keep = kv_chunks_for_bytes(init_tok, row_bytes, gran);
+                for (int64_t c = r.chunks() - 1; c >= keep; --c) {
+                    uint64_t h = r.unmap(c);
+                    if (h != 0) nc_vmm_chunk_free(h);
+                }
+            };
+            shrink_one(dc->k_vmm, kv_row_b);
+            shrink_one(dc->v_vmm, kv_row_b);
+            shrink_one(dc->idx_vmm, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16));
+        }
+        sb.kv_mapped_tokens = init_tok;
+    }
+
+    void reset_slot_gpu_state(int slot, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats) {
+        for (int b = 0; b < (int)blocks.size(); ++b) {
+            const auto& bw = blocks[(size_t)b];
+            if (bw.spec.mixer != MixerKind::GDP) continue;
+            auto& g = gpus[(size_t)bw.gpu_slot];
+            cudaSetDevice(g.dev_id);
+            auto& gs = slot_gdp_state(slot, bw.spec.gdp_idx);
+            cudaMemsetAsync(gs.q_conv, 0, (size_t)cfg.gdp_q_dim() * 3u * 2u, g.stream);
+            cudaMemsetAsync(gs.k_conv, 0, (size_t)cfg.gdp_k_dim() * 3u * 2u, g.stream);
+            cudaMemsetAsync(gs.v_conv, 0, (size_t)cfg.gdp_v_dim() * 3u * 2u, g.stream);
+            cudaMemsetAsync(gs.ssm, 0, (size_t)cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * sizeof(float), g.stream);
+        }
+        shrink_slot_kv_to_init(slot, cfg, opts, stats);
+        for (auto& g : gpus) {
+            cudaSetDevice(g.dev_id);
+            cudaStreamSynchronize(g.stream);
+        }
+    }
+
+    bool alloc_extra_slot_banks(int n_slots, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
+        if (n_slots <= 1 || gpus.size() != 1u) return true;
+        auto& g = gpus[0];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        const int H = cfg.dim;
+        const bool need_hist = (opts.load_mtp || opts.lookup_min_match > 0);
+        extra_slots.reserve((size_t)(n_slots - 1));
+        for (int s = 1; s < n_slots; ++s) {
+            auto sb = std::make_unique<GpuSlotBank>();
+            sb->gdp_states.resize((size_t)cfg.num_gdp_layers);
+            sb->dsa_caches.resize((size_t)cfg.num_dsa_layers);
+            for (int b = 0; b < (int)blocks.size(); ++b) {
+                const auto& spec = blocks[(size_t)b].spec;
+                if (spec.mixer == MixerKind::GDP) {
+                    auto& gs = sb->gdp_states[(size_t)spec.gdp_idx];
+                    if (!(gs.q_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg.gdp_q_dim() * 3u, err))) return false;
+                    if (!(gs.k_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg.gdp_k_dim() * 3u, err))) return false;
+                    if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg.gdp_v_dim() * 3u, err))) return false;
+                    if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim, err))) return false;
+                    if (need_hist) {
+                        if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg.gdp_q_dim() * 3u, err))) return false;
+                        if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg.gdp_k_dim() * 3u, err))) return false;
+                        if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)6 * cfg.gdp_v_dim() * 3u, err))) return false;
+                        if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)6 * cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim, err))) return false;
+                    }
+                } else {
+                    auto& dc = sb->dsa_caches[(size_t)spec.dsa_idx];
+                    if (!alloc_dsa_cache(g, dc, cfg, opts, err, &sb->elastic_dsas, &sb->kv_mapped_tokens)) return false;
+                }
+            }
+            if (!(sb->d_saved_last_h = g.dev_alloc<__nv_bfloat16>((size_t)H, err))) return false;
+            if (mtp.loaded) {
+                if (!alloc_dsa_cache(g, sb->mtp_cache, cfg, opts, err, &sb->elastic_dsas, &sb->kv_mapped_tokens)) return false;
+                if (!(sb->d_mtp_x = g.dev_alloc<__nv_bfloat16>((size_t)H, err))) return false;
+            }
+            extra_slots.push_back(std::move(sb));
+        }
+        return true;
     }
 
     bool ensure_kv_mapped(int need_tokens, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats, std::string& err) {
@@ -2198,6 +2370,90 @@ struct NcEngine::Impl {
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
+    // True concurrent batched DSA mixer: single T=sum(ts) QKV+idx projection, per-slot KV append + indexer + MQA,
+    // then single T-row output projection (zero new CUDA kernels, bit-exact with single-slot run_dsa_mixer).
+    void run_dsa_mixer_batched(GpuCtx& g, const DsaWeights& d, DsaCache* const* caches,
+                               const int* pos_starts, const int* ts, int B, const NcConfig& cfg,
+                               const __nv_bfloat16* x_in, __nv_bfloat16* x_out) {
+        if (B == 1) {
+            run_dsa_mixer(g, d, *caches[0], cfg, x_in, x_out, pos_starts[0], ts[0], nullptr);
+            return;
+        }
+        int T = 0;
+        bool any_sparse = false;
+        for (int b = 0; b < B; ++b) {
+            T += ts[b];
+            if (pos_starts[b] + ts[b] > cfg.dsa_topk) any_sparse = true;
+        }
+        const int q_dim     = cfg.n_heads * cfg.head_dim;
+        const int kv_dim    = cfg.n_kv_heads * cfg.head_dim;
+        const int idx_k_dim = cfg.dsa_head_dim;
+        const int idx_w_dim = cfg.dsa_n_heads;
+
+        const __nv_bfloat16* p_q  = g.d_dsa_q;
+        const __nv_bfloat16* p_k  = g.d_dsa_k;
+        const __nv_bfloat16* p_v  = g.d_dsa_v;
+        const __nv_bfloat16* p_ik = g.d_idx_k;
+        const __nv_bfloat16* p_iw = g.d_idx_w;
+
+        if (d.fused_in_mode == 5) {
+            nc_linear(g.cublas, x_in, d.w_fused_in, g.d_dsa_fused, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_split_5_bf16(g.d_dsa_fused, g.d_dsa_q, q_dim, g.d_dsa_k, kv_dim, g.d_dsa_v, kv_dim,
+                            g.d_idx_k, idx_k_dim, g.d_idx_w, idx_w_dim, T, g.stream);
+        } else if (d.fused_in_mode == 4) {
+            nc_linear(g.cublas, x_in, d.w_fused_in, g.d_dsa_fused, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, d.wv, g.d_dsa_v, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_split_4_bf16(g.d_dsa_fused, g.d_dsa_q, q_dim, g.d_dsa_k, kv_dim,
+                            g.d_idx_k, idx_k_dim, g.d_idx_w, idx_w_dim, T, g.stream);
+        } else if (d.fused_in_mode == 3) {
+            nc_linear(g.cublas, x_in, d.w_fused_in, g.d_dsa_fused, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_split_3_bf16(g.d_dsa_fused, g.d_dsa_q, q_dim, g.d_dsa_k, kv_dim, g.d_dsa_v, kv_dim, T, g.stream);
+        } else {
+            nc_linear(g.cublas, x_in, d.wq, g.d_dsa_q, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, d.wk, g.d_dsa_k, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, d.wv, g.d_dsa_v, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+        }
+        nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
+
+        const int idx_q_stride = cfg.dsa_n_heads * cfg.dsa_head_dim;
+        if (any_sparse) {
+            if (d.fused_in_mode == 0 || d.fused_in_mode == 3) {
+                nc_linear(g.cublas, x_in, d.idx_w_proj, g.d_idx_w, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            }
+            nc_layernorm_bf16(x_in, d.idx_q_norm_w, d.idx_q_norm_b, g.d_idx_qin, T, cfg.dim, cfg.dsa_norm_eps, g.stream, nullptr);
+            nc_linear(g.cublas, g.d_idx_qin, d.idx_wq_b, g.d_idx_q, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+        }
+
+        int off = 0;
+        for (int b = 0; b < B; ++b) {
+            DsaCache& c = *caches[b];
+            const int pos_b = pos_starts[b];
+            const int tb = ts[b];
+            nc_kv_cache_append(p_k + (size_t)off * kv_dim, p_v + (size_t)off * kv_dim,
+                               c.k_cache, c.v_cache, pos_b, tb, cfg.head_dim, g.stream, c.kv_type);
+            nc_idx_k_cache_append(g.d_idx_kn + (size_t)off * idx_k_dim, c.idx_k_cache, pos_b, tb, idx_k_dim, g.stream);
+            const int32_t* sparse_ptr = nullptr;
+            if (pos_b + tb > cfg.dsa_topk) {
+                nc_dsa_indexer_topk(g.d_idx_q + (size_t)off * idx_q_stride,
+                                    p_iw + (size_t)off * idx_w_dim,
+                                    c.idx_k_cache,
+                                    g.d_idx_scores,
+                                    g.d_idx_topk + (size_t)off * cfg.dsa_topk,
+                                    pos_b, tb, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
+                                    g.stream, g.d_idx_topk_scratch, nc_tc_ok(g.sm_version));
+                sparse_ptr = g.d_idx_topk + (size_t)off * cfg.dsa_topk;
+            }
+            nc_mqa_attention(p_q + (size_t)off * q_dim, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
+                             g.d_dsa_o + (size_t)off * q_dim, g.d_attn_split_o, g.d_attn_split_ml,
+                             pos_b, tb, cfg.n_heads, cfg.head_dim, g.stream, nullptr, c.kv_type,
+                             nc_tc_ok(g.sm_version));
+            off += tb;
+        }
+        nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+    }
+
     void run_gdp_mixer(GpuCtx& g, const GdpWeights& w, GdpState& st, const NcConfig& cfg,
                        const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int T,
                        const uint8_t* x_q8_pre = nullptr) {
@@ -2326,6 +2582,101 @@ struct NcEngine::Impl {
                             T, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, onorm_q8);
 
         nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, onorm_q8, g.d_act_q8, g.fp8_deq_elems);
+    }
+
+    // True concurrent batched GDP mixer: single T=sum(ts) input projection, per-slot fused/recurrent state update,
+    // then single T-row output projection (capturable inside paired CUDA graphs, zero new kernels).
+    void run_gdp_mixer_batched(GpuCtx& g, const GdpWeights& w, GdpState* const* sts,
+                               const int* ts, int B, const NcConfig& cfg,
+                               const __nv_bfloat16* x_in, __nv_bfloat16* x_out) {
+        if (B == 1) {
+            run_gdp_mixer(g, w, *sts[0], cfg, x_in, x_out, ts[0], nullptr);
+            return;
+        }
+        int T = 0;
+        for (int b = 0; b < B; ++b) T += ts[b];
+        const int dq = cfg.gdp_q_dim();
+        const int dk = cfg.gdp_k_dim();
+        const int dv = cfg.gdp_v_dim();
+        const int dg = cfg.gdp_o_dim();
+        const int dd = cfg.gdp_n_v_heads;
+        const int db = cfg.gdp_n_v_heads * cfg.gdp_num_householder;
+
+        const __nv_bfloat16* p_q = g.d_gdp_q;
+        const __nv_bfloat16* p_k = g.d_gdp_k;
+        const __nv_bfloat16* p_v = g.d_gdp_v;
+        const __nv_bfloat16* p_g = g.d_gdp_gate;
+        const __nv_bfloat16* p_d = g.d_gdp_decay;
+        const __nv_bfloat16* p_b = g.d_gdp_beta;
+
+        if (w.fused_in_mode == 6) {
+            nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_split_6_bf16(g.d_gdp_fused, g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv,
+                            g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
+        } else if (w.fused_in_mode == 5) {
+            nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.wv, g.d_gdp_v, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_split_5_bf16(g.d_gdp_fused, g.d_gdp_q, dq, g.d_gdp_k, dk,
+                            g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
+        } else if (w.fused_in_mode == 4) {
+            nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.w_decay, g.d_gdp_decay, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.w_beta, g.d_gdp_beta, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_split_4_bf16(g.d_gdp_fused, g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv, g.d_gdp_gate, dg, T, g.stream);
+        } else {
+            nc_linear(g.cublas, x_in, w.wq, g.d_gdp_q, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.wk, g.d_gdp_k, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.wv, g.d_gdp_v, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.wo_gate, g.d_gdp_gate, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.w_decay, g.d_gdp_decay, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.w_beta, g.d_gdp_beta, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
+        }
+
+        int off = 0;
+        for (int b = 0; b < B; ++b) {
+            GdpState& st = *sts[b];
+            const int tb = ts[b];
+            const bool rec = record_gdp_hist && (tb <= 6) && (st.ssm_hist != nullptr);
+            const __nv_bfloat16* qb = p_q + (size_t)off * dq;
+            const __nv_bfloat16* kb = p_k + (size_t)off * dk;
+            const __nv_bfloat16* vb = p_v + (size_t)off * dv;
+            const __nv_bfloat16* gb = p_g + (size_t)off * dg;
+            const __nv_bfloat16* db_p = p_d + (size_t)off * dd;
+            const __nv_bfloat16* bb_p = p_b + (size_t)off * db;
+            __nv_bfloat16* onorm_b = g.d_gdp_onorm + (size_t)off * dg;
+#if !defined(STRATA_USE_HIP)
+            if (tb == 1 && !rec && !cfg.is_gguf && !cfg.gdp_hh_outer &&
+                cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 && cfg.gdp_num_householder == 3 &&
+                !nc_qtype_is_kquant(w.wo.qtype) && (((uintptr_t)st.ssm & 15u) == 0u) &&
+                ((((uintptr_t)qb | (uintptr_t)kb | (uintptr_t)vb | (uintptr_t)gb | (uintptr_t)onorm_b) & 3u) == 0u)) {
+                nc_gdp_t1_fused(qb, st.q_conv, w.q_conv1d,
+                                kb, st.k_conv, w.k_conv1d,
+                                vb, st.v_conv, w.v_conv1d,
+                                db_p, bb_p, w.A_log, w.dt_bias,
+                                st.ssm, gb, w.o_norm, onorm_b,
+                                cfg.gdp_n_v_heads, cfg.gdp_decay_lower_bound, cfg.norm_eps, g.stream);
+                off += tb;
+                continue;
+            }
+#endif
+            nc_gdp_conv1d_silu_qkv(qb, g.d_gdp_q_c, st.q_conv, w.q_conv1d, dq,
+                                   kb, g.d_gdp_k_c, st.k_conv, w.k_conv1d, dk,
+                                   vb, g.d_gdp_v_c, st.v_conv, w.v_conv1d, dv,
+                                   tb, g.stream,
+                                   rec ? st.q_conv_hist : nullptr,
+                                   rec ? st.k_conv_hist : nullptr,
+                                   rec ? st.v_conv_hist : nullptr);
+            nc_gdp_recurrence(g.d_gdp_q_c, g.d_gdp_k_c, g.d_gdp_v_c,
+                              db_p, bb_p,
+                              w.A_log, w.dt_bias, st.ssm, g.d_gdp_o,
+                              tb, cfg.gdp_n_v_heads, cfg.gdp_qk_head_dim, cfg.gdp_v_head_dim,
+                              cfg.gdp_num_householder, cfg.gdp_decay_lower_bound, g.stream,
+                              rec ? st.ssm_hist : nullptr, cfg.is_gguf, cfg.gdp_hh_outer);
+            nc_gdp_o_norm_gated(g.d_gdp_o, gb, w.o_norm, onorm_b,
+                                tb, cfg.gdp_n_v_heads, cfg.gdp_v_head_dim, cfg.norm_eps, g.stream, nullptr);
+            off += tb;
+        }
+        nc_linear(g.cublas, g.d_gdp_onorm, w.wo, x_out, T, g.d_fp8_deq, g.stream, nullptr, g.d_act_q8, g.fp8_deq_elems);
     }
 
     struct MoeDispatchPlan {
@@ -3301,6 +3652,16 @@ void NcEngine::unload() {
         impl_->mtp.moe.promo_ev = nullptr;
     }
     if (impl_->peer.active()) impl_->peer.free_all(impl_->gpus.empty() ? 0 : impl_->gpus[0].dev_id);
+    for (auto& sb : impl_->extra_slots) {
+        if (sb && sb->d_rb_desc && !impl_->gpus.empty()) {
+            cudaSetDevice(impl_->gpus[0].dev_id);
+            cudaFree(sb->d_rb_desc);
+            sb->d_rb_desc = nullptr;
+        }
+    }
+    impl_->extra_slots.clear();
+    impl_->swap_slots.clear();
+    impl_->active_slot_idx = 0;
     for (auto& g : impl_->gpus) g.free_all();
 #if defined(STRATA_FITQ_HAVE_CUDA)
     if (impl_->fitq) {
@@ -3398,6 +3759,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     NcVisionMode vmode = NcVisionMode::Auto;
     if (!nc_parse_vision_mode(opts.vision_mode, vmode)) {
         err = "--vision-mode must be auto, gpu, or cpu (got '" + opts.vision_mode + "')";
+        return false;
+    }
+    if (opts.parallel_slots < 1 || opts.parallel_slots > 4) {
+        err = "--parallel must be between 1 and 4 (got " + std::to_string(opts.parallel_slots) + ")";
+        return false;
+    }
+    if (opts.parallel_mode != "batch" && opts.parallel_mode != "swap") {
+        err = "--parallel-mode must be batch or swap (got '" + opts.parallel_mode + "')";
         return false;
     }
 #if defined(STRATA_FITQ_HAVE_CUDA)
@@ -4382,8 +4751,14 @@ bool NcEngine::load_impl(const NcEngineOpts& opts, int tp_rank, int tp_world, bo
         }
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
+        const int max_verify_rows = (opts.parallel_slots > 1 && opts.parallel_mode == "batch")
+            ? std::min(16, std::max(6, opts.parallel_slots * 6))
+            : 6;
+        if (opts.parallel_slots > 1) {
+            if (!(gl.d_mtp_prev_h = gl.dev_alloc<__nv_bfloat16>((size_t)opts.parallel_slots * H, err))) return false;
+        }
         const int logits_vocab = is_tp ? impl_->tp_vocab_shard : cfg_.vocab_size;
-        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * logits_vocab, err))) return false;
+        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)max_verify_rows * logits_vocab, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
@@ -4462,11 +4837,21 @@ bool NcEngine::load_impl(const NcEngineOpts& opts, int tp_rank, int tp_world, bo
         NcConfig pw_cfg = cfg_;
         if (is_tp && tp_rep_shared) pw_cfg.expert_hidden_dim = full_cfg.expert_hidden_dim;
         const int pw_vocab = is_tp ? impl_->tp_vocab_shard : cfg_.vocab_size;
-        if (!impl_->fitq->prewarm_workspaces(6, pw_cfg, err, pw_vocab)) return false;
+        const int pw_max_t = (opts.parallel_slots > 1 && opts.parallel_mode == "batch")
+            ? std::min(16, std::max(6, opts.parallel_slots * 6))
+            : 6;
+        if (!impl_->fitq->prewarm_workspaces(pw_max_t, pw_cfg, err, pw_vocab)) return false;
         // All weights are now resident in VRAM (and embeddings in tok_emb_raw); unmap shards & free manifest metadata.
         impl_->fitq->archive.close();
     }
 #endif
+    if (opts.parallel_slots > 1 && opts.parallel_mode == "batch" && n_gpus == 1) {
+        if (!impl_->alloc_extra_slot_banks(opts.parallel_slots, cfg_, opts, err)) return false;
+    }
+    if (opts.parallel_slots > 1 && !is_tp) {
+        impl_->swap_slots.resize((size_t)opts.parallel_slots);
+        impl_->active_slot_idx = 0;
+    }
 
     // Allocate reusable FP8/K-quant prefill dequant scratch (sm_80+), Turing sm_75 FP16-TC scratch, or Pascal sm_61 FP32-SIMT scratch + promo ring
     for (int gi = 0; gi < n_gpus; ++gi) {
@@ -6022,6 +6407,248 @@ bool NcEngine::encode_image_url(const std::string& url, std::vector<uint16_t>& o
                                 int& out_tokens, std::string& err) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
     return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err);
+}
+
+int NcEngine::parallel_slots() const {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->n_slots;
+#endif
+    return std::max(1, (int)impl_->swap_slots.size());
+}
+
+bool NcEngine::parallel_is_batch() const {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->is_batch;
+#endif
+    return false;
+}
+
+int NcEngine::active_slot() const {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->active_slot;
+#endif
+    return impl_->active_slot_idx;
+}
+
+int NcEngine::slot_cur_pos(int slot) const {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->slot_cur_pos(*this, slot);
+#endif
+    if (slot < 0 || slot >= parallel_slots()) return 0;
+    if (slot == impl_->active_slot_idx) return cur_pos_;
+    return impl_->swap_slots[(size_t)slot].cur_pos;
+}
+
+int NcEngine::find_best_prefix_slot(const int* token_ids, int prompt_len, const bool* slot_busy) const {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->find_best_prefix_slot(*this, token_ids, prompt_len, slot_busy);
+#endif
+    const int n_sl = parallel_slots();
+    int best_slot = -1, best_match = -1;
+    uint64_t best_lru = UINT64_MAX;
+    const int max_m = (token_ids && prompt_len > 1) ? (prompt_len - 1) : 0;
+    for (int s = 0; s < n_sl; ++s) {
+        if (slot_busy && slot_busy[s]) continue;
+        const bool is_act = (s == impl_->active_slot_idx);
+        const std::vector<int>& toks = is_act ? active_tokens_ : impl_->swap_slots[(size_t)s].active_tokens;
+        const int spos = is_act ? cur_pos_ : impl_->swap_slots[(size_t)s].cur_pos;
+        int m = 0;
+        if (max_m > 0 && spos > 0 && spos <= max_m && (int)toks.size() == spos) {
+            bool exact = true;
+            for (int i = 0; i < spos; ++i) {
+                if (toks[(size_t)i] < 0 || toks[(size_t)i] != token_ids[i]) { exact = false; break; }
+            }
+            if (exact) m = spos;
+        }
+        const uint64_t lu = (spos == 0) ? 0u : (s < (int)impl_->swap_slots.size() ? impl_->swap_slots[(size_t)s].last_use : 0u);
+        if (best_slot < 0 || m > best_match || (m == best_match && lu < best_lru)) {
+            best_slot = s;
+            best_match = m;
+            best_lru = lu;
+        }
+    }
+    return (best_slot >= 0) ? best_slot : 0;
+}
+
+void NcEngine::reset_slot(int slot) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) { tp2_->reset_slot(*this, slot); return; }
+#endif
+    if (slot < 0 || slot >= parallel_slots()) return;
+    if (slot == impl_->active_slot_idx) {
+        reset_state();
+        impl_->checkpoints.clear();
+        impl_->prefix_kv.clear();
+        if (slot < (int)impl_->swap_slots.size()) impl_->swap_slots[(size_t)slot] = Impl::HostSlotSnap{};
+        return;
+    }
+    if (slot < (int)impl_->swap_slots.size()) impl_->swap_slots[(size_t)slot] = Impl::HostSlotSnap{};
+}
+
+bool NcEngine::select_slot(int slot, std::string& err) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->select_slot(*this, slot, err);
+#endif
+    const int n_sl = parallel_slots();
+    if (slot < 0 || slot >= n_sl) { err = "select_slot: out of range"; return false; }
+    if (slot == impl_->active_slot_idx || impl_->swap_slots.empty()) {
+        if (!impl_->swap_slots.empty()) impl_->swap_slots[(size_t)slot].last_use = ++impl_->slot_lru_clock;
+        return true;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto& src = impl_->swap_slots[(size_t)impl_->active_slot_idx];
+    const int H = cfg_.dim;
+    const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
+    const size_t idx_row_b = (size_t)cfg_.dsa_head_dim * 2u;
+    const size_t qb = (size_t)cfg_.gdp_q_dim() * 3u * 2u;
+    const size_t kb = (size_t)cfg_.gdp_k_dim() * 3u * 2u;
+    const size_t vb = (size_t)cfg_.gdp_v_dim() * 3u * 2u;
+    const size_t sb = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
+
+    src.cur_pos = cur_pos_;
+    src.mtp_pos = impl_->mtp.loaded ? impl_->mtp.pos : 0;
+    src.active_tokens = active_tokens_;
+    src.mtp_accept_ema = impl_->mtp_accept_ema;
+    src.mtp_eff_depth = impl_->mtp_eff_depth;
+    src.mtp_cooldown = impl_->mtp_cooldown;
+    src.valid = (cur_pos_ > 0);
+    if (cur_pos_ > 0) {
+        src.gdp_q.resize((size_t)cfg_.num_gdp_layers);
+        src.gdp_k.resize((size_t)cfg_.num_gdp_layers);
+        src.gdp_v.resize((size_t)cfg_.num_gdp_layers);
+        src.gdp_ssm.resize((size_t)cfg_.num_gdp_layers);
+        src.dsa_k.resize((size_t)cfg_.num_dsa_layers);
+        src.dsa_v.resize((size_t)cfg_.num_dsa_layers);
+        src.dsa_idx.resize((size_t)cfg_.num_dsa_layers);
+        const size_t kv_bytes = (size_t)cur_pos_ * kv_row_b;
+        const size_t idx_bytes = (size_t)cur_pos_ * idx_row_b;
+        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+            const auto& bw = impl_->blocks[(size_t)b];
+            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            if (bw.spec.mixer == MixerKind::GDP) {
+                const int gi = bw.spec.gdp_idx;
+                const auto& gs = impl_->gdp_states[(size_t)gi];
+                src.gdp_q[(size_t)gi].resize(qb); src.gdp_k[(size_t)gi].resize(kb);
+                src.gdp_v[(size_t)gi].resize(vb); src.gdp_ssm[(size_t)gi].resize(sb);
+                NC_CUDA_CHECK(cudaMemcpyAsync(src.gdp_q[(size_t)gi].data(), gs.q_conv, qb, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(src.gdp_k[(size_t)gi].data(), gs.k_conv, kb, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(src.gdp_v[(size_t)gi].data(), gs.v_conv, vb, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(src.gdp_ssm[(size_t)gi].data(), gs.ssm, sb, cudaMemcpyDeviceToHost, g.stream));
+            } else {
+                const int di = bw.spec.dsa_idx;
+                const auto& dc = impl_->dsa_caches[(size_t)di];
+                src.dsa_k[(size_t)di].resize(kv_bytes); src.dsa_v[(size_t)di].resize(kv_bytes); src.dsa_idx[(size_t)di].resize(idx_bytes);
+                NC_CUDA_CHECK(cudaMemcpyAsync(src.dsa_k[(size_t)di].data(), dc.k_cache, kv_bytes, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(src.dsa_v[(size_t)di].data(), dc.v_cache, kv_bytes, cudaMemcpyDeviceToHost, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(src.dsa_idx[(size_t)di].data(), dc.idx_k_cache, idx_bytes, cudaMemcpyDeviceToHost, g.stream));
+            }
+        }
+        auto& gl = impl_->gpus.back();
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        src.saved_last_h.resize((size_t)H);
+        NC_CUDA_CHECK(cudaMemcpyAsync(src.saved_last_h.data(), gl.d_saved_last_h, (size_t)H * 2u, cudaMemcpyDeviceToHost, gl.stream));
+        if (impl_->mtp.loaded && impl_->mtp.pos > 0) {
+            const size_t mkv = (size_t)impl_->mtp.pos * kv_row_b;
+            const size_t midx = (size_t)impl_->mtp.pos * idx_row_b;
+            src.mtp_k.resize(mkv); src.mtp_v.resize(mkv); src.mtp_idx.resize(midx);
+            NC_CUDA_CHECK(cudaMemcpyAsync(src.mtp_k.data(), impl_->mtp.cache.k_cache, mkv, cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(src.mtp_v.data(), impl_->mtp.cache.v_cache, mkv, cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(src.mtp_idx.data(), impl_->mtp.cache.idx_k_cache, midx, cudaMemcpyDeviceToHost, gl.stream));
+        }
+        for (auto& g : impl_->gpus) { NC_CUDA_CHECK(cudaSetDevice(g.dev_id)); NC_CUDA_CHECK(cudaStreamSynchronize(g.stream)); }
+    }
+
+    impl_->active_slot_idx = slot;
+    auto& dst = impl_->swap_slots[(size_t)slot];
+    dst.last_use = ++impl_->slot_lru_clock;
+    impl_->checkpoints.clear();
+    impl_->prefix_kv.clear();
+    if (!dst.valid || dst.cur_pos <= 0) {
+        reset_state();
+    } else {
+        if (!impl_->ensure_kv_mapped(std::max(dst.cur_pos, dst.mtp_pos), cfg_, opts_, stats_, err)) return false;
+        const size_t kv_bytes = (size_t)dst.cur_pos * kv_row_b;
+        const size_t idx_bytes = (size_t)dst.cur_pos * idx_row_b;
+        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+            const auto& bw = impl_->blocks[(size_t)b];
+            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            if (bw.spec.mixer == MixerKind::GDP) {
+                const int gi = bw.spec.gdp_idx;
+                auto& gs = impl_->gdp_states[(size_t)gi];
+                NC_CUDA_CHECK(cudaMemcpyAsync(gs.q_conv, dst.gdp_q[(size_t)gi].data(), qb, cudaMemcpyHostToDevice, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(gs.k_conv, dst.gdp_k[(size_t)gi].data(), kb, cudaMemcpyHostToDevice, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(gs.v_conv, dst.gdp_v[(size_t)gi].data(), vb, cudaMemcpyHostToDevice, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(gs.ssm, dst.gdp_ssm[(size_t)gi].data(), sb, cudaMemcpyHostToDevice, g.stream));
+            } else {
+                const int di = bw.spec.dsa_idx;
+                auto& dc = impl_->dsa_caches[(size_t)di];
+                NC_CUDA_CHECK(cudaMemcpyAsync(dc.k_cache, dst.dsa_k[(size_t)di].data(), kv_bytes, cudaMemcpyHostToDevice, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(dc.v_cache, dst.dsa_v[(size_t)di].data(), kv_bytes, cudaMemcpyHostToDevice, g.stream));
+                NC_CUDA_CHECK(cudaMemcpyAsync(dc.idx_k_cache, dst.dsa_idx[(size_t)di].data(), idx_bytes, cudaMemcpyHostToDevice, g.stream));
+            }
+        }
+        auto& gl = impl_->gpus.back();
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.d_saved_last_h, dst.saved_last_h.data(), (size_t)H * 2u, cudaMemcpyHostToDevice, gl.stream));
+        if (impl_->mtp.loaded && dst.mtp_pos > 0 && !dst.mtp_k.empty()) {
+            const size_t mkv = (size_t)dst.mtp_pos * kv_row_b;
+            const size_t midx = (size_t)dst.mtp_pos * idx_row_b;
+            NC_CUDA_CHECK(cudaMemcpyAsync(impl_->mtp.cache.k_cache, dst.mtp_k.data(), mkv, cudaMemcpyHostToDevice, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(impl_->mtp.cache.v_cache, dst.mtp_v.data(), mkv, cudaMemcpyHostToDevice, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(impl_->mtp.cache.idx_k_cache, dst.mtp_idx.data(), midx, cudaMemcpyHostToDevice, gl.stream));
+        }
+        for (auto& g : impl_->gpus) { NC_CUDA_CHECK(cudaSetDevice(g.dev_id)); NC_CUDA_CHECK(cudaStreamSynchronize(g.stream)); }
+        cur_pos_ = dst.cur_pos;
+        active_tokens_ = dst.active_tokens;
+        impl_->prefix_kv.kv_tokens = dst.active_tokens;
+        if (impl_->mtp.loaded) impl_->mtp.pos = dst.mtp_pos;
+        impl_->mtp_accept_ema = dst.mtp_accept_ema;
+        impl_->mtp_eff_depth = dst.mtp_eff_depth;
+        impl_->mtp_cooldown = dst.mtp_cooldown;
+    }
+    stats_.slot_swaps += 1;
+    stats_.slot_swap_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool NcEngine::forward_batch_decode(const BatchDecodeItem* items, int n_items, int* out_tokens, std::string& err) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->forward_batch_decode(*this, items, n_items, out_tokens, err);
+#endif
+    if (!items || n_items <= 0 || !out_tokens) { err = "forward_batch_decode: invalid args"; return false; }
+    for (int i = 0; i < n_items; ++i) {
+        if (!select_slot(items[i].slot, err)) return false;
+        if (!forward_and_sample(&items[i].token_id, 1,
+                                items[i].temp, items[i].top_p, items[i].min_p, items[i].top_k,
+                                items[i].seed, &out_tokens[i], err)) return false;
+    }
+    return true;
+}
+
+bool NcEngine::step_batch_mtp(const BatchMtpItem* items, int n_items,
+                              std::vector<int>* out_tokens_per_item, std::string& err) {
+#if defined(STRATA_FITQ_HAVE_CUDA)
+    if (tp2_) return tp2_->step_batch_mtp(*this, items, n_items, out_tokens_per_item, err);
+#endif
+    if (!items || n_items <= 0 || !out_tokens_per_item) { err = "step_batch_mtp: invalid args"; return false; }
+    for (int i = 0; i < n_items; ++i) {
+        if (!select_slot(items[i].slot, err)) return false;
+        const uint64_t acc0 = stats_.mtp_accepted;
+        const uint64_t drf0 = stats_.mtp_drafted;
+        if (items[i].temp <= 0.0f) {
+            if (!step_mtp_greedy(items[i].last_token, opts_.mtp_depth, out_tokens_per_item[i], err, items[i].max_drafts)) return false;
+        } else {
+            NcSamplingParams sp{items[i].temp, items[i].top_p, items[i].min_p, items[i].top_k};
+            std::mt19937_64 fallback_rng(42);
+            std::mt19937_64* rptr = items[i].rng ? items[i].rng : &fallback_rng;
+            if (!step_mtp_sample(items[i].last_token, opts_.mtp_depth, sp, *rptr, out_tokens_per_item[i], err, items[i].max_drafts)) return false;
+        }
+        if (items[i].out_accepted) *items[i].out_accepted = (int)(stats_.mtp_accepted - acc0);
+        if (items[i].out_drafted)  *items[i].out_drafted  = (int)(stats_.mtp_drafted - drf0);
+    }
+    return true;
 }
 
 }  // namespace strata::nemochonk

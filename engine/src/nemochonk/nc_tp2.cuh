@@ -555,7 +555,7 @@ struct Fabric {
         return (n + 127u) & ~size_t(127u);
     }
 
-    static constexpr size_t kDecPayloadBytes = 128u * 1024u;  // holds up to T=6 * (H*2 + L*4) with headroom
+    static constexpr size_t kDecPayloadBytes = 256u * 1024u;  // holds up to T=16 * (H*2 + L*4) with headroom
 
     bool init(int dev0, int dev1, size_t max_payload_bytes, bool use_direct_p2p) {
         release();
@@ -622,10 +622,12 @@ struct Fabric {
     ~Fabric() { release(); }
 };
 
-// Disjoint decode lane (1 stripe, T <= 6) vs fixed-width prefill lane (kStripes, T > 6):
+// Disjoint decode lane (1 stripe, T <= kDecodeMaxT) vs fixed-width prefill lane (kStripes, T > kDecodeMaxT):
 // every stripe always owns the exact same indices on every call, eliminating cross-stripe races.
+static constexpr int kDecodeMaxT = 16;
+
 inline int choose_stripes(int T) noexcept {
-    return (T <= 6) ? 1 : kStripes;
+    return (T <= kDecodeMaxT) ? 1 : kStripes;
 }
 
 inline void launch_allreduce_bf16(const Link& l, const __nv_bfloat16* local_in, __nv_bfloat16* out_bf16,

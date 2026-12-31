@@ -54,6 +54,8 @@ struct NcEngineOpts {
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string vision_mode = "auto";   // --vision-mode auto|gpu|cpu (default auto; cpu uses 0 bytes VRAM)
+    int parallel_slots = 1;             // --parallel N: 1..4 concurrent session slots (default 1)
+    std::string parallel_mode = "batch";// --parallel-mode batch|swap (batch: live GPU banks + B>1 decode; swap: host-RAM state switch)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // --cvec PATH: tundra.controlvector.add GGUF
     float cvec_scale = tundra::core::kDefaultCvecScale;
@@ -82,12 +84,16 @@ struct NcStats {
     uint64_t lookup_steps = 0;
     uint64_t elastic_borrows = 0;
     uint64_t elastic_returns = 0;
+    uint64_t slot_swaps = 0;
+    double   slot_swap_ms = 0.0;
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
+        slot_swaps = 0;
+        slot_swap_ms = 0.0;
     }
 };
 
@@ -351,6 +357,39 @@ public:
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                          std::vector<int>& out_tokens, std::string& err, int max_drafts = -1,
                          tundra::core::ReasoningGate* cvec_gate = nullptr);
+
+    // Multi-slot parallel execution (--parallel N, --parallel-mode batch|swap).
+    struct BatchDecodeItem {
+        int slot = 0;
+        int token_id = 0;
+        float temp = 0.0f;
+        float top_p = 1.0f;
+        float min_p = 0.005f;
+        int top_k = 0;
+        uint64_t seed = 42;
+    };
+    struct BatchMtpItem {
+        int slot = 0;
+        int last_token = 0;
+        int max_drafts = 3;
+        float temp = 0.0f;
+        float top_p = 1.0f;
+        float min_p = 0.005f;
+        int top_k = 0;
+        std::mt19937_64* rng = nullptr;
+        int* out_accepted = nullptr;
+        int* out_drafted = nullptr;
+    };
+    int parallel_slots() const;
+    bool parallel_is_batch() const;
+    int active_slot() const;
+    bool select_slot(int slot, std::string& err);
+    void reset_slot(int slot);
+    int slot_cur_pos(int slot) const;
+    int find_best_prefix_slot(const int* token_ids, int prompt_len, const bool* slot_busy) const;
+    bool forward_batch_decode(const BatchDecodeItem* items, int n_items, int* out_tokens, std::string& err);
+    bool step_batch_mtp(const BatchMtpItem* items, int n_items,
+                        std::vector<int>* out_tokens_per_item, std::string& err);
 
     bool additive_cvec_loaded() const;
     const tundra::core::AdditiveCvecData* additive_cvec_data() const;
