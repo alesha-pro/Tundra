@@ -803,6 +803,7 @@ private:
         return n;
     }
     /// Free the graph of the largest window size other than `keep_t` (and the prelaunched one); `evicted`: there was one.
+    /// An ordinary window asks the optional split graphs (STRATA_TOPK_SPLIT_AT) of every size first.
     bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
     bool pipeline_pinned_ = false;      ///< mandatory base graphs prepared by capture_all() must never be evicted
