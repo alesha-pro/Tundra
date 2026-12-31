@@ -425,6 +425,26 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     endif()
   endif()
 
+  # ds4_main.cpp with a stand-in Model: what a client reads when a step fails (zero GPU required). The stand-in defines
+  # only what its requests reach; the linker flag keeps a new Model function from breaking this test.
+  if(STRATA_BUILD_TESTS AND TARGET strata_dsv41_runtime AND NOT WIN32
+      AND EXISTS "${_dsv41_tests_dir}/ds4_serve_failure_test.cpp")
+    add_executable(ds4_serve_failure_test
+      "${_dsv41_tests_dir}/ds4_serve_failure_test.cpp"
+      "${_dsv41_engine_root}/src/platform/io_priority.cpp"
+    )
+    target_compile_definitions(ds4_serve_failure_test PRIVATE DS4_BUILD_ID="test")
+    target_include_directories(ds4_serve_failure_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${_dsv41_engine_root}/include"
+      "${_dsv41_engine_root}/src/prefill"
+    )
+    target_link_libraries(ds4_serve_failure_test PRIVATE ${_dsv41_gpu_runtime} Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_options(ds4_serve_failure_test PRIVATE "LINKER:--unresolved-symbols=ignore-all")
+    set_target_properties(ds4_serve_failure_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    add_test(NAME ds4_serve_failure_test COMMAND ds4_serve_failure_test)
+  endif()
+
   if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_q10_cuda_test.cu")
     set(_dsv41_q10_gpu_test_name ds4_q10_cuda_test)
     if(STRATA_ENABLE_HIP)
