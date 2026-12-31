@@ -12,6 +12,10 @@
 </p>
 <p align="center"><a href="../../README.md">← Back to Tundra</a> · <a href="../RESEARCH.md">Research Highlights</a> · <a href="../../README.md#models">All Models</a></p>
 
+## New in 0.3.0
+
+The native runner can reuse free context memory for experts, select CPU kernels for the host and run low-bit DSpark directly. IQ2_XXS has a spill-free Ampere path. Check the [native options](#experimental-native-options) before sizing the cache. Compatible dense GGUF adapters can be attached at startup with `--lora FILE.gguf:0.75` on one card. [Request-level controls](../SERVING.md) depend on the active worker.
+
 ## Why run it on Tundra
 
 - **A model far larger than your VRAM.** The most used experts stay on the GPU. The rest are read from NVMe (`--offload nvme`) or system RAM when a token needs them.

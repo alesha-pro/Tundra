@@ -12,6 +12,12 @@
 </p>
 <p align="center"><a href="../../README.md">← Back to Tundra</a> · <a href="../RESEARCH.md">Research Highlights</a> · <a href="../../README.md#models">All Models</a></p>
 
+## Faster execution on Ampere
+
+For the original MXFP4 weights, the native `tundra-nemochonk-sm86` runner adds `--weights fast` and two- or three-card tensor parallel execution. With a 1,024-token prompt and greedy decoding, `--tp 2 --weights fast` reached 1,475 prompt and 139 generated tokens/s on two RTX 3090s. Three cards reached 1,737 and 177. These use different launch settings from the layer-split table below.
+
+A faster sampled output head is available in the Ampere path. For a matching dense GGUF LoRA, start with one card and `--lora FILE.gguf:0.75`. [Serving options](../SERVING.md) include per-request scales on capable workers.
+
 ## Why run it on Tundra
 
 - **95B on a single 24 GB card.** The busiest experts live in VRAM and the rest wait in system RAM. With a 262,144-token window open, one RTX 3090 wrote at 50.2 tok/s.
@@ -101,6 +107,6 @@ Nano serves one chat at a time. More requests wait in the server's queue. Neithe
 
 ## Good to know
 
-- Tensor-parallel mode needs the original Nano weights and four cards that hold the whole model. In our runs it used more VRAM in total than a layer split.
+- The older `--placement tp4` configuration needs the original Nano weights and four cards that hold the whole model. In our runs it used more VRAM in total than a layer split.
 - Draft acceptance depends on the answer, so decode speed moves with the task. The two one-card rows above differ only in the task.
 - The fast runner is built with `-DSTRATA_NANO_SM86=ON`. The prebuilt archives already include it. See [build notes](../../downstream/docs/BUILDING.md#fast-ampere-engines).

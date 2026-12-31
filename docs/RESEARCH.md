@@ -8,12 +8,45 @@ Everything on this page is in the source tree. Each entry says what it gives you
 
 | Technique | Models | Measured Win | Flag / Default | Reference |
 | --- | --- | --- | --- | --- |
+| [FROST weights](#frost-on-ampere) | Qwen4-35B-A3B | 94 versus 125 confident disagreements on 48 prompts | `python configs/prepare.py qwen4 --quick-start` | [Format and measurements](FROST.md) |
+| [CPU placement](#several-servers-on-one-host) | Independent GPU services | Host wait fell from 2,743 to 1.4 ms per request | Automatic on Linux | [Serving](SERVING.md) |
 | [Unsloth Dynamic v3.5 and DFlash-2](#unsloth-dynamic-v35-and-dflash-2) | Qwen4-35B-A3B | A 248,000-token prompt inside a 12 GiB budget: 11,846 MiB peak, 164.8 tok/s decode | `python configs/prepare.py ud`, loads as is | [Unsloth weights](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
 | [Batch-invariant RMSNorm](#batch-invariant-rmsnorm) | Qwen4-35B-A3B, Qwen3.8-Flash-Next, Mistral 5 Nano | 350 of 350 kernel checks bit-identical, up to 16 tokens per pass on Qwen4 and 8 on Flash-Next | Always on | [Thinking Machines article](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) |
 | [Training-free tree speculation (PASTree-16)](#training-free-tree-speculation-pastree-16) | Muse-Glimmer 1.5 30B | RTX 3090, IQ3_XXS, +23.9% to +27.5% decode on code (T=0 and T=1.0) and chat (T=0), no extra weights | `--draft-tree pastree` by default on the SM86 runner | [Muse-Glimmer guide](models/muse-glimmer-1.5-30b.md#verified-performance) |
 | [Packed token embeddings](#packed-token-embeddings) | Muse-Glimmer 1.5 30B | 1.80 GiB less VRAM for the token table, speed within 0.3% | Automatic for a `Q4_K` table, `--ubatch N` | [Runner notes](../engine/src/glimmer/sm86/README.md) |
 | [Reasoning control vectors](#reasoning-control-vectors) | Muse-Glimmer, Qwen4, Flash-Next, Inkling 2 Mini, Mistral 5 Nano | 19.9% fewer thinking tokens on a test problem in Tundra | `--cvec FILE`, `--cvec-gate think` by default | [The Halt Vector](https://arxiv.org/abs/2608.28859v2) (related work) |
 | [Ampere kernel and quantization stack](#ampere-kernel-and-quantization-stack) | All seven families | 0 register spills across 353 profiled kernels | Built in | [Models and weight formats](../README.md#models) |
+
+## FROST on Ampere
+
+A common bottleneck in a mixture of experts is moving many weights for very little arithmetic. [FROST](FROST.md) keeps the dense path at eight bits and gives each group of eight expert weights a choice of learned tables. Encoding the table bank in the sign of the block scale saves a separate selector. The GPU decodes into signed bytes through shared memory. Weights and activations use the same permutation inside 32 columns, so their dot product is unchanged. Two consecutive integer matrix operations share an accumulator before rescaling. During prefill, two groups of eight rows reuse the same decoded weights.
+
+On one RTX 3090, FROST3.5 processed 8,192 prompt tokens at 5,860 tokens/s and generated at 238.4 tokens/s with DFlash-2 on a separate short prompt. The native FROST kernels used at most 64 registers per thread without spilling. These numbers describe different operations. Faster prompt reading alone does not predict generation speed.
+
+### Memory and quality
+
+At 262,144 tokens the ten attention layers use 5,120 MiB for FP16 chat memory, 2,640 MiB for INT8 or 2,040 MiB for eight-bit keys and four-bit values. FROST3.5 with INT8 peaked at 23,553 MiB and retained all 10,240 experts during decode. CPU image encoding kept the measured peak unchanged. The [capacity table](FROST.md) includes the individual full-window runs.
+
+For quality, replay the same token sequence for each candidate. `bench/quality_metrics.py` compares per-token probability distributions, mean total variation, worst 10% and 1% averages, confident changes in the preferred token and logit drift. The FROST4 release weights reduced the mean distance from 0.03637 to 0.03309 on the 48-prompt test and from 0.03342 to 0.03101 on the held-out set compared with UD-IQ4_XS. See the [benchmark protocol](../bench/README.md) before comparing different servers.
+
+### Prior work and methodology
+
+[MultiFloat](https://github.com/srose69/mf) and its BSMF low-precision number formats inspired our exploration of how Ampere can store and decode expert weights. [OptiQ](https://github.com/srose69/optiq) provided the evaluation methodology for full-vocabulary total variation (TV), the mean of the worst tail of errors (CVaR), hidden-state displacement relative to the decision boundary (LDD) and confident flips. LDD requires hidden states and output weights in addition to logits.
+
+Tundra's FROST format, CUDA kernels and evaluation tools are independent clean-room implementations released under the MIT license. These references credit the ideas and measurement methods. Tundra uses no code from either project.
+
+## Several servers on one host
+
+Two separate services can pin their busiest threads to the same CPU even when their GPUs are independent. Tundra partitions eligible Linux cores by device and respects explicit placement and constrained CPU masks. In a simultaneous two-process run, a worker with 8,250 resident expert slots improved from 145.3 to 263.1 generated tokens/s (+81%) and from 1,524 to 2,930 prompt tokens/s (+92%). Host queue time per request fell from 2,743.1 to 1.4 ms. A single uncontended process should not expect this gain.
+
+Mixed replicas can route a turn to a worker that already has its prefix. A pinned host archive avoids rebuilding long conversations from scratch. [Serving options](SERVING.md) cover both paths, image placement and LoRA. To compare adapters, hold the base checkpoint and prompt fixed. Dense adapters change a projection for every row. Routed-expert adapters on Qwen4 and Flash-Next apply only to selected experts. Per-request scaling requires the worker to expose a matching adapter list.
+
+## More Ampere runners
+
+- [Glimmer](models/muse-glimmer-1.5-30b.md) shares a paged cache budget across slots. Its faster prefill and three-card layout work with the tiled weight path.
+- [Inkling](models/inkling-2-mini.md) can split attention heads and experts across two cards. Its optional integer prompt path trades some rounding differences for throughput.
+- [Nano](models/mistral-5-nano-95b.md) adds two- and three-card fast weights and a sampled output head. [DeepSeek](models/deepseek-v4.1-flash.md) can reuse idle cache memory and process low-bit draft weights directly.
+- [Ling-3.2-Air](LING.md) has a separate source runner. Its checkpoint format and measurements are independent of the packaged Qwen4 profile.
 
 ## Unsloth Dynamic v3.5 and DFlash-2
 

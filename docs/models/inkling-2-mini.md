@@ -12,6 +12,12 @@
 </p>
 <p align="center"><a href="../../README.md">← Back to Tundra</a> · <a href="../RESEARCH.md">Research Highlights</a> · <a href="../../README.md#models">All Models</a></p>
 
+## Faster prompts and two-card execution
+
+The native CUDA runner accepts `--fast-prefill` for integer Tensor Core prompt processing. On IQ2_S, a 2,048-token prompt reached 4,391 tokens/s on one RTX 3090 and 5,476 on two with `--tp 2`. These short tests used an 8,192-token context and FP8 cache. The fast path changes numerical rounding. Compare quality with the default before deploying it.
+
+Two-card mode splits attention heads and experts. It can move data through pinned host RAM when peer access is unavailable. Native `--tp 2` is separate from a profile that splits whole layers. Use `--parallel` for concurrent chats. Each slot keeps its own draft and prefix state.
+
 ## Why run it on Tundra
 
 - **Everything on one card.** With the IQ2_S weights every expert sits in VRAM. A 970-token task read at about 2,050 tok/s and wrote at 136 tok/s for a report and 152 tok/s for Python.
@@ -100,7 +106,7 @@ More builds, including IQ3_S and Q2_K_XL, are listed in [Inkling 2 Mini builds](
 | Prefix cache | Yes |
 | Speculative decoding | DSpark |
 | Control vectors | One at a time, including gated reasoning vectors |
-| Continuous batching | Up to 64 slots in the engine, two verified on RTX 3090 |
+| Continuous batching | Up to 64 slots in the engine, eight checked in a live CUDA service |
 
 ## Continuous batching
 

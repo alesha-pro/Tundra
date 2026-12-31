@@ -73,6 +73,56 @@ def one(folder, pattern):
     return str(files[0])
 
 
+FROST_PROFILES = ("frost3.5", "frost3", "frost4")
+
+
+def _fetch_frost(root, frost):
+    """Fetch only the selected head and the five files shared by the release profiles."""
+    files = [f"Qwen4-35B-A3B-{frost.upper()}-00001-of-00002.gguf",
+             "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf", "dflash2-q4_0-sel4.pack",
+             "mmproj-F16.gguf", "expert-profile-40x256.bin", "qwen4-35b-a3b-cvec-nht.gguf"]
+    missing = [name for name in files if not (root / name).is_file()]
+    if missing:
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError:
+            raise ValueError("Install the downloader with python -m pip install huggingface_hub") from None
+        snapshot_download("alesha-pro/Qwen4-35B-A3B-FROST-Uncensored-GGUF",
+                          local_dir=root, allow_patterns=missing)
+
+
+def _qwen4_files(root, frost):
+    """Select a native pair without duplicating the shared n-gram table."""
+    suffix = "-00001-of-00002.gguf"
+    heads = sorted(root.rglob("*" + suffix))
+    profiles = {p: p.name[:-len(suffix)].rsplit("-", 1)[-1].lower() for p in heads}
+    if frost is None and heads and all(key in FROST_PROFILES for key in profiles.values()):
+        frost = next(key for key in FROST_PROFILES if key in profiles.values())
+        if len(heads) > 1:
+            print(f"Using {frost.upper()}. Select another profile with --frost.")
+    if frost is None:
+        return one(root, "**/*" + suffix), one(root, "ngram/*.gguf"), None
+    matches = [p for p in heads if profiles[p] == frost]
+    if frost not in FROST_PROFILES or len(matches) != 1:
+        raise ValueError(f"Expected one {frost} first shard under {root}, found {len(matches)}")
+    head = matches[0]
+    peer = head.with_name(head.name[:-len(suffix)] + "-00002-of-00002.gguf")
+    if any(root.glob("ngram/*.gguf")):
+        ple = Path(one(root, "ngram/*.gguf"))
+        if peer.is_symlink() or peer.exists():
+            if not peer.is_file() or not peer.samefile(ple):
+                raise ValueError(f"{peer} conflicts with {ple}")
+        else:
+            # The native loader resolves split files by name next to shard one.
+            try:
+                peer.symlink_to(os.path.relpath(ple, peer.parent))
+            except OSError:
+                os.link(ple, peer)  # Windows without symlink privileges
+    elif not peer.is_file():
+        raise ValueError(f"Missing {peer.name} or shared ngram/*.gguf under {root}")
+    return str(head), str(peer), frost
+
+
 def _find_dflash(root, required=False):
     for pat in ("dflash*.pack", "dflash*.gguf", "MTP/dflash*.gguf"):
         files = sorted(root.glob(pat))
@@ -200,7 +250,7 @@ def _resolve_gpu_selection(*, exe_name, gpus=None, tp=None, gpu=None, detected_g
 
 
 def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=False, corpus_draft=False,
-            host="127.0.0.1", port=8080, gpus=None, tp=None, gpu=None, detected_gpus=None):
+            host="127.0.0.1", port=8080, gpus=None, tp=None, gpu=None, detected_gpus=None, frost=None):
     """The run config of one model. `kv` other than auto is written as "kv_type": the start puts it into the
     engine's arguments in place of the --kv below (terminal/serve/modular_env.py), or refuses it. Any spelling and
     any case is read (INT8 is q8, AUTO and None are auto); a word that is no format is a ValueError.
@@ -223,18 +273,25 @@ def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=Fals
     tok = root / "tokenizer"
     if (adaptive_draft or corpus_draft) and (name not in ("qwen4", "ud", "flash") or drafting == "off"):
         raise ValueError("Adaptive and corpus drafts need DFlash2 on qwen4, ud or flash")
+    if frost is not None and name != "qwen4":
+        raise ValueError("--frost requires qwen4")
     extra = {}
     if name in ("qwen4", "ud", "flash", "coder"):
         exe = "tundra"
         lite = name in ("qwen4", "ud")
-        model = one(root, "**/*-00001-of-00002.gguf")
-        ple = one(root, "ngram/*.gguf" if name == "qwen4" else "**/*-00002-of-00002.gguf")
-        if lite:
+        if name == "qwen4":
+            model, ple, frost = _qwen4_files(root, frost)
+        else:
+            model = one(root, "**/*-00001-of-00002.gguf")
+            ple = one(root, "**/*-00002-of-00002.gguf")
+        if lite and not frost:
             trunk = root / "trunk40.gguf"
             subprocess.run([sys.executable, TOOLS / "qwen4_split_gguf.py", "--gguf", model, "--out", trunk], check=True)
             model = str(trunk)
-        pack = root / "pack"
-        subprocess.run([sys.executable, TOOLS / "iq_pack.py", "--gguf", model, "--out", pack, "--compat-bf16"], check=True)
+        pack = root / (f"pack-{frost}" if frost else "pack")
+        options = ["--frost", frost] if frost else []
+        subprocess.run([sys.executable, TOOLS / "iq_pack.py", "--gguf", model, "--out", pack,
+                        "--compat-bf16", *options], check=True)
         tok = pack / "tokenizer"
         args = ["--pack", str(pack), "--native", model, "--ple-gguf", ple, "--ple-io", "ram" if lite else "direct",
                 "--max-context", DEFAULT_CONTEXT, "--kv", "int8", "--expert-cache", "auto",
@@ -386,6 +443,11 @@ if __name__ == "__main__":
                         help="how the KV cache is stored: auto (the default), fp16, bf16, fp8, q8 or q4")
     parser.add_argument("--drafting", choices=("auto", "off"), default="auto",
                         help="drafter discovery policy: auto (default) or off (explicit opt-out)")
+    parser.add_argument("--quick-start", action="store_true",
+                        help="download missing Qwen4 FROST files, prepare and serve (default FROST3.5)")
+    parser.add_argument("--cvec", action="store_true", help="enable the supplied Qwen4 vector with --quick-start")
+    parser.add_argument("--frost", type=str.lower, choices=FROST_PROFILES,
+                        help="choose a Qwen4 FROST quant when several are installed")
     parser.add_argument("--adaptive-draft", action="store_true", help="choose how many DFlash2 drafts to verify")
     parser.add_argument("--corpus-draft", action="store_true", help="use recent replies for drafts in a single-user process")
     parser.add_argument("--host", default="127.0.0.1",
@@ -399,15 +461,34 @@ if __name__ == "__main__":
                         help="explicit comma-separated GPU indices (for example 0,1 or 2,3; count must be supported by the runner)")
     args = parser.parse_args()
     name = args.name
+    if args.cvec and not args.quick_start:
+        parser.error("--cvec requires --quick-start")
+    if args.quick_start and name != "qwen4":
+        parser.error("--quick-start requires qwen4")
     try:
+        if args.quick_start:
+            args.frost = args.frost or FROST_PROFILES[0]
+            _fetch_frost(ROOT / "models/qwen4", args.frost)
         explicit_gpu = any(v is not None for v in (args.gpus, args.tp, args.gpu))
         detected = detect_gpu_indices() if (not explicit_gpu or str(args.gpus).strip().lower() == "auto") else []
         cfg = prepare(name, args.build, args.kv_type, drafting=args.drafting,
                       adaptive_draft=args.adaptive_draft, corpus_draft=args.corpus_draft,
                       host=args.host, port=args.port, gpus=args.gpus, tp=args.tp, gpu=args.gpu,
-                      detected_gpus=detected)
+                      detected_gpus=detected, frost=args.frost)
         (ROOT / f"{name}.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         for line in _format_summary(name, cfg, detected=detected, explicit_gpu=explicit_gpu):
             print(line)
-    except (ValueError, OSError) as exc:
+        if args.quick_start:
+            wrapper = ROOT / "bin" / ("tundra.cmd" if os.name == "nt" else "tundra")
+            cmd = [str(wrapper)] if wrapper.is_file() else [sys.executable, str(TERMINAL / "strata.py")]
+            cmd.extend(["serve", "--config", "qwen4.json"])
+            if args.cvec:
+                cmd.extend(["--cvec", "models/qwen4/qwen4-35b-a3b-cvec-nht.gguf:1.0", "--cvec-layers", "1:39"])
+            if os.name == "nt":
+                raise SystemExit(subprocess.call(cmd, cwd=ROOT))
+            # Let the server handle signals and finish shutting down its workers.
+            sys.stdout.flush()
+            os.chdir(ROOT)
+            os.execv(cmd[0], cmd)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

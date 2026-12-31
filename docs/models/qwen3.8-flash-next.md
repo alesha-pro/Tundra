@@ -12,6 +12,10 @@
 </p>
 <p align="center"><a href="../../README.md">← Back to Tundra</a> · <a href="../RESEARCH.md">Research Highlights</a> · <a href="../../README.md#models">All Models</a></p>
 
+## New in 0.3.0
+
+Keep the `flash_next` build for this model. FROST files target the smaller Qwen4 geometry. The native Flash-Next path now accepts GGUF LoRA on dense projections and routed experts. Start on one GPU with `bin/tundra serve --config flash.json --lora adapters/domain.gguf:0.75`. Leave adapters off when testing the optional integer prompt kernel. [Serving and adapter options](../SERVING.md).
+
 ## Why run it on Tundra
 
 - **Its own Ampere build.** Flash-Next has a different shape from Qwen4, so Tundra ships a separate `flash_next` package with kernels compiled for that shape on `sm_86`.

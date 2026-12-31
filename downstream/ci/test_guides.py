@@ -77,6 +77,8 @@ def test_archive_guides(tmp_path):
         if page.name != "THIRD_PARTY_LICENSES.md":
             check_links(tmp_path, page)
     readme = (tmp_path / "README.tundra.md").read_text(encoding="utf-8")
+    assert (tmp_path / "docs/media/frost.png").read_bytes() == (ROOT / "docs/media/frost.png").read_bytes()
+    assert "](docs/FROST.md)" in readme
     assert "](README.glimmer.md)" in readme
     assert f"/blob/{revision}/downstream/sync/sync.sh" in readme
     assert (

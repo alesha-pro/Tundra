@@ -2,7 +2,7 @@
 
 [Overview](../../README.md) · [Building](BUILDING.md) · [Benchmarks](BENCHMARKS.md)
 
-The Tundra v0.2.2 Linux package targets `sm_86`. A100 uses `sm_80` and needs a
+The Tundra v0.3.0 Linux package targets `sm_86`. A100 uses `sm_80` and needs a
 source build. A compatible CUDA target means the code can be built for
 the card. The measured speeds here cover one RTX 3090.
 
@@ -20,6 +20,7 @@ the card. The measured speeds here cover one RTX 3090.
 
 Start with the [model commands](../../README.md#models). Use one folder per pack.
 
+- [Qwen4 FROST](../../docs/FROST.md) uses the standard build. FROST3.5 kept all experts on a 24 GB RTX 3090 with 262,144 INT8 cache positions. FROST4 reached 131,072 with the same placement. Budget system RAM for the shared n-gram table and CPU image encoder.
 - [Qwen4 GSQ-RCO](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF) and [Qwen4 Unsloth Dynamic](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-Uncensored-GGUF) use the standard build. Allow extra disk space for the trunk and pack.
 - [Flash-Next](https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Strata-GGUF) and [Coder](https://huggingface.co/alesha-pro/Qwen3.8-Flash-Next-abliterated-GSQ-RCO-Coder-Strata-GGUF) use the flash_next build. Put the second shard on fast storage. The [Looped checkpoint](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) goes with the full model.
 - [Hy4.1-Flash](https://huggingface.co/alesha-pro/Hy4.1-Flash-Uncensored) supports one, two or four cards. Keep Maya-S and Engram together.
@@ -28,7 +29,7 @@ Start with the [model commands](../../README.md#models). Use one folder per pack
 - [DeepSeek V4.1](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) uses a separate Engram table. Its runner has no control-vector option.
 
 
-Glimmer accepts one, two or four GPUs. Multi-GPU capacity depends on
+The Linux Ampere Glimmer runner also accepts three GPUs with tiled weights and Q8 or Q4 chat memory. Its concurrent mode supports one to three cards. Multi-GPU capacity depends on
 the runner and weight layout. One card's result does not predict scaling.
 
 ## Linux runtime
@@ -44,6 +45,10 @@ The highest glibc symbol version required by the 11 ELF files is
 glibc versions work. The C++ runtime must also provide `GLIBCXX_3.4.30`
 and `CXXABI_1.3.13`. The optional Glimmer frontend has additional
 [Python and model dependencies](BUILDING.md#fast-ampere-engines).
+
+## Multiple services
+
+On a Linux host with independent GPU services, leave CPU affinity on automatic unless you have a specific placement requirement. Restricted `taskset`, container and systemd CPU sets remain in force. Measure each worker under simultaneous load. [Deployment details](../../docs/SERVING.md).
 
 ## Memory and placement
 

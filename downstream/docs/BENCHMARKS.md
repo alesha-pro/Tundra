@@ -21,6 +21,8 @@ Prompt lengths and tasks vary by model. Select a model for the test conditions.
 
 ## Qwen4-35B-A3B
 
+[FROST3.5](../../docs/FROST.md) reached 238.4 tokens/s on a 128-token greedy writing task with DFlash-2. On an independent 8,192-token prompt with drafting off, it reached 5,860 tokens/s. FROST3 reached 237.9 and 5,877 respectively. With a full INT8 cache, FROST4 generated at 207.7 tokens/s after 130,816 prompt tokens. All used one RTX 3090.
+
 All experts fit on one GPU. Choose DFlash-2 for generation or turn it off
 for the fastest prompt processing. Both modes use GSQ-RCO IQ3_XXS.
 

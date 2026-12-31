@@ -12,12 +12,12 @@
 x-build: &build
   context: .
   args:
-    TUNDRA_VERSION: ${TUNDRA_VERSION:-0.2.2}
+    TUNDRA_VERSION: ${TUNDRA_VERSION:-0.3.0}
     TUNDRA_GEOMETRY: ${TUNDRA_GEOMETRY:-q4_lite}
 
 services:
   tundra:
-    image: ghcr.io/alesha-pro/tundra:${TUNDRA_VERSION:-0.2.2}
+    image: ghcr.io/alesha-pro/tundra:${TUNDRA_VERSION:-0.3.0}
     build: *build
     command: ["serve", "--config", "/config/${TUNDRA_PROFILE:-qwen4}.json", "--host", "0.0.0.0", "--port", "8080"]
     ports:
@@ -40,7 +40,7 @@ services:
 
   # Writes /config/<profile>.json from the weights in /models, then exits.
   tundra-prepare:
-    image: ghcr.io/alesha-pro/tundra:${TUNDRA_VERSION:-0.2.2}
+    image: ghcr.io/alesha-pro/tundra:${TUNDRA_VERSION:-0.3.0}
     # The same build, so running this first builds the image instead of pulling one that is not published.
     build: *build
     profiles: ["prepare"]

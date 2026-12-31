@@ -72,6 +72,14 @@ the first token. Send that field back and the next prompt starts with the same
 bytes, so the prompt cache still matches. Without thinking, the clock ends the last user or tool message, and
 only that message is read again.
 
+## Native weights and adapters
+
+A read-only Qwen4 probe validates the FROST profile and stores the codebooks with the GGUF file. The active model binds its tables before execution. Capability checks can therefore run without a CUDA device. A Hy4.1 direct launch bypasses Qwen4 split discovery. The [format guide](FROST.md) lists the block layouts.
+
+The native layer binds GGUF LoRA adapters to compatible dense and expert tensors. The HTTP layer resolves each requested scale against the loaded adapter order and defaults. It checks the worker signature again when routing to a replica. See [serving options](SERVING.md).
+
+Independent Linux processes respect the current CPU affinity mask. Automatic placement separates service threads when the allowed CPUs span the host. This is independent of how a runner divides attention, experts or whole layers across devices.
+
 ## ParallelismEngine
 
 One object runs a model on one, two or four cards.

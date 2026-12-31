@@ -1,7 +1,7 @@
-# Package Tundra v0.2.2
+# Package Tundra v0.3.0
 
 The Linux x86_64 build for sm_86 produces
-`tundra-0.2.2-linux-x86_64-cuda12.8.tar.gz`. The q4_lite and flash_next
+`tundra-0.3.0-linux-x86_64-cuda12.8.tar.gz`. The q4_lite and flash_next
 archives have the same name. Keep them in separate directories.
 The package includes the Terminal and the native programs. Install
 Python, the listed dependencies, a compatible driver and CUDA 12.8
@@ -19,7 +19,7 @@ for geometry in q4_lite flash_next; do
     -DAMPERE_LOOPED_FLASH_NEXT="$loop" -DSTRATA_BUILD_TESTS=ON \
     -DSTRATA_GLIMMER_SM86=ON -DSTRATA_NANO_SM86=ON
   cmake --build "$build" --target ModularSpillGate SpillGate ampere-products -j 10
-  python3 downstream/ci/package.py "$build" --version 0.2.2 --arch 86 --out "$out"
+  python3 downstream/ci/package.py "$build" --version 0.3.0 --arch 86 --out "$out"
   python3 tools/packaging/release/scan_tar_abi.py "$out"/*.tar.gz --ceiling 2.34
   (cd "$out" && sha256sum -c SHA256SUMS)
 done
@@ -31,6 +31,10 @@ Linux programs, hashes each file, verifies the unpacked component and
 parses the generated candidate feed. The release workflow runs SpillGate
 on Linux. Windows checks image targets, hashes and the unpacked launcher.
 Do not infer Windows spill counts from Linux measurements.
+
+## Archive smoke test
+
+Run `bash downstream/ci/docker_smoke_linux.sh path/to/archive.tar.gz` on each Linux archive. This starts a disposable CUDA runtime container without GPU access, checks the packaged programs and verifies the launcher. Run a separate hardware test for inference. Keep both geometries distinct when publishing. The dated nightly workflow checks both variants before replacing the rolling release.
 
 ## Offline signing
 

@@ -5,4 +5,4 @@
 // brand/brand.json carries the same two values (downstream/ci/test_product_version.py).
 #pragma once
 #define TUNDRA_PRODUCT "tundra"
-#define TUNDRA_PRODUCT_VERSION "0.2.2"
+#define TUNDRA_PRODUCT_VERSION "0.3.0"

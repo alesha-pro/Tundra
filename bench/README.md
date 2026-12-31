@@ -60,7 +60,7 @@ for as many chats as you test.
 Give two or more targets. The first one is the baseline:
 
     python3 bench/tundra_bench.py \
-        --target tundra=http://127.0.0.1:8080,version=0.2.2 \
+        --target tundra=http://127.0.0.1:8080,version=0.3.0 \
         --target other=http://127.0.0.1:8081,api=anthropic \
         --cycles 3
 
@@ -75,7 +75,7 @@ each one. The harness then starts a server, warms it up, measures a block, stops
 the next one:
 
     {"targets": [
-      {"name": "tundra", "url": "http://127.0.0.1:8080", "version": "0.2.2",
+      {"name": "tundra", "url": "http://127.0.0.1:8080", "version": "0.3.0",
        "weights": "the exact weight files", "flags": "the settings that matter",
        "config_file": "qwen4.json",
        "start": "bin/tundra serve --config qwen4.json"},

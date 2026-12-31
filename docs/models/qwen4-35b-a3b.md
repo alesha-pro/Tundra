@@ -1,6 +1,6 @@
 <p align="center"><img src="../media/models/qwen.svg" width="72" alt="Qwen"></p>
 <h1 align="center">Qwen4-35B-A3B on Tundra</h1>
-<p align="center"><b>A 35B model with vision, tools and thinking that answers at 240 to 359 tok/s on one RTX 3090,<br>and keeps a 256K-token window inside a 12 GiB memory budget.</b></p>
+<p align="center"><b>One RTX 3090, 262,144 tokens of context and CPU vision with FROST3.5.</b></p>
 <p align="center">
   <img src="https://img.shields.io/badge/Min_VRAM-12_GB-0369A1?style=flat-square&labelColor=0F172A" alt="Min VRAM 12 GB">
   <img src="https://img.shields.io/badge/Context-256K-0284C7?style=flat-square&labelColor=0F172A" alt="Context 256K">
@@ -12,6 +12,24 @@
 </p>
 <p align="center"><a href="../../README.md">← Back to Tundra</a> · <a href="../RESEARCH.md">Research Highlights</a> · <a href="../../README.md#models">All Models</a></p>
 
+## Recommended on an RTX 3090
+
+Start with [FROST3.5](../FROST.md). It leaves room for 262,144 tokens with DFlash-2 and the CPU image encoder. After [installation](../../README.md#install), run
+
+```sh
+python configs/prepare.py qwen4 --quick-start
+```
+
+Open **http://127.0.0.1:8080/**. The command fetches one main shard and the shared files from [the FROST collection](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-FROST-Uncensored-GGUF). It writes `qwen4.json` and starts the server. Add `--cvec` for optional steering. The `mmproj-F16.gguf` image encoder runs on the CPU and added 0 MiB of measured VRAM.
+
+| Profile | Main shard | On one RTX 3090 with INT8 chat memory |
+| --- | ---: | --- |
+| FROST3.5 | 18.28 GiB | Best starting point. 189.6 tokens/s after 261,888 prompt tokens |
+| FROST3 | 17.18 GiB | Extra headroom. 22,377 MiB peak at 262,144 tokens |
+| FROST4 | 20.46 GiB | Fewest next-token disagreements. 207.7 tokens/s after 130,816 prompt tokens |
+
+Select another profile with `--frost frost3` or `--frost frost4`. For local files, `python configs/prepare.py qwen4` prepares the selected model without downloading or starting a server. The n-gram table stays in host RAM. See [window sizes and quality results](../FROST.md) and [LoRA and multi-GPU serving](../SERVING.md).
+
 ## Why run it on Tundra
 
 - **256K of context in a 12 GiB budget.** With the Unsloth Dynamic `UD-IQ2_XS` weights and an 8-bit KV cache, Tundra read a 248,000-token prompt at 5,092 tok/s and answered at 164.8 tok/s. Memory peaked at 11,846 MiB. This was an RTX 3090 held to a strict 12,288 MiB budget. A physical 12 GB card has not been tested yet.
@@ -20,7 +38,7 @@
 - **The same answer at any draft width.** The normalization step is computed row by row in a fixed order, so checking 2 tokens or 16 at once gives bit-identical numbers. [How it works](../RESEARCH.md#batch-invariant-rmsnorm).
 - **Long chats stay warm.** After a pause, a 247,510-token conversation reused 247,495 tokens from the cache. The prompt pass took 31 ms in place of 51 s.
 
-## Quick start
+## Alternative weights
 
 Install Tundra first with the [install steps](../../README.md#install). On Windows use `bin\tundra.cmd`.
 

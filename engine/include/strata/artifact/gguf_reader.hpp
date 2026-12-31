@@ -35,6 +35,7 @@
 #include <algorithm>
 
 #include "strata/artifact/gguf_split.hpp"
+#include "strata/quant/frost.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/artifact/model_family.hpp"
 
@@ -56,6 +57,8 @@ namespace strata {
 
 // ---- ggml type ids we care about. 42 = Q2_0, the PrismML ternary 2-bit encoding this engine targets.
 inline const char* gguf_type_name(uint32_t t) {
+    if (t == 160) return "FROST3";
+    if (t == 161) return "FROST4";
     switch (t) {
     case 0:
         return "F32";
@@ -142,6 +145,11 @@ inline const char* gguf_type_name(uint32_t t) {
 // Block geometry: (elements per block, bytes per block). Q2_0 is 64/18 - proven from this artifact's
 // own offset brackets in P0.S6 and recorded in docs/q2_0-contract.md.
 inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
+    if (tundra::frost::known(t)) {
+        elems = 128;
+        bytes = tundra::frost::bytes(t);
+        return true;
+    }
     switch (t) {
     case 0:
         elems = 1;
@@ -424,6 +432,7 @@ public:
     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
+    const tundra::frost::Books* frost_books() const { return frost_books_.get(); }
     uint64_t file_size() const { return size_; }
     /// How many tensors the file's own directory lists (before split_qwen4_merged).
     uint64_t listed_tensors() const { return listed_; }
@@ -576,6 +585,45 @@ private:
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
+        bool frost = false;
+        for (const auto& t : tensors_) {
+            if (!tundra::frost::known(t.type)) continue;
+            frost = true;
+            const bool down = t.name.find(".ffn_down_exps.weight") != std::string::npos;
+            const bool gu = t.name.find(".ffn_gate_exps.weight") != std::string::npos ||
+                            t.name.find(".ffn_up_exps.weight") != std::string::npos;
+            if (!(gu || down) || t.shape.size() != 3 || t.shape[0] != (down ? 512u : 2048u) ||
+                t.shape[1] != (down ? 2048u : 512u) || t.shape[2] != 256 || t.offset % 16 ||
+                t.offset > size_ - data_start_ || (data_start_ + t.offset) % 16 ||
+                2097152ull * tundra::frost::bytes(t.type) > size_ - data_start_ - t.offset)
+                throw std::runtime_error("FROST: invalid expert tensor " + t.name);
+        }
+        // A split model can put all expert data after its metadata shard.
+        // Only a numbered continuation may defer version checks to GgufModel.
+        const auto* version = get("tundra.frost.version");
+        const auto* no = get("split.no");
+        const auto* count = get("split.count");
+        const bool continuation = no && count && no->u > 0 && no->u < count->u &&
+                                  !get("tundra.frost.codebook3") && !get("tundra.frost.codebook4");
+        if (version || (frost && !continuation)) {
+            if (!version || version->type != MetaType::U32 || version->u != 1)
+                throw std::runtime_error("FROST: unsupported container version");
+            auto books = tundra::frost::defaults;
+            auto read_book = [&](const char* key, auto& dst, bool magnitudes) {
+                const auto* table = get(key);
+                if (!table) return;
+                if (table->type != MetaType::ARRAY || table->elem != MetaType::I8 || table->items.size() != dst.size())
+                    throw std::runtime_error(std::string("FROST: invalid size or type for ") + key);
+                for (size_t i = 0; i < dst.size(); ++i) {
+                    dst[i] = static_cast<int8_t>(table->items[i].u);
+                    if (dst[i] < (magnitudes ? 0 : -127))
+                        throw std::runtime_error(std::string("FROST: invalid level in ") + key);
+                }
+            };
+            read_book("tundra.frost.codebook3", books.three, false);
+            read_book("tundra.frost.codebook4", books.four, true);
+            frost_books_ = std::make_unique<tundra::frost::Books>(books);
+        }
         listed_ = n_tensors;
         split_qwen4_merged();
     }
@@ -659,6 +707,7 @@ private:
 #else
     int fd_ = -1;
 #endif
+    std::unique_ptr<tundra::frost::Books> frost_books_;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };
@@ -697,6 +746,13 @@ public:
         validate_split();
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
+                if (tundra::frost::known(t.type)) {
+                    const auto* head = meta().frost_books();
+                    const auto* local = shards_[i]->frost_books();
+                    if (!head || (local && local != head &&
+                                  (local->three != head->three || local->four != head->four)))
+                        throw std::runtime_error("FROST: missing or inconsistent model codebooks");
+                }
                 const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
                 if (!ins.second)
                     throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +

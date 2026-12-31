@@ -343,3 +343,94 @@ def test_prepare_enforces_inkling_4_gpu_cap(tmp_path):
     assert "--gpus 4" in summary
     assert "--gpu 0,1,2,3" in summary
     assert "--gpus 6" not in summary
+
+
+@pytest.mark.parametrize("profile", ["frost3", "frost3.5", "frost4"])
+def test_prepare_frost_native_pair(tmp_path, profile):
+    mod = _load_prepare()
+    root = _make_qwen4_tree(tmp_path)
+    first = root / f"Qwen4-35B-A3B-{profile.upper()}-00001-of-00002.gguf"
+    next(root.glob("*-00001-of-00002.gguf")).rename(first)
+    (root / "mmproj-F16.gguf").touch()
+    (tmp_path / ("tundra-vision.exe" if os.name == "nt" else "tundra-vision")).touch()
+    with mock.patch.object(mod, "ROOT", tmp_path), mock.patch.object(mod.subprocess, "run") as run:
+        cfg = mod.prepare("qwen4")
+        assert run.call_count == 1
+        cmd = run.call_args.args[0]
+        assert cmd[1].name == "iq_pack.py" and cmd[-2:] == ["--frost", profile]
+        args = cfg["args"]
+        assert args[args.index("--native") + 1] == str(first)
+        assert args[args.index("--pack") + 1] == str(root / f"pack-{profile}")
+        peer = Path(args[args.index("--ple-gguf") + 1])
+        assert peer.name == first.name.replace("00001", "00002")
+        assert peer.samefile(next((root / "ngram").glob("*.gguf")))
+        assert cfg["vision"]["gpu"] is False and "--vision" in args
+        assert cfg["drafting"] == "dflash2" and cfg["draft_model"].endswith("dflash2-q4_0-sel4.pack")
+        assert mod.prepare("qwen4", drafting="off")["drafting"] == "off"
+
+
+def test_frost_selection_and_conflicting_peer(tmp_path):
+    mod = _load_prepare()
+    root = _make_qwen4_tree(tmp_path)
+    for name in mod.FROST_PROFILES:
+        (root / f"Qwen4-{name}-00001-of-00002.gguf").touch()
+    with pytest.raises(ValueError, match="Expected one"):
+        mod._qwen4_files(root, None)
+    next(root.glob("*GSQ*")).rename(root / "old.gguf")
+    assert mod._qwen4_files(root, None)[2] == "frost3.5"
+    peer = root / "Qwen4-frost4-00002-of-00002.gguf"
+    peer.write_bytes(b"other model")
+    with pytest.raises(ValueError, match="conflicts"):
+        mod._qwen4_files(root, "frost4")
+    assert peer.read_bytes() == b"other model"
+
+
+def test_frost_quick_start_fetches_only_missing_files(tmp_path):
+    mod = _load_prepare()
+    hf = mock.Mock()
+    (tmp_path / "mmproj-F16.gguf").touch()
+    with mock.patch.dict(sys.modules, {"huggingface_hub": hf}):
+        mod._fetch_frost(tmp_path, "frost3.5")
+        args = hf.snapshot_download.call_args.kwargs
+        assert args["local_dir"] == tmp_path
+        assert len(args["allow_patterns"]) == 5
+        assert "mmproj-F16.gguf" not in args["allow_patterns"]
+        assert "Qwen4-35B-A3B-FROST3.5-00001-of-00002.gguf" in args["allow_patterns"]
+        for name in args["allow_patterns"]:
+            (tmp_path / name).parent.mkdir(exist_ok=True)
+            (tmp_path / name).touch()
+        mod._fetch_frost(tmp_path, "frost3.5")
+        hf.snapshot_download.assert_called_once()
+
+
+def test_frost_quick_start_uses_release_launcher(tmp_path):
+    import runpy
+
+    root = _make_qwen4_tree(tmp_path)
+    next(root.glob("*-00001-of-00002.gguf")).rename(root / "Qwen4-35B-A3B-FROST3.5-00001-of-00002.gguf")
+    (root / "mmproj-F16.gguf").touch()
+    (root / "qwen4-35b-a3b-cvec-nht.gguf").touch()
+    (root / "expert-profile-40x256.bin").touch()
+    (tmp_path / ("tundra-vision.exe" if os.name == "nt" else "tundra-vision")).touch()
+    launcher = tmp_path / "bin" / ("tundra.cmd" if os.name == "nt" else "tundra")
+    launcher.parent.mkdir()
+    launcher.touch()
+    script = tmp_path / "configs/prepare.py"
+    script.parent.mkdir()
+    script.write_bytes((REPO / "configs/prepare.py").read_bytes())
+    argv = [str(script), "qwen4", "--quick-start", "--cvec", "--gpu", "1"]
+    with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "path", sys.path.copy()), \
+            mock.patch("subprocess.run"), mock.patch("subprocess.call", return_value=0) as serve, \
+            mock.patch("os.chdir") as chdir, mock.patch("os.execv", side_effect=SystemExit(0)) as launch, \
+            mock.patch("strata_control.qwen4_family.ensure_gguf_profile"), pytest.raises(SystemExit) as result:
+        runpy.run_path(str(script), run_name="__main__")
+    assert result.value.code == 0
+    assert json.loads((tmp_path / "qwen4.json").read_text())["gpu"] == [1]
+    cmd = [str(launcher), "serve", "--config", "qwen4.json", "--cvec",
+           "models/qwen4/qwen4-35b-a3b-cvec-nht.gguf:1.0", "--cvec-layers", "1:39"]
+    if os.name == "nt":
+        serve.assert_called_once_with(cmd, cwd=tmp_path)
+    else:
+        chdir.assert_called_once_with(tmp_path)
+        launch.assert_called_once_with(str(launcher), cmd)
+        serve.assert_not_called()

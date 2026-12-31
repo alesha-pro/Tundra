@@ -199,7 +199,8 @@ def stage_guides(folder, revision):
         (folder / docs / name).write_text(text, encoding="utf-8")
 
     (folder / "docs").mkdir(exist_ok=True)
-    shutil.copy2(ROOT / "docs/UPDATING.md", folder / "docs/UPDATING.md")
+    for guide in ("docs/UPDATING.md", "docs/FROST.md", "docs/SERVING.md", "docs/LING.md", "CHANGELOG.md"):
+        shutil.copy2(ROOT / guide, folder / guide)
 
     for theme in ("light", "dark"):
         path = Path(f"downstream/brand/assets/tundra-wordmark-{theme}.svg")
@@ -207,6 +208,7 @@ def stage_guides(folder, revision):
         shutil.copy2(ROOT / path, folder / path)
     icons = Path("docs/media/models")
     (folder / icons).mkdir(parents=True)
+    shutil.copy2(ROOT / "docs/media/frost.png", folder / "docs/media/frost.png")
     for name in (
         "qwen.svg",
         "meta.svg",

@@ -23,7 +23,7 @@ const ctxfmt = (n) => (n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));   // memory: binary GB, as Windows shows it
 
 // What this browser keeps is under "tundra.". A value an earlier page left under "strata." is still read, never written.
-// the release this page belongs to, as the server wrote it into the page ("v0.2.2")
+// the release this page belongs to, as the server wrote it into the page ("v0.3.0")
 const productVersion = (document.querySelector("[data-product-version]")?.textContent || "").trim();
 const store = {
   get(k, d) {

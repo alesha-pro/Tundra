@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "qwen4_adapter.hpp"
+#ifdef TUNDRA_FROST_RUNNER
+#include "../../../q4_lite/frost_parallel.hpp"
+#include <charconv>
+#endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "tundra/core/adapter_registry.hpp"
 #include "tundra/core/additive_cvec.hpp"
@@ -354,7 +358,7 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
         const auto key = word.substr(0, eq);
         if (eq != word.npos && (key == "--native" || key == "--pack" || key == "--max-context" ||
                                 key == "--context" || key == "--draft-model" || key == "--expert-profile" ||
-                                key == "--kv" || key == "--kv-type")) {
+                                key == "--kv" || key == "--kv-type" || key == "--expert-cache")) {
             words.emplace_back(key);
             words.emplace_back(word.substr(eq + 1));
         } else {
@@ -500,8 +504,28 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
         auto& c = parsed.config;
         c.model_path = model.empty() ? pack : model;
         if (!draft.empty()) c.drafter_path = draft;
-        if (c.tp_degree > 1 || c.ep_degree > 1)
+        if (c.tp_degree > 1 || c.ep_degree > 1) {
+#ifdef TUNDRA_FROST_RUNNER
+            const bool row_split = c.tp_degree == 2 && c.ep_degree == 1;
+            const bool expert_split = c.tp_degree == 1 && c.ep_degree == 2;
+            if (model.empty() || (!row_split && !expert_split) || has("--layer-split") ||
+                has("--peer-device") || has("--expert-cache-device1") ||
+                has("--expert-cache-device2") || has("--expert-cache-device3"))
+                throw std::invalid_argument("use TP2 or EP2 alone with a native FROST shard");
+            const auto shards = strata::GgufModel::open(std::string(model));
+            bool found = false;
+            for (size_t i = 0; i < shards.size() && !found; ++i) {
+                const auto& tensors = shards.shard(i).tensors();
+                found = std::any_of(tensors.begin(), tensors.end(), [](const auto& t) {
+                    return frost::known(t.type);
+                });
+            }
+            if (!found)
+                throw std::invalid_argument("native TP2 and EP2 require FROST experts");
+#else
             throw std::invalid_argument("only --tp 1 and --ep 1 are supported by the native runner");
+#endif
+        }
         if (!c.expert_predictor_path.empty() || !c.router_plugin_spec.empty())
             throw std::invalid_argument("--expert-predictor and --router-plugin need an in-process modular host");
         auto& a = parsed.passthrough;
@@ -511,6 +535,26 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
                 if (*it == key) it = a.erase(it, it + (std::min)(std::ptrdiff_t{2}, a.end() - it));
                 else ++it;
         };
+#ifdef TUNDRA_FROST_RUNNER
+        if (c.ep_degree == 2) {
+            const auto budget = value("--expert-cache");
+            if (!has("--expert-cache")) {
+                a.insert(a.end(), {"--expert-cache", "5120", "--expert-cache-device1", "5120"});
+            } else if (budget == "auto") {
+                a.insert(a.end(), {"--expert-cache-device1", "auto"});
+            } else {
+                int total = 0;
+                if (budget.empty()) throw std::invalid_argument("EP2 requires an expert cache size or auto");
+                const auto end = budget.data() + budget.size();
+                const auto [ptr, ec] = std::from_chars(budget.data(), end, total);
+                if (ec != std::errc{} || ptr != end || total < 0)
+                    throw std::invalid_argument("EP2 requires a nonnegative expert cache size or auto");
+                drop("--expert-cache");
+                a.insert(a.end(), {"--expert-cache", std::to_string(total - total / 2),
+                                   "--expert-cache-device1", std::to_string(total / 2)});
+            }
+        }
+#endif
         if (offload) {
             drop("--ple-io");
             std::erase(a, "--mmap-experts");
@@ -530,6 +574,9 @@ bool qwen4_translate_entry_args(std::span<const std::string_view> raw_args,
         }
         auto plan = qwen4_plan(c);
         out_args = qwen4_native_args(plan, std::move(a));
+#ifdef TUNDRA_FROST_RUNNER
+        frost::split_rows = c.tp_degree == 2;
+#endif
         append_loras(out_args);
         return true;
     } catch (const std::exception& error) {

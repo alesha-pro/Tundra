@@ -150,10 +150,10 @@ class Lifecycle(unittest.TestCase):
     def test_discover_chat_unload_and_stream_reload(self):
         for path in ("/health", "/api/health"):
             health = self.request(path)[1]
-            self.assertEqual((health["service"], health["version"]), ("tundra", "0.2.2"))
+            self.assertEqual((health["service"], health["version"]), ("tundra", "0.3.0"))
         for path in ("/status", "/v1/status", "/props"):
             info = self.request(path)[1]
-            self.assertEqual((info["product"], info["product_version"]), ("Tundra", "0.2.2"))
+            self.assertEqual((info["product"], info["product_version"]), ("Tundra", "0.3.0"))
         self.assertEqual(self.request("/v1/status")[1]["service"], "tundra")
         self.assertEqual(self.request("/v1/models")[1]["data"][0]["owned_by"], "tundra")
         self.assertFalse(self.request("/v1/status")[1]["loaded"])

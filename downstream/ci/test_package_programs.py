@@ -103,7 +103,7 @@ def test_install_meta(tmp_path, monkeypatch, windows, channel, geometry):
 def test_install_meta_refuses_an_unknown_channel(tmp_path):
     tmp_path.joinpath("bin").mkdir()
     with pytest.raises(ValueError, match="channel"):
-        package.install_meta(tmp_path, "0.2.2", "a" * 40, "beta", "q4_lite")
+        package.install_meta(tmp_path, "0.3.0", "a" * 40, "beta", "q4_lite")
 
 
 @pytest.mark.parametrize("text,expected", [("", "q4_lite"), ("STRATA_GEOMETRY:STRING=flash_next\n", "flash_next"),

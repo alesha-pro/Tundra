@@ -161,7 +161,7 @@ def test_nightly_workflow_and_docker_smoke(tmp_path):
     for geom in ("q4_lite", "flash_next"):
         install = updater.Install(
             root=tmp_path,
-            version="0.2.2",
+            version="0.3.0",
             commit="0000000",
             channel="nightly",
             platform="linux",
@@ -408,7 +408,7 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
 
         for geom in ("q4_lite", "flash_next"):
             install = updater.Install(
-                root=tmp_path, version="0.2.2", commit="0" * 40, channel="nightly",
+                root=tmp_path, version="0.3.0", commit="0" * 40, channel="nightly",
                 platform="linux", arch="x86_64", cuda="cuda12.8", geometry=geom,
                 managed_paths=["bin"], owned_files=None, inferred=False,
             )
@@ -481,6 +481,9 @@ def test_docker_smoke_mandatory_elf_and_exact_libcuda_driver_check(tmp_path):
     import subprocess
 
     src = (validate.HERE / "docker_smoke_linux.sh").read_text(encoding="utf-8")
+    dockerfile = (validate.HERE.parents[1] / "packaging/docker/Dockerfile").read_text(encoding="utf-8")
+    for runtime in (src, dockerfile):
+        assert re.search(r"apt-get install [^\n]*python3-venv [^\n]*libgomp1", runtime)
     m = re.search(r"(missing_libs=0\nelf_count=0.*echo \"Tundra Linux CUDA Docker smoke PASS[^\n]*\")", src, re.S)
     assert m, "ELF check block not found in docker_smoke_linux.sh"
     snippet = "set -euo pipefail\nAPP=\"$PWD\"\n" + m.group(1).replace("'\\''", "'") + "\n"

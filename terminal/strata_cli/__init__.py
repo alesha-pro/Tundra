@@ -14,7 +14,7 @@ SCHEMA_VERSION = 1
 #: The version people are told: Tundra's own release number (brand/brand.json "version" and the release archive's name carry the same one;
 #: downstream/ci/test_product_version.py keeps them equal). `version()` below is the files' build number, which the engine-compatibility
 #: checks compare against the model tables, so it stays numeric and is not shown to people.
-PRODUCT_VERSION = "0.2.2"
+PRODUCT_VERSION = "0.3.0"
 
 
 def installed_version() -> tuple[str, str | None]:

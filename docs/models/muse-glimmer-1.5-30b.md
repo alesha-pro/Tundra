@@ -8,9 +8,13 @@
   <img src="https://img.shields.io/badge/Tools-Yes-047857?style=flat-square&labelColor=0F172A" alt="Tools yes">
   <img src="https://img.shields.io/badge/Thinking-Yes-047857?style=flat-square&labelColor=0F172A" alt="Thinking yes">
   <img src="https://img.shields.io/badge/Drafter-DFlash--2-0369A1?style=flat-square&labelColor=0F172A" alt="Drafter DFlash-2">
-  <img src="https://img.shields.io/badge/Batching-Single--slot_(planned)-475569?style=flat-square&labelColor=0F172A" alt="Batching single-slot, planned">
+  <img src="https://img.shields.io/badge/Batching-Up_to_64_slots-047857?style=flat-square&labelColor=0F172A" alt="Batching up to 64 slots">
 </p>
 <p align="center"><a href="../../README.md">← Back to Tundra</a> · <a href="../RESEARCH.md">Research Highlights</a> · <a href="../../README.md#models">All Models</a></p>
+
+## Serve several chats on Linux
+
+The Ampere runner adds `--fast-prefill`, two- and three-card layouts and a shared budget for concurrent slots. A three-card launch needs tiled GGUF weights with a Q8 or Q4 cache. Use one GPU for a compatible GGUF LoRA. The local HTTP service now answers browser requests at `/`, API discovery at `/v1` and favicon requests. It binds to loopback. [Detailed launch options](../../engine/src/glimmer/sm86/README.md).
 
 ## Why run it on Tundra
 
@@ -106,11 +110,11 @@ After a sampling update, we repeated the two `IQ3_XXS` code tests. Decode rose f
 | Prefix cache | Yes |
 | Speculative decoding | DFlash-2 with PASTree-16 tree verification by default on the fast Linux runner |
 | Control vectors | Refusal direction (public file) and gated reasoning vectors |
-| Continuous batching | Single-slot today |
+| Continuous batching | Up to 64 requested slots, 16 active at a time on the Linux Ampere runner |
 
 ## Continuous batching
 
-The fast Linux runner (`tundra-glimmer-sm86`) serves one chat at a time. More requests wait in the server's queue. `--parallel N` does not open extra slots for this model yet.
+For the Linux Ampere service with tiled GGUF weights, start with `--parallel 2 --kv-type q8 --no-draft --fast-prefill`. Each active conversation uses memory. Check the effective capacity at startup before increasing the count. The concurrent path supports one, two or three cards. The single-chat speeds above measure one conversation.
 
 The standard runner (`tundra-glimmer`, used on Windows) has its own batch slots: put `"--parallel", "2"` into the profile's `args`. We have not measured it with several chats on Ampere. Wiring slots into the fast runner is planned.
 

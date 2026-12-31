@@ -71,9 +71,10 @@ INNER_SCRIPT='
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-if ! command -v python3 >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1; then
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1 ||
+   ! dpkg -s libgomp1 >/dev/null 2>&1; then
   apt-get update
-  apt-get install -y --no-install-recommends python3 python3-venv ca-certificates
+  apt-get install -y --no-install-recommends python3 python3-venv ca-certificates libgomp1
   rm -rf /var/lib/apt/lists/*
 fi
 

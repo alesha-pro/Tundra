@@ -14,7 +14,7 @@
 ARG CUDA_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu22.04
 
 FROM ${CUDA_IMAGE} AS fetch
-ARG TUNDRA_VERSION=0.2.2
+ARG TUNDRA_VERSION=0.3.0
 # q4_lite is the main archive; flash_next is the Flash-Next archive.
 ARG TUNDRA_GEOMETRY=q4_lite
 ARG TUNDRA_REPO=alesha-pro/Tundra
@@ -41,7 +41,7 @@ RUN set -eu; \
 
 FROM ${CUDA_IMAGE}
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-venv ca-certificates libgomp1 \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=fetch /opt/tundra /opt/tundra
 # The server's Python packages, pinned by the release, in a virtual environment of their own.
