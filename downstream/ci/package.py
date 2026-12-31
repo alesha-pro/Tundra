@@ -337,7 +337,37 @@ def stage(build, folder, version, archs, channel="stable", geometry=None):
     else:
         launcher = folder / "bin/tundra"
         launcher.write_text(
-            '#!/bin/sh\nexec python3 "$(dirname "$0")/../terminal/strata.py" "$@"\n'
+            '#!/bin/sh\n'
+            'TUNDRA_HOME="$(cd "$(dirname "$0")/.." && pwd)"\n'
+            '_ld_clean=""\n'
+            '_ld_rem="${LD_LIBRARY_PATH:-}"\n'
+            'while [ -n "$_ld_rem" ]; do\n'
+            '  case "$_ld_rem" in\n'
+            '    *:*) _ld_item="${_ld_rem%%:*}"; _ld_rem="${_ld_rem#*:}" ;;\n'
+            '    *) _ld_item="$_ld_rem"; _ld_rem="" ;;\n'
+            '  esac\n'
+            '  [ -n "$_ld_item" ] || continue\n'
+            '  case ":${_ld_clean}:" in\n'
+            '    *":${_ld_item}:"*) ;;\n'
+            '    *) _ld_clean="${_ld_clean:+${_ld_clean}:}${_ld_item}" ;;\n'
+            '  esac\n'
+            'done\n'
+            'for d in "$TUNDRA_HOME/lib" /usr/local/cuda-12.8/lib64 /usr/local/cuda-12/lib64 /opt/cuda-12.8/lib64 /opt/cuda-12/lib64; do\n'
+            '  if [ -d "$d" ]; then\n'
+            '    case ":${_ld_clean}:" in\n'
+            '      *":$d:"*) ;;\n'
+            '      *) _ld_clean="${_ld_clean:+${_ld_clean}:}$d" ;;\n'
+            '    esac\n'
+            '  fi\n'
+            'done\n'
+            'if [ -n "$_ld_clean" ]; then\n'
+            '  LD_LIBRARY_PATH="$_ld_clean"\n'
+            '  export LD_LIBRARY_PATH\n'
+            'else\n'
+            '  unset LD_LIBRARY_PATH\n'
+            'fi\n'
+            'exec python3 "$TUNDRA_HOME/terminal/strata.py" "$@"\n',
+            encoding="utf-8",
         )
         launcher.chmod(0o755)
     write_json(folder / INSTALL_META,

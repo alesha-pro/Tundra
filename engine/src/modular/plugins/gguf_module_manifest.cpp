@@ -841,6 +841,10 @@ ModelGeometry geometry_from_manifest(const ModuleManifest& base) {
         std::int64_t value = 0;
         if (width->to_int64(value)) geometry.expert_ff = clamp_to_int(value);
     }
+    if (const auto* latent = base.find(base.architecture + ".expert_latent_dim")) {
+        std::int64_t value = 0;
+        if (latent->to_int64(value)) geometry.expert_latent_dim = clamp_to_int(value);
+    }
     return geometry;
 }
 
@@ -1142,11 +1146,16 @@ private:
                     }
                 }
             }
+            const int64_t expert_io_dim = base_.expert_latent_dim > 0
+                ? static_cast<int64_t>(base_.expert_latent_dim)
+                : (core::classify_lora_architecture(base_.architecture) == core::LoraArchGroup::Nemochonk
+                       ? 0LL
+                       : static_cast<int64_t>(base_.hidden_dim));
             if (expert != core::lora_detail::is_moe_expert_tensor_name(base_name) ||
                 (expert ? (tensor.n_dims != 3 || base_.expert_count <= 0 ||
                            tensor.dims[2] != static_cast<uint64_t>(base_.expert_count) ||
-                           (is_a != down && base_.hidden_dim > 0 &&
-                            tensor.dims[is_a ? 0 : 1] != static_cast<uint64_t>(base_.hidden_dim)))
+                           (is_a != down && expert_io_dim > 0 &&
+                            tensor.dims[is_a ? 0 : 1] != static_cast<uint64_t>(expert_io_dim)))
                         : (tensor.n_dims != 2 && (is_a || tensor.n_dims != 1)))) {
                 fail(CompatCode::InvalidTensor, "invalid LoRA shape for '" + tensor.name + "'");
                 return;

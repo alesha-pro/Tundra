@@ -509,20 +509,46 @@ def _native_vector(args, config, label, last, runner=None):
 
 
 def _glimmer(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
+    is_sm86 = args.has("--model-dir") or _program(cfg) == "tundra-glimmer-sm86"
+    if not is_sm86 and config.tp > 1:
+        _refuse(f"--tp {config.tp}", label + " does not take it",
+                "use tundra-glimmer-sm86, or set a layer split in the profile (--gpus 2)")
+    if is_sm86 and config.split_named():
+        args.drop("--gpus")
+        args.put("--tp", str(config.tp))
     _native_vector(args, config, label, 51, "tundra-glimmer-sm86")
     if config.lora:
         if any(item.scale != 0.0 for item in config.lora):
-            gpus_val = args.value("--gpus")
-            if gpus_val is not None:
-                try:
-                    if int(gpus_val) > 1:
-                        _refuse("--lora", label, "multi-GPU (--gpus > 1) does not support active --lora yet")
-                except ValueError:
-                    pass
+            for deg_flag in ("--tp", "--gpus"):
+                deg_val = args.value(deg_flag)
+                if deg_val is not None:
+                    try:
+                        if int(deg_val) > 1:
+                            _refuse("--lora", label, "multi-GPU (--tp / --gpus > 1) does not support active --lora yet")
+                    except ValueError:
+                        pass
+            ids_val = args.value("--gpu-ids")
+            if ids_val is not None and len([p for p in ids_val.split(",") if p.strip()]) > 1:
+                _refuse("--lora", label, "multi-GPU (--gpu-ids) does not support active --lora yet")
         args.drop("--lora")
         for item in config.lora:
             spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
             args.cfg["args"] += ["--lora", spec]
+    elif config.tp > 1 and args.has("--lora"):
+        shared = flags()
+        if shared is not None:
+            for at, word in enumerate(args.words):
+                raw_lora = None
+                if word == "--lora" and at + 1 < len(args.words):
+                    raw_lora = args.words[at + 1]
+                elif word.startswith("--lora="):
+                    raw_lora = word[len("--lora="):]
+                if raw_lora is not None:
+                    try:
+                        if shared.parse_lora(raw_lora).scale != 0.0:
+                            _refuse("--lora", label, "multi-GPU (--tp > 1) does not support active --lora yet")
+                    except ValueError:
+                        pass
     if args.has("--model-dir"):
         if config.specdec == "off":
             args.drop("--draft-gguf")
@@ -542,6 +568,13 @@ def _glimmer(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
 
 def _nano(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
     _native_vector(args, config, label, 39, "tundra-nemochonk-sm86")
+    if config.lora:
+        if _program(cfg) != "tundra-nemochonk-sm86":
+            _refuse("--lora", label + " does not take it", "use tundra-nemochonk-sm86")
+        args.drop("--lora")
+        for item in config.lora:
+            spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
+            args.cfg["args"] += ["--lora", spec]
     if config.specdec == "off":
         cfg.pop("nemochonk_dmtp5", None)             # the drafter's key: a key that is gone means off (serve/nemochonk_kind.py)
         for flag in ("--dmtp5", "--spec-pack", "--mtp-dir", "--mtp-gguf"):
@@ -574,6 +607,11 @@ def _dsv41(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
         args.put("--tp", str(config.tp))
     if config.offload != "vram":
         args.put("--mmap-experts", "on" if config.offload == "nvme" else "off")
+    if config.lora:
+        args.drop("--lora")
+        for item in config.lora:
+            spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
+            args.cfg["args"] += ["--lora", spec]
     if config.specdec == "off":
         cfg["drafting"] = "off"                      # serve/dsv41_kind.py turns it into --dspark off
     elif config.specdec != "auto":

@@ -9,6 +9,9 @@
 #include "../backends/cuda/startup.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#ifdef TUNDRA_W4A8_CUDA
+#include "tundra/gpu_plugins/w4a8/scope.hpp"
+#endif
 #ifdef TUNDRA_WITH_LORA
 #include "tundra/gpu_plugins/lora_expert.hpp"
 #endif
@@ -128,6 +131,9 @@
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_ws.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
+#ifdef TUNDRA_W4A8_CUDA
+#include "w4a8.hpp"
+#endif
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/prefill/i8_group.hpp"
@@ -142,7 +148,32 @@ namespace strata::kernels {   // the P100 class rule's entry point (iq_kernels.c
 bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default gives way to the FP16 path from stream_all_min() tokens up (Tesla P100, build without MMQ)
 }  // namespace strata::kernels
 
+bool strata::prefill::Prefill::ampere_prompt() {
+#ifdef TUNDRA_W4A8_CUDA
+    if (!tundra::w4a8::requested()) return false;
+#ifdef TUNDRA_WITH_LORA
+    if (tundra::gpu_plugins::global_lora_bank().active()) return false;
+#endif
+    int count = 0, major = 0, minor = 0;
+    return cudaGetDeviceCount(&count) == cudaSuccess && count == 1 &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && major == 8 &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) == cudaSuccess && minor == 6;
+#else
+    return false;
+#endif
+}
 namespace {
+// Batch independent selector rows, never the recurrent scan. Price the
+// score buffer with the same width when sizing and carving the arena.
+int64_t selector_rows(size_t tokens) {
+#if defined(TUNDRA_W4A8_CUDA) && defined(STRATA_Q4_OPT)
+    if (tokens >= 2048 && strata::prefill::Prefill::ampere_prompt() &&
+        !strata::kernels::qsa_two_pass_on()) return 1024;
+#else
+    (void)tokens;
+#endif
+    return 256;
+}
 // STRATA_PLE_BATCH for the prompt path: the user's variable wins; unset, it is on except for an engine built with CUDA 12.8 on a compute capability 12.0 card
 // (sm120_series.hpp ple_batch_default), which says so once.
 bool ple_batch_enabled() {
@@ -1333,6 +1364,8 @@ inline void pf_mark(const char* what, int64_t& last, uint64_t asked_bytes = 0) {
 // Either cudaMalloc (owned, freed with the object) or a bump allocation from a borrowed region; with no base and
 // no region it only counts, which is how `bytes_needed` sizes the region.
 struct Alloc {
+    uint8_t* separate = nullptr;
+    uint64_t separate_cap = 0;
     uint64_t tr_asked = 0, tr_n = 0;   ///< STRATA_PF_ALLOC_TRACE: the cudaMalloc takes' sizes, and how far the free figure fell over them
     int64_t tr_drop = 0;
     uint8_t* base = nullptr;
@@ -1874,6 +1907,14 @@ struct Prefill::Impl {
     uint8_t* persistent = nullptr;
     int64_t persistent_rows = 0;
     residency::Layout resident_layout{};
+#ifdef TUNDRA_W4A8_CUDA
+    // One private allocation per session. Only a full, non-elastic expert
+    // cache can lend the complement. The two segments never overlap.
+    uint8_t* spare = nullptr;
+    uint64_t spare_bytes = 0, suffix_bytes = 0;
+    int64_t spare_rows = 0, spare_tail = -1;
+    bool spare_main = false, split_region = false;
+#endif
     // chunk buffers
     uint16_t *Rb16 = nullptr;   // R9700 (HIP, STRATA_R9700_Q4=1 fast form): BF16 hyper-connection residual
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr, *inj_next = nullptr;
@@ -3439,6 +3480,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     m.max_blocks = strata::kernels::tilecert_qsa::align_max_blocks(
         ss.qsa_states[ss.qsa_primary()].max_cells, s.idx_block, tilecert_qsa_on());
+    m.sel_batch = selector_rows(T);
 #if defined(STRATA_USE_HIP)
     if (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_SEL_BATCH", true) && T >= 512) {
         m.sel_batch = std::min<int64_t>((int64_t) T, 1024);
@@ -3454,7 +3496,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz, m.tail_req),
                                            hcr ? hc_set_bytes(T, m.f16_io) : (uint64_t) 0});
-        uint8_t* base = o.take<uint8_t>((size_t) region, ok);
+        if (o.separate && residency::charge(region) > o.separate_cap) return false;
+        uint8_t* base = o.separate ? o.separate : o.take<uint8_t>((size_t) region, ok);
         // No region: the sub-allocators below would each cudaMalloc their share (hundreds of MiB) on a card that has just
         // shown it has no room, and leave those buffers in `owned`. The failure is reported by the caller.
         if (base == nullptr) return false;
@@ -3648,8 +3691,49 @@ bool Prefill::carve(size_t T, void* alloc) {
     return ok;
 }
 
-uint64_t Prefill::prepare_residency(int64_t chunk,execution::ExecutionBudget budget) {
+uint64_t Prefill::prepare_residency(int64_t chunk, execution::ExecutionBudget budget, uint64_t wanted, int64_t tail) {
     Impl& m = *impl_;
+#ifdef TUNDRA_W4A8_CUDA
+    if (wanted) {
+        m.spare_rows = 0;
+        if (!m.borrowed || m.borrow_spill || m.slab || m.persistent || !m.src ||
+            chunk <= 0 || chunk > m.T_max || ring_room_base_ || !ring_bytes_on() || stage_own()) return 0;
+        if (!m.spare) {
+            size_t free = 0, total = 0;
+            const size_t keep = std::max<size_t>(budget.reserved_bytes, 2ull << 30);
+            // Keep room for page tables and lazy module loads as well.
+            constexpr size_t slack = 128ull << 20;
+            if (cudaMemGetInfo(&free, &total) != cudaSuccess || std::min(free, budget.available_bytes) <= keep ||
+                std::min(free, budget.available_bytes) - keep <= slack) return 0;
+            const uint64_t cap = std::min<uint64_t>(std::min(free, budget.available_bytes) - keep - slack,
+                bytes_needed(*m.g, *m.ss, m.T_max, true)) & ~((2ull << 20) - 1);
+            if (cap < (512ull << 20)) return 0;
+            void* buf = nullptr;
+            if (cudaMalloc(&buf, cap) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+            if (cudaMemGetInfo(&free, &total) != cudaSuccess || free < keep) { cudaFree(buf); return 0; }
+            m.owned.push_back(buf);
+            m.spare = static_cast<uint8_t*>(buf);
+            m.spare_bytes = cap;
+        }
+        // Keep the original chunk, GEMM shapes and ring. Put the entire
+        // layout, or the larger fitting side of the shared scratch, in
+        // free VRAM. One sentinel slot keeps the loan lifecycle unchanged.
+        uint64_t region = 0;
+        if (bytes_needed_impl(*m.g, *m.ss, chunk, false, true, tail, false, &region) != wanted ||
+            !region || region >= wanted) return 0;
+        const uint64_t rest = wanted - region;
+        m.split_region = wanted > m.spare_bytes;
+        m.spare_main = !m.split_region || (rest <= m.spare_bytes && (rest >= region || region > m.spare_bytes));
+        if (!m.spare_main && region > m.spare_bytes) return 0;
+        m.suffix_bytes = m.split_region ? (m.spare_main ? region : rest) : 1;
+        m.spare_rows = chunk;
+        m.spare_tail = tail;
+        return wanted - m.suffix_bytes;
+    }
+#else
+    (void)tail;
+    if (wanted) return 0;
+#endif
     if (!m.borrowed || m.borrow_spill || chunk < 16384 || chunk > m.T_max ||
         !ring_bytes_on() || !m.src || ring_room_base_) return 0;
     size_t before = 0, after = 0, total = 0;
@@ -3698,6 +3782,17 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
     o.owned = &m.owned;
+#ifdef TUNDRA_W4A8_CUDA
+    const bool split = m.spare && !m.persistent && m.spare_rows == chunk && m.spare_tail == tail &&
+                       borrow_bytes >= m.suffix_bytes && ampere_prompt();
+    if (split) {
+        if (m.spare_main) { o.base = m.spare; o.cap = m.spare_bytes; }
+        if (m.split_region) {
+            o.separate = m.spare_main ? static_cast<uint8_t*>(borrow) : m.spare;
+            o.separate_cap = m.spare_main ? borrow_bytes : m.spare_bytes;
+        }
+    }
+#endif
     const int64_t gse = pf_gemm_scratch_elems();
     uint16_t* gs = o.take<uint16_t>((size_t) gse, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
@@ -3717,6 +3812,14 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     m.borrow_base = (uint8_t*) borrow;
     m.borrow_cap = borrow_bytes;
     m.borrow_used = o.used;
+#ifdef TUNDRA_W4A8_CUDA
+    if (split) {
+        // A split layout has no linear ring offsets in the cache. Refill
+        // every slot actually lent and never reuse the suffix as extra room.
+        m.pp_tracker.configure(0, 0, 0, 0, 0, 0, 0, 0);
+        m.borrow_used = borrow_bytes;
+    }
+#endif
     return true;
 }
 
@@ -4573,7 +4676,7 @@ uint64_t Prefill::reserve_resident_slab(const core::ModelGeometry& g, const core
 }
 
 uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                    bool owned_pages, bool src, int64_t tail, bool compact) {
+                                    bool owned_pages, bool src, int64_t tail, bool compact, uint64_t* region_charge) {
     // the same allocation sequence as `init` (`carve`), counted - with the MoE layout `carve` picks for the same source
     const size_t T = (size_t) chunk;
     bool ok = true;
@@ -4630,15 +4733,17 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = strata::kernels::tilecert_qsa::align_max_blocks(
         ss.qsa_states[ss.qsa_primary()].max_cells, s.idx_block, tilecert_qsa_on());
-    int64_t sb = 256;
+    int64_t sb = selector_rows(T);
 #if defined(STRATA_USE_HIP)
     if (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_SEL_BATCH", true) && T >= 512) {
         sb = std::min<int64_t>((int64_t) T, 1024);
     }
 #endif
+    const uint64_t region_start = o.used;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, sb, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
+    if (region_charge) *region_charge = o.used - region_start;
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
@@ -5296,6 +5401,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
     int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
+#ifdef TUNDRA_W4A8_CUDA
+    const bool ampere = ampere_prompt() && !pf_dm16();
+#endif
 #ifdef TUNDRA_WITH_LORA
     if (tundra::gpu_plugins::global_lora_bank().any_moe_exps())
         C = (std::min)(C, int64_t{tundra::gpu_plugins::kMoePromptChunk});
@@ -5346,7 +5454,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
+#if defined(TUNDRA_W4A8_CUDA) && defined(STRATA_Q4_OPT)
+    const bool early_ple = ampere && ple_on && C >= 512 && !hand_in_ && m.ple_raw_dev;
+#else
+    constexpr bool early_ple = false;
+#endif
+    auto ple_gather = [&m, &ss, tokens, n, prev0, C, early_ple](int64_t c0, int buf, std::string& e) -> bool {
         const int64_t T = std::min(C, n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
@@ -5359,7 +5472,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // STRATA_PLE_COMPACT=1: raw IQ4_NL or Q8_0 rows into the same pinned buffer; ple_land uploads and dequantizes on GPU.
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr) {
-            if (ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+            if (ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf], early_ple)) {
                 m.ple_compact[buf] = 1;
                 return true;
             }
@@ -5404,6 +5517,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    // The first gather needs only token IDs and the previous two IDs.
+    // Start before embedding and staging. The existing upload event still
+    // owns buffer reuse, including on a short last chunk.
+    if (early_ple)
+        ple_next = std::async(std::launch::async, [&] {
+            strata::aux_cpus::pin_current_thread();
+            return ple_gather(0, 0, ple_next_err);
+        });
 
     if (hand_in_ == nullptr) stopped_at_ = -1;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -7907,6 +8028,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
                         } else if (!rt_moe && fused_nat) {
+#ifdef TUNDRA_W4A8_CUDA
+                            if (ampere && tundra::w4a8::medium(T * K, m.g->n_expert)) fused::quantize_w4a8(m.mixed, T, m.Xq, m.cs);
+                            else
+#endif
                             // When native_h12p/h11p (FP16 WMMA on m.mixed_h) handles this layer, skip unused INT8 activation quant
                             if (!((strata::core::r9700_pf_active() || (strata::core::kqp_amd_pf() && m.mixed_h != nullptr)) && !had_gu && !had_d && fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
                                 fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
@@ -7998,17 +8123,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                if (wb) {
-                                    wb->e0 = b.e0;
-                                    wb->e1 = b.e1;
-                                    fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
-                                                          m.H, m.Dm, m.cs);
-                                } else {
-                                    fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                          m.Dm, m.cs);
+#ifdef TUNDRA_W4A8_CUDA
+                                if (ampere && tundra::w4a8::medium(T * K, m.g->n_expert) && !wb && !had_gu && !had_d &&
+                                    fused::experts_w4a8(b, ng, (int)m.g->n_expert, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs)) {
+                                    dm16_used = false;
+                                } else
+#endif
+                                {
+                                    if (wb) {
+                                        wb->e0 = b.e0;
+                                        wb->e1 = b.e1;
+                                        fused::experts_native(*wb, ng, (int)m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                                              m.H, m.Dm, m.cs);
+                                    } else {
+                                        fused::experts_native(b, ng, (int)m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                              m.Dm, m.cs);
+                                    }
+                                    dm16_used = fused::dm_f16_used();
+                                    p1a_layer = p1a_layer || fused::p1a_used();
                                 }
-                                dm16_used = fused::dm_f16_used();
-                                p1a_layer = p1a_layer || fused::p1a_used();
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             }
@@ -8819,6 +8952,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             if (fz_fp4) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                             else if (fz_fp8) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+#ifdef TUNDRA_W4A8_CUDA
+                            else if (ampere && tundra::w4a8::medium(T * K, order.size())) fused::quantize_w4a8(m.mixed, T, m.Xq, m.cs);
+#endif
                             else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
                         if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
@@ -9806,7 +9942,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // the layer's tables (group_bounds, before the walk) and rows: the batch's experts are local indices of them
                                 if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 else if (fz_fp8) fp8_mxf_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                else fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                else {
+#ifdef TUNDRA_W4A8_CUDA
+                                    if (!ampere || !tundra::w4a8::medium(T * K, order.size()) || had_gu || had_d ||
+                                        !fused::experts_w4a8(fz_b, fz_geom, (int)order.size(), m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs))
+#endif
+                                        fused::experts_native(fz_b, fz_geom, (int)order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                }
                                 fused::p1a_input(nullptr, 0);
                                 if (gg_nslots > 0) {   // the batch's staged blobs are read: one event releases their slots
                                     const int rel = gg_slots[gg_nslots - 1];
@@ -14268,4 +14410,3 @@ bool Prefill::run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, i
 }
 
 }  // namespace strata::prefill
-

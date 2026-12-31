@@ -134,9 +134,12 @@ class GrammarTests(unittest.TestCase):
         self.assertEqual((config.tp, config.vision), (2, True))
 
     def test_degrees_are_one_two_or_four(self):
-        for bad in ("0", "3", "8", "-2", "two", "2.0"):
-            self.assertRefused(["--tp", bad], f"--tp: 1, 2 or 4 is expected, got '{bad}'")
+        for bad in ("0", "5", "8", "-2", "two", "2.0"):
+            self.assertRefused(["--tp", bad], f"--tp: 1, 2, 3 or 4 is expected, got '{bad}'")
             self.assertRefused([f"--ep={bad}"], f"--ep: 1, 2 or 4 is expected, got '{bad}'")
+        self.assertRefused(["--ep=3"], "--ep: 1, 2 or 4 is expected, got '3'")
+        for good in ("1", "2", "3", "4", "+4"):
+            self.assertEqual(parse(["--tp", good])[0].tp, int(good))
         for good in ("1", "2", "4", "+4"):
             self.assertEqual(parse(["--ep", good])[0].ep, int(good))
 
@@ -260,10 +263,10 @@ class GrammarTests(unittest.TestCase):
             self.assertEqual(parse(["--router-plugin", good])[0].router_plugin, good)
 
     def test_every_problem_is_reported_at_once(self):
-        errors = errors_of(["--tp", "3", "--offload", "disk", "--cvec", "a.gguf:nan", "--parallel", "x"])
+        errors = errors_of(["--tp", "5", "--offload", "disk", "--cvec", "a.gguf:nan", "--parallel", "x"])
         self.assertEqual(len(errors), 4, errors)
         with self.assertRaises(mf.ModularFlagError) as caught:
-            parse(["--tp", "3"])
+            parse(["--tp", "5"])
         self.assertEqual(caught.exception.exit_code, 2)
         self.assertIsInstance(caught.exception, ValueError)
 
@@ -319,7 +322,7 @@ class GrammarTests(unittest.TestCase):
         self.assertEqual(parse([], {"TUNDRA_TP": "", "STRATA_TP": "2"})[0].tp, 2)      # empty is not set
 
     def test_a_wrong_variable_is_named(self):
-        for env, part in (({"TUNDRA_TP": "3"}, "TUNDRA_TP: 1, 2 or 4 is expected"),
+        for env, part in (({"TUNDRA_TP": "5"}, "TUNDRA_TP: 1, 2, 3 or 4 is expected"),
                           ({"STRATA_EP": "8"}, "STRATA_EP: 1, 2 or 4 is expected"),
                           ({"TUNDRA_PARALLEL": "4"}, "TUNDRA_PARALLEL: tp, ep or hybrid is expected"),
                           ({"TUNDRA_OFFLOAD": "disk"}, "TUNDRA_OFFLOAD"),
@@ -505,14 +508,14 @@ class FamilyTests(unittest.TestCase):
     def test_a_wrong_line_is_refused_the_same_way_for_every_family(self):
         for family, path in self.configs.items():
             with self.assertRaises(mf.ModularFlagError, msg=family) as caught:
-                mf.apply(["serve", "--config", str(path), "--tp", "3", "--cvec", "a.gguf:nan",
+                mf.apply(["serve", "--config", str(path), "--tp", "5", "--cvec", "a.gguf:nan",
                           "--expert-predictor", "gone.gguf"], {}, cwd=self.root)
             self.assertEqual(len(caught.exception.errors), 3, family)
 
     def test_the_support_table_names_what_each_engine_takes(self):
         table = mf.FAMILY_SUPPORT
         self.assertEqual({name: rules.tp for name, rules in table.items() if rules.tp != (1,)},
-                         {"hy41": (1, 2, 4), "dsv41": (1, 2, 4)})                 # tensor parallel: Hy4.1 and DeepSeek V4.1
+                         {"hy41": (1, 2, 4), "glimmer": (1, 2, 3, 4), "dsv41": (1, 2, 4)})
         self.assertEqual({name: rules.ep for name, rules in table.items() if rules.ep != (1,)},
                          {"hy41": (1, 2, 4)})                                     # expert parallel: Hy4.1
         self.assertTrue(all(rules.context and rules.context[0].startswith("--") for rules in table.values()))   # every engine has a context flag
@@ -520,18 +523,20 @@ class FamilyTests(unittest.TestCase):
                          {"hy41": "--context", "nano": "--ctx", "ling32": "--ctx"})
         self.assertEqual({name for name, rules in table.items() if rules.cvec}, {"hy41", "qwen4", "inkling", "glimmer", "nano"})
         self.assertEqual({name: rules.lora for name, rules in table.items() if rules.lora},
-                         {"hy41": mf.MANY, "qwen4": mf.MANY, "glimmer": mf.MANY})
+                         {"hy41": mf.MANY, "qwen4": mf.MANY, "glimmer": mf.MANY, "nano": mf.MANY, "dsv41": mf.MANY})
         self.assertEqual({name for name, rules in table.items() if rules.looped_adapter}, {"qwen4"})
         self.assertFalse(any(rules.expert_predictor or rules.router_plugin for rules in table.values()))
         for name, rules in table.items():
             self.assertEqual((rules.specdec[0], rules.specdec[-1]), ("auto", "off"), name)
             self.assertIn("vram", rules.offload, name)
-        ask = parse(["--tp", "2", "--offload", "ram", "--expert-predictor", "net.gguf"])[0]
+        ask = parse(["--ep", "2", "--offload", "ram", "--expert-predictor", "net.gguf"])[0]
         self.assertEqual(mf.family_errors("hy41", parse(["--parallel", "tp", "--tp", "4", "--cvec", "v.gguf:-1", "--specdec", "dfly",
                                                          "--offload", "nvme", "--no-prompt-cache"])[0]), [])
+        self.assertEqual(mf.family_errors("glimmer", parse(["--tp", "3"])[0]), [])
+        self.assertTrue(mf.family_errors("hy41", parse(["--tp", "3"])[0])[0].startswith("--tp 3: Hy4.1 does not take it"))
         dense = mf.family_errors("glimmer", ask)
         self.assertEqual(len(dense), 3, dense)
-        self.assertTrue(dense[0].startswith("--tp 2: Glimmer does not take it"), dense)
+        self.assertTrue(dense[0].startswith("--ep 2: Glimmer does not take it"), dense)
         self.assertTrue(dense[1].startswith("--offload ram: Glimmer does not take it"), dense)
         self.assertTrue(dense[2].startswith("--expert-predictor: Glimmer does not take it"), dense)
         self.assertTrue(mf.family_errors("qwen4", parse(["--tp", "2"])[0])[0].startswith("--tp 2: Qwen4 does not take it"))
@@ -549,6 +554,10 @@ class FamilyTests(unittest.TestCase):
         self.assertTrue(any("multi-GPU" in e for e in mf.family_errors("hy41", parse(["--tp", "4", "--lora", "a.gguf"])[0])))
         self.assertTrue(any("multi-GPU" in e for e in mf.family_errors("hy41", parse(["--ep", "2", "--lora", "a.gguf"])[0])))
         self.assertEqual(mf.family_errors("glimmer", parse(["--lora", "a.gguf", "--lora", "b.gguf:0.5"])[0]), [])
+        self.assertEqual(mf.family_errors("nano", parse(["--lora", "a.gguf", "--lora", "b.gguf:0.5"])[0]), [])
+        self.assertEqual(mf.family_errors("dsv41", parse(["--tp", "2", "--lora", "a.gguf", "--lora", "b.gguf:0.5"])[0]), [])
+        self.assertEqual(mf.family_errors("dsv41", parse(["--tp", "4", "--lora", "a.gguf:0"])[0]), [])
+        self.assertTrue(mf.family_errors("inkling", parse(["--lora", "a.gguf"])[0])[0].startswith("--lora: Inkling"))
         for family in mf.FAMILIES:                                                # all four switches and 256K start everywhere
             self.assertEqual(mf.family_errors(family, parse(["--no-vision", "--no-prompt-cache", "--no-tools", "--no-thinking", "--max-context", "262144"])[0]), [], family)
             self.assertTrue(mf.family_errors(family, parse(["--parallel", "hybrid", "--tp", "2", "--ep", "2"])[0]), family)
@@ -838,6 +847,52 @@ class CliTests(unittest.TestCase):
             self.assertEqual(argv.count("--draft-tree"), 1, (key, argv))
             self.assertEqual(argv[argv.index("--draft-tree") + 1], "pastree", (key, argv))
 
+        # Glimmer SM86 supports --tp 2, --tp 3, --gpu-ids, --parallel 4, and --fast-prefill,
+        # and CLI --parallel 4 / --parallel 1 cleanly overrides user_args: ["--parallel=8"].
+        for tp_deg, ids_csv in (("2", "3,2"), ("3", "2,1,0")):
+            self.config.write_text(json.dumps({
+                **base_sm86,
+                "args": [*base_sm86["args"], "--gpus", "4", "--gpu-ids", ids_csv],
+                "user_args": ["--parallel=8"],
+            }))
+            code, out, err = self.run_cli("serve", "--config", str(self.config), "--tp", tp_deg,
+                                          "--parallel", "4", "--fast-prefill", "--plan", "--output", "json")
+            self.assertEqual(code, 0, out + err)
+            plan = json.loads(out)["plan"]
+            self.assertEqual(plan["effective"]["parallel"], 4)
+            cmd = plan["server_argv"]
+            self.assertIn("--fast-prefill", cmd)
+            self.assertNotIn("--gpus", cmd)
+            self.assertEqual(cmd.count("--parallel"), 1, cmd)
+            self.assertEqual(cmd[cmd.index("--tp") + 1], tp_deg)
+            self.assertEqual(cmd[cmd.index("--gpu-ids") + 1], ids_csv)
+            self.assertEqual(cmd[cmd.index("--parallel") + 1], "4")
+            with mock.patch.object(sys, "argv", cmd), mock.patch.object(gs, "ChatFormat"), \
+                    mock.patch.object(gs.signal, "signal"), mock.patch.object(gs.subprocess, "Popen", side_effect=InterruptedError) as start:
+                with self.assertRaises(InterruptedError):
+                    gs.main()
+            native = start.call_args.args[0]
+            self.assertIn("--fast-prefill", native)
+            self.assertNotIn("--gpus", native)
+            self.assertEqual(native[native.index("--tp") + 1], tp_deg)
+            self.assertEqual(native[native.index("--gpu-ids") + 1], ids_csv)
+            self.assertEqual(native[native.index("--parallel") + 1], "4")
+
+        # CLI --parallel 1 strips saved user_args: ["--parallel=8"] so single-slot mode runs.
+        self.config.write_text(json.dumps({**base_sm86, "user_args": ["--parallel=8"]}))
+        code, out, err = self.run_cli("serve", "--config", str(self.config), "--parallel", "1",
+                                      "--plan", "--output", "json")
+        self.assertEqual(code, 0, out + err)
+        plan1 = json.loads(out)["plan"]
+        self.assertEqual(plan1["effective"]["parallel"], 1)
+        self.assertNotIn("--parallel", plan1["server_argv"])
+        self.assertFalse(any(str(x).startswith("--parallel") for x in plan1["server_argv"]))
+
+        code, out, _err = self.run_cli("serve", "--config", str(qwen_path), "--fast-prefill",
+                                       "--plan", "--output", "json")
+        self.assertEqual(code, 2, out)
+        self.assertIn("--fast-prefill is only supported by Glimmer SM86 profiles", json.loads(out)["error"]["message"])
+
     @unittest.skipUnless(HAVE_SERVER, "the API server's packages are not installed")
     def test_glimmer_sm86_rejects_invalid_frontend_args(self):
         cfg = json.loads(self.config.read_text())
@@ -866,7 +921,14 @@ class CliTests(unittest.TestCase):
             *[["--model-dir", str(self.root), "--draft-tree", x] for x in ("arbora", "beam", "tree", "1")],
             ["--model-dir", str(self.root), "--draft-tree"],
             ["--model-dir", str(self.root), "--draft-tree", "pastree", "--draft-tree", "chain"],
-            ["--model-dir", str(self.root), "--gpus", "3"],
+            ["--model-dir", str(self.root), "--gpus", "5"],
+            ["--model-dir", str(self.root), "--tp", "5"],
+            ["--model-dir", str(self.root), "--tp", "2", "--gpus", "3"],
+            ["--model-dir", str(self.root), "--tp", "3", "--gpu-ids", "1,1,1"],
+            ["--model-dir", str(self.root), "--tp", "3", "--gpu-ids", "0,1"],
+            ["--model-dir", str(self.root), "--tp", "4", "--parallel", "4"],
+            ["--model-dir", str(self.root), "--parallel", "0"],
+            ["--model-dir", str(self.root), "--parallel", "65"],
             ["--model-dir", str(self.root), "--max-context", "16"],
             ["--model-dir", str(self.root), "--max-context", "abc"],
             ["--model-dir", str(self.root), "--prompt", "hi"],
@@ -882,7 +944,7 @@ class CliTests(unittest.TestCase):
     def test_serve_help_lists_the_flags(self):
         code, out, _ = self.run_cli("serve", "--help")
         self.assertEqual(code, 0)
-        for flag in ("--parallel tp|ep|hybrid", "--tp 1|2|4", "--ep 1|2|4", "--offload vram|ram|nvme",
+        for flag in ("--parallel tp|ep|hybrid", "--tp 1|2|3|4", "--ep 1|2|4", "--offload vram|ram|nvme",
                      "--expert-predictor FILE.gguf", "--cvec FILE.gguf[:SCALE]", "--cvec-scale SCALE", "--cvec-layers FIRST:LAST",
                      "--lora FILE.gguf[:SCALE]",
                      "--specdec auto|dflash2|dfly|dspark|mtp|off", "--router-plugin NAME[:ARG]",
@@ -907,9 +969,9 @@ class CliTests(unittest.TestCase):
 
     def test_a_wrong_flag_stops_before_anything_starts(self):
         with mock.patch("strata_cli.cli._serve", side_effect=AssertionError("serve ran")):
-            code, out, err = self.run_cli("serve", "--profile", str(self.config), "--tp", "3", "--cvec", "x.gguf:nan")
+            code, out, err = self.run_cli("serve", "--profile", str(self.config), "--tp", "5", "--cvec", "x.gguf:nan")
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("--tp: 1, 2 or 4 is expected, got '3'", err)
+        self.assertIn("--tp: 1, 2, 3 or 4 is expected, got '5'", err)
         self.assertIn("--cvec: the scale after ':' must be a number", err)
         self.assertNotIn("TUNDRA_TP", os.environ)
 

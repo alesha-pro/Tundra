@@ -282,6 +282,58 @@ inline int card_node_pci_node(const std::string& sys_root, const std::string& bd
     return end != text.c_str() && v >= 0 && v < 4096 ? (int) v : -1;
 }
 
+// A single-card server sees CUDA0 even when its neighbour is using a different
+// card. Use the physical PCI addresses, independent of CUDA_VISIBLE_DEVICES.
+// For a node-local placement only the cards sharing that node share the CPUs.
+inline std::vector<std::string> nvidia_card_addresses(const std::string& sys_root, int node) {
+    std::vector<std::string> cards;
+#if defined(__linux__)
+    const std::string dir = sys_root + "/bus/pci/drivers/nvidia";
+    if (DIR* d = opendir(dir.c_str())) {
+        while (const dirent* e = readdir(d)) {
+            const std::string name = e->d_name;
+            unsigned domain, bus, dev, fn;
+            if (name.size() != 12 || std::sscanf(name.c_str(), "%4x:%2x:%2x.%1x", &domain, &bus, &dev, &fn) != 4 ||
+                name != card_node_bdf(domain, bus, dev, fn)) continue;
+            if (node < 0 || card_node_pci_node(sys_root, name) == node) cards.push_back(name);
+        }
+        closedir(d);
+    }
+    std::sort(cards.begin(), cards.end());
+#else
+    (void) sys_root;
+    (void) node;
+#endif
+    return cards;
+}
+
+// Input CPUs are in sched_getaffinity order. Keep SMT siblings together and
+// give the first card the high end, away from legacy servers pinned to CPU 0.
+// An empty result means leave the inherited mask alone.
+inline std::vector<int> card_cpu_partition(const std::vector<CardNodeCpu>& allowed,
+                                           const std::vector<std::string>& cards, const std::string& bdf) {
+    const auto card = std::find(cards.begin(), cards.end(), bdf);
+    if (cards.size() < 2 || card == cards.end() || allowed.size() < cards.size()) return {};
+    std::map<std::pair<long, long>, size_t> cores;
+    std::vector<size_t> ids;
+    for (const auto& c : allowed) {
+        const auto key = c.pkg >= 0 && c.core >= 0 ? std::make_pair(c.pkg, c.core) : std::make_pair(-1L, (long) c.cpu);
+        ids.push_back(cores.emplace(key, cores.size()).first->second);
+    }
+    // When there are fewer cores than cards, prefer separate logical CPUs to
+    // pinning every host to the very same logical CPU.
+    const bool smt = cores.size() >= cards.size();
+    const size_t n = smt ? cores.size() : allowed.size();
+    const size_t rank = cards.size() - 1 - (size_t) (card - cards.begin());
+    const size_t first = rank * n / cards.size(), end = (rank + 1) * n / cards.size();
+    std::vector<int> result;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const size_t id = smt ? ids[i] : i;
+        if (first <= id && id < end) result.push_back(allowed[i].cpu);
+    }
+    return result;
+}
+
 /// "Node 1 MemFree:  112233 kB" of <sys>/devices/system/node/node<N>/meminfo, in bytes; -1 when not readable.
 inline int64_t card_node_free_bytes(const std::string& sys_root, int node) {
     std::string text;
@@ -318,6 +370,65 @@ inline bool card_node_switch_off(const char* v) {
     std::string s(v);
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
     return s == "0" || s == "off" || s == "false" || s == "no";
+}
+
+struct CardCpuSplit {
+    std::vector<int> cpus;  // empty keeps the current mask
+    size_t cards = 0;
+    std::string why;       // empty for ordinary single-card hosts
+};
+
+// The launcher may already have assigned each service its own CPUs. Only divide
+// a smaller set on explicit opt-in. The engine's own NUMA step is accounted for
+// by comparing against that node's full CPU list instead of the whole host.
+inline CardCpuSplit decide_card_cpu_split(const std::string& sys_root, const std::string& bdf,
+                                          const std::vector<int>& allowed, const std::map<int, std::vector<int>>& nodes,
+                                          int placed_node, const char* mode, int workers) {
+    CardCpuSplit d;
+    if (card_node_switch_off(mode)) { d.why = "TUNDRA_GPU_CPU_SPLIT=0"; return d; }
+    std::string s(mode ? mode : "");
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    const bool force = s == "1" || s == "on" || s == "true" || s == "yes";
+    if (!force) {
+        std::vector<int> online;
+        if (placed_node >= 0) {
+            const auto it = nodes.find(placed_node);
+            if (it != nodes.end()) online = it->second;
+        } else {
+            std::string text;
+            if (card_node_read_file(sys_root + "/devices/system/cpu/online", text)) card_node_parse_cpulist(text, online);
+        }
+        if (online.empty()) { d.why = "online CPUs unknown"; return d; }
+        if (allowed != online) {
+            d.why = "CPU affinity already restricted (TUNDRA_GPU_CPU_SPLIT=1 splits a shared mask)";
+            return d;
+        }
+    } else if (placed_node < 0) {
+        // numactl may have placed us before the engine ran its NUMA step.
+        const int node = card_node_pci_node(sys_root, bdf);
+        const auto it = nodes.find(node);
+        if (node >= 0 && it != nodes.end() && std::includes(it->second.begin(), it->second.end(), allowed.begin(), allowed.end()))
+            placed_node = node;
+    }
+    const auto cards = nvidia_card_addresses(sys_root, placed_node);
+    d.cards = cards.size();
+    if (cards.size() < 2) return d;
+    const auto mask = card_node_describe(sys_root, allowed, nodes);
+    d.cpus = card_cpu_partition(mask, cards, bdf);
+    if (d.cpus.empty()) {
+        d.why = "no separate CPU set available";
+    } else if (workers > 0) {
+        std::set<std::pair<long, long>> cores;
+        for (const auto& c : mask)
+            if (c.pkg >= 0 && c.core >= 0 && std::binary_search(d.cpus.begin(), d.cpus.end(), c.cpu))
+                cores.emplace(c.pkg, c.core);
+        if (cores.size() <= (size_t) workers) {
+            d.why = std::to_string(cores.size()) + " known physical cores, too few for --pool-workers " +
+                    std::to_string(workers) + " and the host";
+            d.cpus.clear();
+        }
+    }
+    return d;
 }
 
 #if defined(__linux__)

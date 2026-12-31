@@ -28,7 +28,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y git ninja-build python3-pip build-essential
-          python3 -m pip install cmake==3.31.10 numpy pytest jsonschema jinja2 pyyaml regex psutil requests pillow tqdm zstandard
+          python3 -m pip install cmake==3.31.10 numpy pytest jsonschema jinja2 pyyaml regex psutil requests pillow tqdm zstandard tokenizers==0.23.3
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0

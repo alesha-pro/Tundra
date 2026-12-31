@@ -301,6 +301,9 @@ static int plan_prefill_chunk(const VramPlanIn& in, const VramPlan& p, bool all_
             if (s120.fast && s120.c1_chunk_big > 0 && in.max_slots == 1 && (led_loaded - kv_grow_mib) >= (double)s120.c1_chunk_big_headroom_mib) {
                 chunk_try = std::max(chunk_try, s120.c1_chunk_big);
             }
+            if (opts.fast_prefill && in.max_slots == 1 && led_loaded >= 2400.0) {
+                chunk_try = std::max(chunk_try, 2048);
+            }
             std::fprintf(stderr, "[InkCUDA] prefill chunk %d (auto: %.0f MiB free after the experts, %.0f MiB of K/V still to grow, %d slot(s); --chunk N sets it)\n",
                          chunk_try, led_loaded, kv_grow_mib, in.max_slots);
         }
@@ -313,7 +316,7 @@ public:
     ~InkCudaBackend() override { cleanup(); }
 
     const char* backend_name() const noexcept override {
-        return model_.ls_active ? "cuda-ls" : (model_.ep2_active ? "cuda-ep2" : "cuda");
+        return model_.ls_active ? "cuda-ls" : (model_.tp2_active ? "cuda-tp2" : (model_.ep2_active ? "cuda-ep2" : "cuda"));
     }
 
     int effective_max_ctx() const override { return initialized_ ? eff_max_ctx_ : 0; }
@@ -469,6 +472,10 @@ public:
             }
         } else {
             all_gpus.push_back(gpu_id_);
+        }
+        if (opts.tp == 2 && all_gpus.size() < 2) {
+            err = "--tp 2 requires at least 2 CUDA GPUs";
+            return false;
         }
         const int peer_gpu_id = (all_gpus.size() >= 2) ? all_gpus[1] : -1;
 
@@ -678,6 +685,16 @@ public:
             }
         }
         kv_dtype_ = plan.kv_dtype;
+        if (opts.tp == 2 && kv_dtype_ != KvDtype::FP8_E4M3 && kv_dtype_ != KvDtype::FP16) {
+            if (!opts.kv_dtype_auto) {
+                err = std::string("--tp 2 only supports --kv fp8 or --kv fp16 (got ") + kv_dtype_name(kv_dtype_) + ")";
+                return false;
+            }
+            kv_dtype_ = KvDtype::FP8_E4M3;
+            plan.kv_dtype = KvDtype::FP8_E4M3;
+            plan.cuda_kvd = strata::ink::InkKvDtype::FP8;
+            plan.kv_why = "TP2 supports FP8/FP16 KV";
+        }
         {   // the one start-up line: the K/V type and why
             if (plan.kv_dtype == KvDtype::BF16 || plan.kv_dtype == KvDtype::Q8 || plan.kv_dtype == KvDtype::Q4) {
                 if (!opts.kv_dtype_auto) {
@@ -732,10 +749,12 @@ public:
             strata::ink::ink_alloc_throws() = true;
             struct LoadGuard { ~LoadGuard() { strata::ink::ink_alloc_throws() = false; } } load_guard;
             try {
-                loaded_ok = model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
+                const float eff_ep_split = (opts.tp == 2) ? 0.5f : (float)opts.ep_split;
+                const std::string eff_ls = (opts.tp == 2) ? std::string("tp2") : opts.layer_split;
+                loaded_ok = model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, eff_ep_split, build_screen, err,
                                                         min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
                                                         opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
-                                                        all_gpus, opts.layer_split, opts.threads);
+                                                        all_gpus, eff_ls, opts.threads);
             } catch (const strata::ink::InkAllocFailure& ex) {
                 cudaGetLastError();
                 err = std::string("not enough free GPU memory to load the model: ") + ex.what() + ". Close other programs that use the card, use fewer parallel requests "
@@ -773,9 +792,10 @@ public:
             } else if (peer_gpu_id >= 0 && model_.ep2_active) {
                 cudaDeviceProp prop1{};
                 cudaGetDeviceProperties(&prop1, peer_gpu_id);
-                std::snprintf(buf, sizeof(buf), "GPU%d:%.120s + GPU%d:%.120s (sm_%d%d, %.1f+%.1f GiB VRAM, ep2=1)",
+                std::snprintf(buf, sizeof(buf), "GPU%d:%.120s + GPU%d:%.120s (sm_%d%d, %.1f+%.1f GiB VRAM, %s, p2p=%d)",
                               gpu_id_, prop.name, peer_gpu_id, prop1.name, prop.major, prop.minor,
-                              (double)prop.totalGlobalMem / 1073741824.0, (double)prop1.totalGlobalMem / 1073741824.0);
+                              (double)prop.totalGlobalMem / 1073741824.0, (double)prop1.totalGlobalMem / 1073741824.0,
+                              model_.tp2_active ? "tp2=1, ep2=1" : "ep2=1", (int)model_.ep2_p2p);
                 dev_info_ = buf;
             } else {
                 std::snprintf(buf, sizeof(buf), "%.200s (sm_%d%d, %d SMs, %.1f GiB VRAM, sm120_tc=%d)",
@@ -812,6 +832,7 @@ public:
         int chunk_try = plan_prefill_chunk(plan_in, plan, model_.all_sf4_vram, model_.ls_active, led_loaded);
         for (;;) {
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
+            runner_->fast_prefill = opts.fast_prefill;
             runner_->layer_hooks = opts.layer_hooks;
             // A captured host predictor callback would only run on the first token.
             runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active && !opts.layer_hooks;
@@ -902,6 +923,7 @@ public:
         }
         strata::ink::ink_alloc_throws() = false;
         if (dspark_ && dspark_->ready) runner_->tc_rule_block = (dev_cc_ != 80 && dev_cc_ != 86 && dev_cc_ != 89) || !model_.moe_info[0].has_gguf;
+        runner_->dspark_exact_batched = (dspark_ && dspark_->multislot_ready);
         lookup_ = (dev_cc_ == 80 || dev_cc_ == 86 || dev_cc_ == 89) && max_slots_ == 1 && dspark_ && dspark_->ready && !dspark_->df2 && strata::ink::lookup::configure(spec_cfg_, opts, gguf_detail::ampere_planar);
         // #6770: the K/V of one slot grows through virtual memory (no copy), so with --kv-offload off it can use every free byte; what it can still hold after the drafter took its share
         // is what the context may be. The plan at the start (before the drafter's fused weights, the DFlash 2 codebooks and rings) cannot know that: the context the server announces is
@@ -1033,6 +1055,9 @@ public:
 
     // #6627: Save/restore slot's ShortConv (3.83 MB) + 40 SWA KV ring windows (<=160 MiB in host RAM) + DSpark SWA KV
     // so multi-turn chats and exact repeats reuse the full prior prompt even if hidden thinking or trailing tokens diverged!
+    bool supports_prompt_cache() const override {
+        return initialized_ && !model_.tp2_active;
+    }
     bool save_prompt_checkpoint(int slot, int seq_len) override {
         return save_checkpoint(slot, seq_len, false);
     }
@@ -1040,7 +1065,7 @@ public:
         return restore_checkpoint(slot, seq_len, false);
     }
     bool supports_shared_checkpoint() const override {
-        return initialized_ && (model_.ls_active || d_sconv_snap_ != nullptr) && max_slots_ <= 8;   // (a layer split: the per-stage copies of save_checkpoint)
+        return initialized_ && !model_.tp2_active && (model_.ls_active || d_sconv_snap_ != nullptr) && max_slots_ <= 8;   // (a layer split: the per-stage copies of save_checkpoint)
     }
     bool save_shared_checkpoint(int slot, int seq_len) override {
         return save_checkpoint(slot, seq_len, true);
@@ -1083,7 +1108,7 @@ public:
     }
 
     bool save_checkpoint(int slot, int seq_len, bool shared) {
-        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
+        if (!initialized_ || model_.tp2_active || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
         if (seq_len <= 0 || max_slots_ > 8) return false;
         auto& ck = (shared ? shared_ckpts_ : prompt_ckpts_)[slot];
         ck.valid = false;
@@ -1204,7 +1229,7 @@ public:
     }
 
     bool restore_checkpoint(int slot, int seq_len, bool shared) {
-        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
+        if (!initialized_ || model_.tp2_active || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
         const auto& ckpts = shared ? shared_ckpts_ : prompt_ckpts_;
         if (slot >= (int)ckpts.size()) return false;
         const auto& ck = ckpts[slot];
@@ -1371,9 +1396,9 @@ public:
         }
         return layout;
     }
-    bool can_park() const override { return initialized_ && !model_.ls_active; }
+    bool can_park() const override { return initialized_ && !model_.ls_active && !model_.tp2_active; }
     std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
-        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
+        if (!initialized_ || model_.ls_active || model_.tp2_active || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
         auto& ck = prompt_ckpts_[slot];
         if (!ck.valid || ck.seq_len != seq_len) return nullptr;
         auto parked = std::make_unique<CudaParked>();
@@ -1392,15 +1417,15 @@ public:
     // 0.2.25 item 1: a parked state read back from a conversation file or raw bytes. Validates dtype, per-visit layout hash,
     // global K/V size, ShortConv size, and SWA checkpoint array sizes so equal-sized formats (e.g. FP16 vs BF16) cannot alias.
     std::unique_ptr<ParkedState> parked_from_bytes(const uint8_t* p, size_t n) override {
-        if (!initialized_ || model_.ls_active || !runner_) return nullptr;
+        if (!initialized_ || model_.ls_active || model_.tp2_active || !runner_) return nullptr;
         auto cp = CudaParked::from_bytes(p, n);
         if (!cp || !validate_parked_meta(*cp, -1)) return nullptr;
         return cp;
     }
     // What a file's bytes depend on besides the model: the K/V type and per-visit layout, the K/V bytes per position, the sliding window, the classic drafter's state in the checkpoint.
-    // "" (no file is written or read) with a layer split, with the elastic 1M tiers (their K/V layout is not exported), or on a big-endian host.
+    // "" (no file is written or read) with a layer split, TP2, with the elastic 1M tiers (their K/V layout is not exported), or on a big-endian host.
     std::string conversation_identity() const override {
-        if (!initialized_ || model_.ls_active || !runner_) return std::string();
+        if (!initialized_ || model_.ls_active || model_.tp2_active || !runner_) return std::string();
         const uint16_t one = 1;
         if (*reinterpret_cast<const uint8_t*>(&one) != 1) return std::string();
         if (strata::ink::ink_elastic_1m_enabled(gpu_id_)) return std::string();
@@ -1411,7 +1436,7 @@ public:
         return b;
     }
     bool unpark_slot(int slot, int seq_len, ParkedState& st) override {
-        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || slot >= (int)prompt_ckpts_.size()) return false;
+        if (!initialized_ || model_.ls_active || model_.tp2_active || slot < 0 || slot >= max_slots_ || slot >= (int)prompt_ckpts_.size()) return false;
         auto* parked = dynamic_cast<CudaParked*>(&st);
         if (!parked || !validate_parked_meta(*parked, seq_len)) return false;
         // The global K/V grows with the context: an engine that has just started (a conversation read back from a file) has not grown it to this conversation yet; the session that parked
@@ -1427,6 +1452,7 @@ public:
         if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
         strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
             runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, true);
+        if (runner_->tp2_eng.ready) runner_->snapshot_tp2_slot(slot);
         snap_active_[slot] = true;
         snap_M_[slot] = 0;
         if (slot == 0) tree_snap_ready_ = false;
@@ -1441,13 +1467,14 @@ public:
             const int n_keep = std::max(0, std::min(snap_M_[slot], keep_len - snap_p0_[slot]));
             strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
                 runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, false);
+            int32_t path[16];
+            for (int i = 0; i < n_keep; ++i) path[i] = i;
             if (n_keep > 0) {
-                int32_t path[16];
-                for (int i = 0; i < n_keep; ++i) path[i] = i;
                 INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_keep * 4, cudaMemcpyHostToDevice, runner_->st));
                 strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
                     runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_keep, slot, runner_->max_slots, runner_->tree_cap);
             }
+            if (runner_->tp2_eng.ready) runner_->rollback_tp2_slot(slot, path, n_keep);
             snap_active_[slot] = false;
             return;
         }
@@ -1461,6 +1488,7 @@ public:
                 strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
                     runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_keep, 0, runner_->max_slots, runner_->tree_cap);
             }
+            if (runner_->tp2_eng.ready) runner_->rollback_tp2_slot(0, tree_snap_path_, n_keep);
             tree_snap_ready_ = false;
         }
     }
@@ -1545,7 +1573,7 @@ public:
         kv_grow_failed_ = false;
         // Defensive KV position bounds check + elastic global KV growth (fixes #6590B CUDA error 700 & CA1JEeAx!)
         int max_pos_req = 0;
-        const bool track_pld = lookup_ || strata::ink::ink_rtx5060ti_cfg(gpu_id_).pld;
+        const bool track_pld = lookup_ || strata::ink::ink_rtx5060ti_cfg(gpu_id_).pld || ampere_ms_spec_ready();
         for (int i = 0; i < N; ++i) {
             if (batch.pos[i] < 0 || batch.pos[i] >= eff_max_ctx_) {
                 err = "CUDA KV position " + std::to_string(batch.pos[i]) + " out of bounds [0, " + std::to_string(eff_max_ctx_) + ")";
@@ -1594,7 +1622,7 @@ public:
         }
 
         // Helper: extract wanted logits rows from runner_->d_h_norm[0..M-1] into logits_out
-        auto emit_selected_logits = [&](const std::vector<int>& local_idx, const std::vector<int>& dst_rows) {
+        auto emit_selected_logits = [&](const std::vector<int>& local_idx, const std::vector<int>& dst_rows, bool exact_head = false, bool batch_invar = false) {
             const int nw = (int)local_idx.size();
             if (nw == 0 || (!logits_out && !cand_out)) return;
             const float* h_src = runner_->d_h_norm;
@@ -1616,7 +1644,7 @@ public:
             if (model_.all_sf4_vram && nw > 4) {
                 for (int o0 = 0; o0 < nw; o0 += 4) {
                     const int oc = std::min(4, nw - o0);
-                    runner_->head_logits_from(h_src + (size_t)o0 * strata::ink::kInkHidden, oc);
+                    runner_->head_logits_from(h_src + (size_t)o0 * strata::ink::kInkHidden, oc, exact_head, batch_invar);
                     if (cand_out && topk_.ensure(oc)) {
                         INK_CK(topk_.run(runner_->d_logits, oc, V, runner_->st));
                         INK_CK(cudaStreamSynchronize(runner_->st));
@@ -1650,7 +1678,7 @@ public:
             static const bool hs_on = strata::ink::ink_head_screen_wanted(gpu_id_);
             static const bool hs_chk = [] { const char* e = std::getenv("STRATA_INK_HEAD_SCREEN_CHECK"); return e != nullptr && e[0] == '1'; }();
             static long hs_cmp = 0, hs_bad = 0;
-            if (hs_on && nw == 1 && cand_out && !hs_chk && topk_.ensure(1) && runner_->head_screen_cands(h_src, topk_)) {
+            if (hs_on && !batch_invar && nw == 1 && cand_out && !hs_chk && topk_.ensure(1) && runner_->head_screen_cands(h_src, topk_)) {
                 const int kc = std::min(kInkCandidates, V);
                 const int dst = dst_rows[0];
                 for (int j = 0; j < kc; ++j) {
@@ -1683,7 +1711,7 @@ public:
                 topk_.h_fin[0] = hs_ref_fin;
             }
             (void)hs_do_cmp;
-            if (!hs_do_cmp) runner_->head_logits_from(h_src, nw);
+            if (!hs_do_cmp) runner_->head_logits_from(h_src, nw, exact_head, batch_invar);
             if (hp) INK_CK(cudaStreamSynchronize(runner_->st));
             auto hq1 = hnow();
             if (cand_out && topk_.ensure(nw)) {
@@ -1872,6 +1900,7 @@ public:
                         runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, M, slot, runner_->max_slots, runner_->tree_cap);
                     strata::ink::launch_ink_commit_kv_all48(runner_->kv_desc[0].kv_fmt, dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), runner_->st,
                         runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, M, slot, runner_->tree_cap);
+                    runner_->commit_tp2_tree(path, M, p0, slot, true);
                     runner_->elastic_kv.commit_tier2_tree(
                         runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, M, slot, runner_->tree_cap, runner_->st);
                     snap_p0_[slot] = p0;
@@ -1904,7 +1933,7 @@ public:
                     const int oi = idxs[off + k];
                     if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); }
                 }
-                emit_selected_logits(loc_idx, dst_rows);
+                emit_selected_logits(loc_idx, dst_rows, snap_active_[slot]);
                 off += M;
             }
         };
@@ -1920,11 +1949,20 @@ public:
             by_slot[s].push_back(i);
         }
 
-        // Fast-path A: Single slot (prefill, M=1 decode, or DSpark verify)
+        // Fast-path A: Single slot (prefill, --parallel 1 decode, or legacy single-slot DSpark).
+        // When --parallel >= 2 (max_slots_ >= 2), route 1-token plain decode through Fast-path B
+        // (forward_batched B=1, batch_invar=true) so B==1 matches B=2..7 bit-for-bit across
+        // staggered slot completions while --parallel 1 stays untouched vs base.
         if (slot_order.size() == 1) {
-            run_single_slot_seq(slot_order[0], by_slot[slot_order[0]]);
-            INK_CK(cudaStreamSynchronize(runner_->st));
-            return true;
+            const int s0 = slot_order[0];
+            const auto& idxs0 = by_slot[s0];
+            const bool is_img0 = (batch.img_embeds && idxs0[0] < (int)batch.img_embed_idx.size() && batch.img_embed_idx[idxs0[0]] >= 0);
+            const bool legacy_slot0_dspark = (batch.capture_taps && dspark_ && dspark_->ready && !dspark_->multislot_ready && s0 == 0);
+            if (max_slots_ == 1 || idxs0.size() != 1 || is_img0 || snap_active_[s0] || legacy_slot0_dspark) {
+                run_single_slot_seq(s0, idxs0);
+                INK_CK(cudaStreamSynchronize(runner_->st));
+                return true;
+            }
         }
 
         // Fast-path B: Separate 1-token-per-slot decode items (coalesced into 1 forward_batched!) and multi-token prefill runs!
@@ -1977,7 +2015,7 @@ public:
                 const int oi = dec_orig[k];
                 if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); }
             }
-            emit_selected_logits(loc_idx, dst_rows);
+            emit_selected_logits(loc_idx, dst_rows, runner_->dspark_exact_batched && B <= 64, max_slots_ >= 2);
         }
 
         static const bool admit_prof_be = std::getenv("STRATA_INK_ADMIT_PROF") != nullptr;
@@ -2050,8 +2088,19 @@ public:
         int max_emit,
         int32_t* out_emitted,
         int* out_drafted,
-        std::string& /*err*/) override {
-        if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        std::string& err) override {
+        if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready) return 0;
+        if (ampere_ms_spec_ready()) {
+            int n_em = 0, n_dr = 0;
+            const int tot = spec_step_batched_ampere(1, &slot, &anchor_tok, &anchor_pos, &max_emit, 8, out_emitted, &n_em, &n_dr, err);
+            if (tot < 0) return -1;
+            if (tot > 0) {
+                if (out_drafted) *out_drafted = n_dr;
+                return n_em;
+            }
+            return 0;
+        }
+        if (slot != 0 || dspark_slot_ != 0) return 0;
         // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step.
         // Per step, so it follows every request; `--draft on` turns it off; with all experts in VRAM the window governor decides alone.
         if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
@@ -2225,6 +2274,7 @@ public:
                 runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_emit, 0, runner_->max_slots, runner_->tree_cap);
             strata::ink::launch_ink_commit_kv_all48(runner_->kv_desc[0].kv_fmt, dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), runner_->st,
                 runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
+            runner_->commit_tp2_tree(path, n_emit, anchor_pos, 0, true);
             runner_->elastic_kv.commit_tier2_tree(
                 runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
             int32_t ing_sl[strata::ink::kInkMaxTree] = {};
@@ -2596,6 +2646,7 @@ public:
             runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_emit, 0, runner_->max_slots, runner_->tree_cap);
         strata::ink::launch_ink_commit_kv_all48(runner_->kv_desc[0].kv_fmt, dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), runner_->st,
             runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
+        runner_->commit_tp2_tree(path, n_emit, anchor_pos, 0, true);
         runner_->elastic_kv.commit_tier2_tree(
             runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
         for (int t = 0; t < 4; ++t) {
@@ -2638,16 +2689,22 @@ public:
         return n_emit;
     }
 
-    // ---- The one multi-user (C2..C64) drafting hook (ink_backend.h). The card table picks the implementation:
-    //      the 5090-family Mode-3 batched spec (bspec_) or the 5060 Ti-family K8V4 multi-slot DSpark chain verify. ----
+    // ---- Multi-user (C2..C64) drafting hook (ink_backend.h) ----
+    // Covers 5090-family bspec, 5060 Ti-family K8V4 C64, AND Ampere/Ada sm_80+ multi-slot DSpark with
+    // exact FP32 ShortConv staging + adaptive confidence draft length (inspired by bpx03/QEngine, MIT).
     bool c64_k8v4_ready() const noexcept {
         return initialized_ && !model_.ls_active && runner_ && dspark_ && dspark_->multislot_ready &&
                !c64_gov_disabled_ && strata::ink::ink_rtx5060ti_cfg(gpu_id_).c64_spec;
     }
+    bool ampere_ms_spec_ready() const noexcept {
+        return initialized_ && !model_.ls_active && runner_ && dspark_ && dspark_->multislot_ready &&
+               dev_cc_ >= 80 && !strata::ink::ink_rtx5060ti_cfg(gpu_id_).c64_spec && !bspec_ready();
+    }
     bool bspec_ready() const noexcept {
         return initialized_ && !model_.ls_active && dspark_ && dspark_->ready && bspec_ && bspec_->ready;
     }
-    bool supports_batched_dspark() const noexcept override { return bspec_ready() || c64_k8v4_ready(); }
+    bool supports_batched_dspark() const noexcept override { return bspec_ready() || c64_k8v4_ready() || ampere_ms_spec_ready(); }
+    bool supports_batched_dspark_sampled() const noexcept override { return ampere_ms_spec_ready(); }
     bool prefers_candidate_rows() const noexcept override { return initialized_ && strata::ink::sm120_cfg(gpu_id_).fast; }
     bool batched_dspark_prefill_first() const noexcept override { return c64_k8v4_ready(); }
     // A burst of prompts: forward_batch_impl runs one forward_seq per slot, and each forward reads every layer's weights (about 32 ms on an A40 for
@@ -2674,7 +2731,314 @@ public:
             if (max_stride < 8) return 0;
             return spec_step_batched_c64(B, slots, anchor_toks, anchor_pos, max_emits, out_emitted, out_n_emit, out_drafted, err);
         }
+        if (ampere_ms_spec_ready()) {
+            if (max_stride < 8) return 0;
+            return spec_step_batched_ampere(B, slots, anchor_toks, anchor_pos, max_emits, max_stride, out_emitted, out_n_emit, out_drafted, err);
+        }
         return 0;
+    }
+
+    // Adaptive confidence draft-length chooser for Ampere multi-slot DSpark (adapted from bpx03/QEngine drafter_policy.inc, MIT).
+    // Inspects per-slot top-1 softmax probabilities over K_cand + per-slot PLD matches to pick K_d in [1..max_kd].
+    int choose_ampere_ms_kd(int B, const int32_t* slots, const int32_t* anchor_toks, int max_kd,
+                            std::vector<int32_t>& drafts, const std::vector<float>& probs) {
+        static const float tau1 = [] {
+            const char* e = std::getenv("TUNDRA_INK_DSPARK_TAU1");
+            return (e && *e) ? std::strtof(e, nullptr) : 0.45f;
+        }();
+        static const float tau = [] {
+            const char* e = std::getenv("TUNDRA_INK_DSPARK_TAU");
+            return (e && *e) ? std::strtof(e, nullptr) : 0.65f;
+        }();
+        static const bool adapt_off = [] {
+            const char* e = std::getenv("TUNDRA_INK_DSPARK_ADAPT");
+            return e && e[0] == '0';
+        }();
+        int best_kd = adapt_off ? max_kd : 1;
+        int32_t pld_cont[8];
+        for (int b = 0; b < B; ++b) {
+            const int sl = slots[b];
+            int nc_pld = 0;
+            if (sl >= 0 && sl < (int)slot_hists_.size() && !slot_hists_[sl].empty()) {
+                nc_pld = strata::ink::ink_pld_find_chain(slot_hists_[sl], anchor_toks[b], max_kd, pld_cont);
+                for (int k = 0; k < nc_pld; ++k) drafts[(size_t)b * 7 + k] = pld_cont[k];
+            }
+            if (adapt_off) continue;
+            int k_conf = nc_pld;
+            if (nc_pld == 0) {
+                const float p0 = probs[(size_t)b * 7 + 0];
+                if (p0 >= tau1) {
+                    float prod = 1.0f;
+                    int k = 0;
+                    while (k < max_kd) {
+                        prod *= probs[(size_t)b * 7 + k];
+                        ++k;
+                        if (prod < tau) break;
+                    }
+                    k_conf = std::max(1, k);
+                } else {
+                    k_conf = 1;
+                }
+            }
+            if (k_conf > best_kd) best_kd = k_conf;
+        }
+        return std::max(1, std::min(max_kd, best_kd));
+    }
+
+    int ampere_ms_max_kd_for(int B) const noexcept {
+        static const int env_kd = [] {
+            const char* e = std::getenv("TUNDRA_INK_MS_MAX_KD");
+            return (e && *e) ? std::atoi(e) : 0;
+        }();
+        const int exact_cap = runner_ ? std::min(runner_->max_batch, 64) : 0;
+        if (B <= 0 || !runner_ || exact_cap / B < 2) return 0;
+        const int fit = std::min(7, (exact_cap / B) - 1);
+        if (fit < 1) return 0;
+        if (env_kd > 0) return std::min(fit, std::max(1, std::min(7, env_kd)));
+        // Empirical RTX 3090 optimum: K_d<=3 for P<=2 (+49%), K_d<=2 for P>=3 (+23%), keeping exact tiled parity!
+        if (B <= 2) return std::min(fit, 3);
+        return std::min(fit, 2);
+    }
+
+    bool dspark_spec_draft_verify_batched_cand(
+        int B,
+        const int* slots,
+        const int32_t* anchor_toks,
+        const int* anchor_pos,
+        int max_k_draft,
+        int& out_K,
+        std::vector<int32_t>& out_drafts_7,
+        CandRows& out_cand,
+        std::string& err) override {
+        if (!ampere_ms_spec_ready() || B <= 0 || B > max_slots_) return false;
+        if (ampere_ms_pause_ > 0) { --ampere_ms_pause_; return false; }
+        const int avail_kd = ampere_ms_max_kd_for(B);
+        if (avail_kd < 1) return false;
+        const int max_kd = std::min(std::max(1, std::min(7, max_k_draft)), avail_kd);
+        const int max_M = B * (max_kd + 1);
+        if (max_M > runner_->max_batch) return false;
+        int max_need = 0;
+        for (int b = 0; b < B; ++b) {
+            if (slots[b] < 0 || slots[b] >= max_slots_) return false;
+            if (anchor_pos[b] <= 0 || anchor_pos[b] + max_kd + 2 >= eff_max_ctx_) return false;
+            max_need = std::max(max_need, anchor_pos[b] + max_kd + 2);
+        }
+        if (!runner_->ensure_global_kv_cap(max_need)) {
+            kv_grow_failed_ = true;
+            err = "global KV cap reached during multi-slot speculative verify";
+            return false;
+        }
+        if (!runner_->ensure_mc_buffers(std::min(runner_->max_batch, std::max(max_M, max_slots_ * 4)), /*prefer_f32=*/true)) return false;
+        if (max_M > runner_->mc_stage_cap_k) return false;
+        if (runner_->tp2_eng.ready && (max_M > runner_->tp2_eng.rk[0].mc_cap || max_M > runner_->tp2_eng.rk[1].mc_cap)) return false;
+
+        static const bool ms_prof = [] {
+            const char* e = std::getenv("TUNDRA_INK_MS_PROF");
+            return e && e[0] == '1';
+        }();
+        auto t0 = std::chrono::steady_clock::now();
+        out_drafts_7.assign((size_t)B * 7, 0);
+        std::vector<float> probs((size_t)B * 7, 1.0f);
+        dspark_->draft_block8_batched(B, slots, anchor_toks, anchor_pos, out_drafts_7.data(), max_kd, probs.data());
+        const int K_d = choose_ampere_ms_kd(B, slots, anchor_toks, max_kd, out_drafts_7, probs);
+        const int K   = 1 + K_d;
+        const int M   = B * K;
+        if (M > runner_->max_batch || M > runner_->mc_stage_cap_k) return false;
+        out_K = K;
+        auto t1 = std::chrono::steady_clock::now();
+
+        std::vector<int32_t> v_toks(M);
+        for (int b = 0; b < B; ++b) {
+            v_toks[b * K + 0] = anchor_toks[b];
+            for (int k = 0; k < K_d; ++k) v_toks[b * K + 1 + k] = out_drafts_7[(size_t)b * 7 + k];
+        }
+        runner_->forward_multichain_verify(v_toks.data(), slots, anchor_pos, B, K, true);
+        if (ms_prof) INK_CK(cudaStreamSynchronize(runner_->st));
+        auto t2 = std::chrono::steady_clock::now();
+
+        const int V = model_.man.c.vocab_unpadded;
+        const int kc = std::min(kInkCandidates, V);
+        out_cand.rows = M;
+        out_cand.k = kc;
+        out_cand.val.assign((size_t)M * kInkCandidates, 0.0f);
+        out_cand.idx.assign((size_t)M * kInkCandidates, 0);
+        out_cand.finite.assign((size_t)M, 1);
+        for (int m0 = 0; m0 < M; ) {
+            int mc = std::min(16, M - m0);
+            if (M > 1 && M - m0 == 17) mc = 15; // avoid trailing mc=1 single-row head dispatch mismatch
+            if (!topk_.ensure(mc)) { err = "no memory for multi-slot candidate scratch"; return false; }
+            runner_->head_logits_from(runner_->d_h_norm + (size_t)m0 * strata::ink::kInkHidden, mc, /*exact_head=*/true, /*batch_invar=*/true);
+            INK_CK(topk_.run(runner_->d_logits, mc, V, runner_->st));
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            for (int r = 0; r < mc; ++r) {
+                const uint64_t* keys = topk_.h_out + (size_t)r * strata::ink::kTopkCand;
+                for (int j = 0; j < kc; ++j) {
+                    int32_t id = strata::ink::ink_topk_key_index(keys[j]);
+                    if (id < 0 || id >= V) id = 0;
+                    out_cand.val[(size_t)(m0 + r) * kInkCandidates + j] = strata::ink::ink_topk_key_value(keys[j]);
+                    out_cand.idx[(size_t)(m0 + r) * kInkCandidates + j] = id;
+                }
+                out_cand.finite[m0 + r] = topk_.h_fin[r] != 0 ? 1 : 0;
+            }
+            m0 += mc;
+        }
+        if (ms_prof) {
+            auto t3 = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            static long cn = 0; static double cd = 0, cv = 0, ch = 0;
+            ++cn; cd += ms(t0, t1); cv += ms(t1, t2); ch += ms(t2, t3);
+            if (cn <= 5 || cn % 20 == 0) {
+                std::fprintf(stderr, "[MS-PROF-CAND n=%ld B=%d K=%d] draft=%.2fms verify=%.2fms head=%.2fms\n",
+                             cn, B, K, cd / cn, cv / cn, ch / cn);
+            }
+        }
+        return true;
+    }
+
+    bool dspark_spec_commit_batched(
+        int B,
+        const int* slots,
+        const int* anchor_pos,
+        const int* n_acc,
+        int K,
+        const int32_t* accepted_toks_flat,
+        int stride,
+        std::string& /*err*/) override {
+        if (!ampere_ms_spec_ready() || B <= 0 || K <= 0) return false;
+        std::vector<int32_t> tap_rows, tap_slots, tap_pos;
+        tap_rows.reserve((size_t)B * K);
+        tap_slots.reserve((size_t)B * K);
+        tap_pos.reserve((size_t)B * K);
+        int tot_emit = 0;
+        int n_valid_slots = 0;
+        for (int b = 0; b < B; ++b) {
+            const int ne = std::max(0, std::min(K, n_acc[b]));
+            if (ne <= 0) continue;
+            ++n_valid_slots;
+            tot_emit += ne;
+            for (int k = 0; k < ne; ++k) {
+                tap_rows.push_back(b * K + k);
+                tap_slots.push_back(slots[b]);
+                tap_pos.push_back(anchor_pos[b] + k);
+            }
+            if (accepted_toks_flat && slots[b] >= 0 && slots[b] < (int)slot_hists_.size()) {
+                auto& sh = slot_hists_[slots[b]];
+                const size_t want_len = (size_t)anchor_pos[b] + 1;
+                if (sh.size() > want_len) sh.resize(want_len);
+                if (sh.size() < want_len) sh.resize(want_len, 0);
+                for (int k = 0; k < ne; ++k) sh.push_back(accepted_toks_flat[(size_t)b * stride + k]);
+            }
+        }
+        runner_->commit_multichain_sconv(n_acc, B, K);
+        if (!tap_rows.empty()) {
+            dspark_->ingest_taps_selected(tap_rows.data(), tap_slots.data(), tap_pos.data(), (int)tap_rows.size());
+        }
+        const double mean_e = (n_valid_slots > 0) ? ((double)tot_emit / (double)n_valid_slots) : 1.0;
+        ampere_ms_ema_ = (ampere_ms_ema_ <= 0.0) ? mean_e : (0.7 * ampere_ms_ema_ + 0.3 * mean_e);
+        if (mean_e < 1.15) {
+            if (++ampere_ms_low_streak_ >= 4) {
+                ampere_ms_pause_ = 16;
+                ampere_ms_low_streak_ = 0;
+            }
+        } else {
+            ampere_ms_low_streak_ = 0;
+        }
+        return true;
+    }
+
+    int spec_step_batched_ampere(
+        int B,
+        const int* slots,
+        const int32_t* anchor_toks,
+        const int* anchor_pos,
+        const int* max_emit,
+        int max_stride,
+        int32_t* out_emitted,
+        int* out_n_emit,
+        int* out_drafted,
+        std::string& err) {
+        if (!ampere_ms_spec_ready() || B <= 0 || B > max_slots_ || max_stride < 8) return 0;
+        if (ampere_ms_pause_ > 0) { --ampere_ms_pause_; return 0; }
+        int max_rem = 1;
+        for (int b = 0; b < B; ++b) max_rem = std::max(max_rem, max_emit[b]);
+        if (max_rem < 2) return 0;
+        const int avail_kd = ampere_ms_max_kd_for(B);
+        if (avail_kd < 1) return 0;
+        const int max_kd = std::min(max_rem - 1, avail_kd);
+        const int max_M = B * (max_kd + 1);
+        if (max_M > runner_->max_batch) return 0;
+        int max_need = 0;
+        for (int b = 0; b < B; ++b) {
+            if (slots[b] < 0 || slots[b] >= max_slots_) return 0;
+            if (anchor_pos[b] <= 0 || anchor_pos[b] + max_kd + 2 >= eff_max_ctx_) return 0;
+            max_need = std::max(max_need, anchor_pos[b] + max_kd + 2);
+        }
+        if (!runner_->ensure_global_kv_cap(max_need)) {
+            kv_grow_failed_ = true;
+            err = "global KV cap reached during multi-slot speculative step";
+            return 0;
+        }
+        if (!runner_->ensure_mc_buffers(std::min(runner_->max_batch, std::max(max_M, max_slots_ * 4)), /*prefer_f32=*/true)) return 0;
+        if (max_M > runner_->mc_stage_cap_k) return 0;
+        if (runner_->tp2_eng.ready && (max_M > runner_->tp2_eng.rk[0].mc_cap || max_M > runner_->tp2_eng.rk[1].mc_cap)) return 0;
+
+        static const bool ms_prof = [] {
+            const char* e = std::getenv("TUNDRA_INK_MS_PROF");
+            return e && e[0] == '1';
+        }();
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<int32_t> drafts((size_t)B * 7, 0);
+        std::vector<float> probs((size_t)B * 7, 1.0f);
+        dspark_->draft_block8_batched(B, slots, anchor_toks, anchor_pos, drafts.data(), max_kd, probs.data());
+        const int K_d = choose_ampere_ms_kd(B, slots, anchor_toks, max_kd, drafts, probs);
+        const int K   = 1 + K_d;
+        const int M   = B * K;
+        if (M > runner_->max_batch || M > runner_->mc_stage_cap_k) return 0;
+        auto t1 = std::chrono::steady_clock::now();
+
+        std::vector<int32_t> v_toks(M);
+        for (int b = 0; b < B; ++b) {
+            v_toks[b * K + 0] = anchor_toks[b];
+            for (int k = 0; k < K_d; ++k) v_toks[b * K + 1 + k] = drafts[(size_t)b * 7 + k];
+        }
+        runner_->forward_multichain_verify(v_toks.data(), slots, anchor_pos, B, K, true);
+        if (ms_prof) INK_CK(cudaStreamSynchronize(runner_->st));
+        auto t2 = std::chrono::steady_clock::now();
+
+        std::vector<int32_t> target_next(M);
+        runner_->head_argmax_exact_batch(M, target_next.data());
+        auto t3 = std::chrono::steady_clock::now();
+
+        std::vector<int32_t> n_acc(B, 1);
+        int tot_emit = 0;
+        for (int b = 0; b < B; ++b) {
+            const int cap = std::max(1, std::min(K, max_emit[b]));
+            int ne = 0;
+            for (int k = 0; k < cap; ++k) {
+                const int32_t tn = target_next[b * K + k];
+                out_emitted[(size_t)b * max_stride + ne] = tn;
+                ++ne;
+                if (k < K_d && tn == drafts[(size_t)b * 7 + k]) continue;
+                break;
+            }
+            n_acc[b] = ne;
+            out_n_emit[b] = ne;
+            tot_emit += ne;
+            if (out_drafted) out_drafted[b] = K_d;
+        }
+        (void)dspark_spec_commit_batched(B, slots, anchor_pos, n_acc.data(), K, out_emitted, max_stride, err);
+        if (ms_prof) {
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            auto t4 = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            static long gn = 0, ge = 0; static double gd = 0, gv = 0, gh = 0, gc = 0;
+            ++gn; ge += tot_emit; gd += ms(t0, t1); gv += ms(t1, t2); gh += ms(t2, t3); gc += ms(t3, t4);
+            if (gn <= 5 || gn % 20 == 0) {
+                std::fprintf(stderr, "[MS-PROF-GREEDY n=%ld B=%d K=%d emit/slot=%.2f] draft=%.2fms verify=%.2fms head=%.2fms commit=%.2fms\n",
+                             gn, B, K, (double)ge / (double)(gn * B), gd / gn, gv / gn, gh / gn, gc / gn);
+            }
+        }
+        return std::max(1, tot_emit);
     }
 
 
@@ -3190,6 +3554,9 @@ private:
     int    c64_gov_steps_    = 0;
     double c64_gov_emit_sum_ = 0.0;
     bool   c64_gov_disabled_ = false;
+    double ampere_ms_ema_        = 0.0;
+    int    ampere_ms_low_streak_ = 0;
+    int    ampere_ms_pause_      = 0;
     bool   add_cvec_is_uniform_ = true;
     float  add_cvec_uniform_alpha_ = 0.0f;
     std::vector<float> add_cvec_batch_scales_;

@@ -6,6 +6,43 @@
 #include <numeric>
 
 namespace glimmer {
+namespace {
+bool extract_req_id_value(const nlohmann::json& v, std::string& out) noexcept {
+    try {
+        if (v.is_string()) {
+            out = v.get<std::string>();
+        } else if (v.is_number_unsigned()) {
+            out = std::to_string(v.get<uint64_t>());
+        } else if (v.is_number_integer()) {
+            out = std::to_string(v.get<int64_t>());
+        } else {
+            out.clear();
+            return false;
+        }
+        if (out.empty() || out.size() > 128) {
+            out.clear();
+            return false;
+        }
+        return true;
+    } catch (...) {
+        out.clear();
+        return false;
+    }
+}
+} // namespace
+
+bool extract_req_id_json(const std::string& line, std::string& out_req_id) noexcept {
+    out_req_id.clear();
+    try {
+        auto j = nlohmann::json::parse(line, nullptr, false);
+        if (!j.is_object() || !j.contains("req_id")) return false;
+        return extract_req_id_value(j["req_id"], out_req_id);
+    } catch (...) {
+        out_req_id.clear();
+        return false;
+    }
+}
+
 bool parse_request(const std::string& line,int capacity,int vocab,
                    std::vector<int>& ids,int& tokens,Options* options) {
     using json=nlohmann::json;
@@ -43,6 +80,9 @@ bool parse_request(const std::string& line,int capacity,int vocab,
             }
             else if(key=="cvec_deadline" && v.is_number_unsigned() && v.get<uint64_t>()<=2147483647ULL){
                 o.has_cvec_deadline=true;o.cvec_deadline=v.get<int>();
+            }
+            else if(key=="req_id" && extract_req_id_value(v, o.req_id)){
+                o.has_req_id=true;
             }
             else return false;
         }

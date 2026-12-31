@@ -113,10 +113,17 @@ enum class LoraTarget : uint8_t {
     HcAttnFn = 33,        // blk.<L>.hc_attn_fn.weight
     HcFfnFn = 34,         // blk.<L>.hc_ffn_fn.weight
     OutputHcFn = 35,      // output_hc_fn.weight (layer == -1)
-    FfnRoutedDown = 36,   // blk.<L>.ffn_routed_down.weight
-    FfnRoutedUp = 37,     // blk.<L>.ffn_routed_up.weight
+    FfnRoutedDown = 36,   // blk.<L>.ffn_routed_down.weight / ffn_latent_down.weight
+    FfnRoutedUp = 37,     // blk.<L>.ffn_routed_up.weight / ffn_latent_up.weight
 
-    Count = 38
+    // DeepSeek-V4.1-Flash MLA dense 2D projections
+    AttnKv = 38,          // blk.<L>.attn_kv.weight (shared K=V projection)
+    AttnCompKv = 39,      // blk.<L>.attn_compressor_kv.weight
+    AttnCompGate = 40,    // blk.<L>.attn_compressor_gate.weight
+    AttnOutA = 41,        // blk.<L>.attn_output_a.weight
+    AttnOutB = 42,        // blk.<L>.attn_output_b.weight
+
+    Count = 43
 };
 
 inline constexpr std::size_t kLoraTargetCount = static_cast<std::size_t>(LoraTarget::Count);
@@ -162,6 +169,11 @@ inline constexpr const char* lora_target_name(LoraTarget target) noexcept {
         case LoraTarget::OutputHcFn: return "output_hc_fn";
         case LoraTarget::FfnRoutedDown: return "ffn_routed_down";
         case LoraTarget::FfnRoutedUp: return "ffn_routed_up";
+        case LoraTarget::AttnKv: return "attn_kv";
+        case LoraTarget::AttnCompKv: return "attn_compressor_kv";
+        case LoraTarget::AttnCompGate: return "attn_compressor_gate";
+        case LoraTarget::AttnOutA: return "attn_output_a";
+        case LoraTarget::AttnOutB: return "attn_output_b";
         case LoraTarget::Count: break;
     }
     return "unknown";
@@ -178,6 +190,8 @@ enum class LoraArchGroup : uint8_t {
     Qwen4ExpShared = 3,
     Glimmer = 4,
     Hy41 = 5,
+    Nemochonk = 6,
+    DeepSeek41 = 7,
 };
 
 inline LoraArchGroup classify_lora_architecture(std::string_view arch) noexcept {
@@ -197,12 +211,22 @@ inline LoraArchGroup classify_lora_architecture(std::string_view arch) noexcept 
         arch == "hy4flash" || arch == "hy4-flash") {
         return LoraArchGroup::Hy41;
     }
+    if (arch == "nemochonk" || arch == "nano" || arch == "nemochonk_nano" ||
+        arch == "mistral5_nano" || arch == "mistral_5_nano") {
+        return LoraArchGroup::Nemochonk;
+    }
+    if (arch == "deepseek41" || arch == "deepseek_v41" || arch == "dsv41" ||
+        arch == "deepseek-v4.1-flash" || arch == "deepseek41_flash") {
+        return LoraArchGroup::DeepSeek41;
+    }
     return LoraArchGroup::Other;
 }
 
 inline bool lora_architecture_supports_routed_moe(std::string_view arch) noexcept {
     const LoraArchGroup g = classify_lora_architecture(arch);
-    return g == LoraArchGroup::Qwen4Lite || g == LoraArchGroup::FlashNext || g == LoraArchGroup::Qwen4ExpShared;
+    return g == LoraArchGroup::Qwen4Lite || g == LoraArchGroup::FlashNext ||
+           g == LoraArchGroup::Qwen4ExpShared || g == LoraArchGroup::Nemochonk ||
+           g == LoraArchGroup::DeepSeek41;
 }
 
 // Mutual compatibility check between two architecture tags (e.g. general.architecture
@@ -218,6 +242,8 @@ inline bool lora_architectures_compatible(std::string_view a,
     if (ga == LoraArchGroup::Other || gb == LoraArchGroup::Other) return false;
     if (ga == LoraArchGroup::Glimmer || gb == LoraArchGroup::Glimmer) return ga == gb;
     if (ga == LoraArchGroup::Hy41 || gb == LoraArchGroup::Hy41) return ga == gb;
+    if (ga == LoraArchGroup::Nemochonk || gb == LoraArchGroup::Nemochonk) return ga == gb;
+    if (ga == LoraArchGroup::DeepSeek41 || gb == LoraArchGroup::DeepSeek41) return ga == gb;
     // Remaining cases are in {Qwen4Lite, FlashNext, Qwen4ExpShared}.
     if ((ga == LoraArchGroup::Qwen4Lite && gb == LoraArchGroup::FlashNext) ||
         (ga == LoraArchGroup::FlashNext && gb == LoraArchGroup::Qwen4Lite)) {
@@ -439,6 +465,189 @@ inline bool parse_lora_env_list(std::string_view list_text,
     return true;
 }
 
+// Locale-independent, ASCII-strict finite float32 scale parser used by
+// `--lora <path>:<scale>`, `TUNDRA_LORA_SCALE`, and serve `lora_scales=...`.
+inline bool parse_lora_scale_token(std::string_view tail,
+                                   float& scale_out,
+                                   std::string& error) {
+    const auto is_blank = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!tail.empty() && is_blank(tail.front())) tail.remove_prefix(1);
+    while (!tail.empty() && is_blank(tail.back())) tail.remove_suffix(1);
+    std::size_t i = 0;
+    if (i < tail.size() && (tail[i] == '+' || tail[i] == '-')) ++i;
+    const std::size_t sig_begin = i;
+    std::size_t digits = 0;
+    std::size_t dot_pos = std::string_view::npos;
+    while (i < tail.size() && tail[i] >= '0' && tail[i] <= '9') {
+        ++i;
+        ++digits;
+    }
+    if (i < tail.size() && tail[i] == '.') {
+        dot_pos = i;
+        ++i;
+        while (i < tail.size() && tail[i] >= '0' && tail[i] <= '9') {
+            ++i;
+            ++digits;
+        }
+    }
+    const std::size_t sig_end = i;
+    int exp_sign = 1;
+    long long exp_val = 0;
+    bool syntax_ok = (!tail.empty() && digits > 0u);
+    if (syntax_ok && i < tail.size() && (tail[i] == 'e' || tail[i] == 'E')) {
+        ++i;
+        if (i < tail.size() && (tail[i] == '+' || tail[i] == '-')) {
+            if (tail[i] == '-') exp_sign = -1;
+            ++i;
+        }
+        std::size_t exp_digits = 0;
+        while (i < tail.size() && tail[i] >= '0' && tail[i] <= '9') {
+            if (exp_val < 1000000LL) exp_val = exp_val * 10LL + static_cast<long long>(tail[i] - '0');
+            ++i;
+            ++exp_digits;
+        }
+        if (exp_digits == 0u) syntax_ok = false;
+    }
+    if (i != tail.size()) syntax_ok = false;
+    if (!syntax_ok) {
+        error = "LoRA scale must be a finite ASCII number, got '" + std::string(tail) + "'";
+        return false;
+    }
+    std::size_t first_nz = std::string_view::npos;
+    for (std::size_t j = sig_begin; j < sig_end; ++j) {
+        if (tail[j] >= '1' && tail[j] <= '9') {
+            first_nz = j;
+            break;
+        }
+    }
+    if (first_nz == std::string_view::npos) {
+        scale_out = 0.0f;
+        return true;
+    }
+    const std::size_t int_end = (dot_pos == std::string_view::npos) ? sig_end : dot_pos;
+    long long lead_exp10 = 0;
+    if (first_nz < int_end) {
+        const std::size_t span = int_end - 1u - first_nz;
+        lead_exp10 = span > 1000000u ? 1000000LL : static_cast<long long>(span);
+    } else {
+        const std::size_t span = first_nz - dot_pos;
+        lead_exp10 = -(span > 1000000u ? 1000000LL : static_cast<long long>(span));
+    }
+    const long long eff_exp10 = lead_exp10 + static_cast<long long>(exp_sign) * exp_val;
+    if (eff_exp10 < -46LL) {
+        error = "non-zero LoRA scale underflows float32 to zero, got '" + std::string(tail) + "'";
+        return false;
+    }
+    if (eff_exp10 > 39LL) {
+        error = "the scale must be a finite number, got '" + std::string(tail) + "'";
+        return false;
+    }
+    const std::string_view clean_tail = (tail.front() == '+') ? tail.substr(1) : tail;
+    std::istringstream in{std::string(clean_tail)};
+    in.imbue(std::locale::classic());
+    double scale_d = 0.0;
+    in >> scale_d;
+    if (in.fail() || !std::isfinite(scale_d) || !std::isfinite(static_cast<float>(scale_d))) {
+        error = "the scale must be a finite number, got '" + std::string(tail) + "'";
+        return false;
+    }
+    const float scale_f32 = static_cast<float>(scale_d);
+    if (scale_f32 == 0.0f) {
+        error = "non-zero LoRA scale underflows float32 to zero, got '" + std::string(tail) + "'";
+        return false;
+    }
+    scale_out = scale_f32;
+    return true;
+}
+
+inline bool parse_lora_scales_delim(std::string_view text,
+                                    char delim,
+                                    std::vector<float>& out,
+                                    std::string& error) {
+    out.clear();
+    if (text.empty()) {
+        error = "empty lora_scales list";
+        return false;
+    }
+    while (true) {
+        const std::size_t cut = text.find(delim);
+        const std::string_view item = text.substr(0, cut);
+        float v = 0.0f;
+        if (!parse_lora_scale_token(item, v, error)) return false;
+        out.push_back(v);
+        if (cut == std::string_view::npos) break;
+        text.remove_prefix(cut + 1u);
+    }
+    return !out.empty();
+}
+
+inline bool lora_iequals_suffix(std::string_view s, std::string_view suf) noexcept {
+    if (s.size() <= suf.size()) return false;
+    const std::size_t off = s.size() - suf.size();
+    for (std::size_t i = 0; i < suf.size(); ++i) {
+        unsigned char a = static_cast<unsigned char>(s[off + i]);
+        unsigned char b = static_cast<unsigned char>(suf[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+inline std::string lora_canonical_adapter_name(std::string_view path) {
+    const std::size_t slash = path.find_last_of("/\\");
+    std::string_view base = (slash == std::string_view::npos) ? path : path.substr(slash + 1u);
+    if (lora_iequals_suffix(base, ".gguf")) {
+        base.remove_suffix(5u);
+    }
+    if (lora_iequals_suffix(base, ".lora")) {
+        base.remove_suffix(5u);
+    }
+    return base.empty() ? std::string("adapter") : std::string(base);
+}
+
+inline std::string lora_url_encode_token(std::string_view text) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (ok) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xFu]);
+            out.push_back(kHex[c & 0xFu]);
+        }
+    }
+    return out;
+}
+
+inline bool apply_lora_scale_env(std::string_view scale_env,
+                                 std::vector<LoraArgSpec>& specs,
+                                 std::size_t first_idx,
+                                 std::string& error) {
+    std::vector<float> vals;
+    if (!parse_lora_scales_delim(scale_env, ';', vals, error)) return false;
+    const std::size_t count = specs.size() - first_idx;
+    if (count == 0u) return true;
+    if (vals.size() != 1u && vals.size() != count) {
+        error = "expected 1 or " + std::to_string(count) + " scale value(s), got " + std::to_string(vals.size());
+        return false;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        LoraArgSpec& item = specs[first_idx + i];
+        if (!item.scale_explicit) {
+            item.scale = vals.size() == 1u ? vals[0] : vals[i];
+            item.scale_explicit = true;
+        }
+    }
+    return true;
+}
+
 // IEEE-754 bitwise finiteness, all-zero payload check, and host conversion helpers (immune to -ffast-math).
 inline constexpr bool lora_f32_bits_finite(uint32_t bits) noexcept {
     return ((bits >> 23) & 0xFFu) != 0xFFu;
@@ -620,6 +829,13 @@ struct LoraAdapterData {
     int32_t max_rank = 0;
     uint64_t digest = 0;
     std::vector<LoraPairData> pairs;
+
+    float pair_base_scale(const LoraPairData& pair) const noexcept {
+        if (pair.rank <= 0) return 0.0f;
+        const double a = (pair.alpha_override != 0.0f) ? static_cast<double>(pair.alpha_override)
+                                                       : static_cast<double>(alpha);
+        return static_cast<float>(a / static_cast<double>(pair.rank));
+    }
 
     float effective_scale_for_rank(int32_t rank) const noexcept {
         if (user_scale == 0.0f || rank <= 0) return 0.0f;
@@ -1710,6 +1926,324 @@ inline LoraModelSchema make_hy41_lora_schema(int32_t trunk_blocks = 42,
             s.add_layer_target(b, "ffn_down_shexp.weight", LoraTarget::SharedDown, sh_ff, hidden_dim);
         }
     }
+    return s;
+}
+
+// Tensor-parallel slicing description for one (layer, target) projection on a rank.
+struct LoraTpSlice {
+    enum class Mode : uint8_t {
+        Keep = 0,     // replicated projection (keep full A and B)
+        Drop = 1,     // not owned by this rank/stage (drop pair)
+        SliceIn = 2,  // row-parallel projection (shard A columns [offset, offset + length), keep full B)
+        SliceOut = 3, // column-parallel projection (keep full A, shard B rows [offset, offset + length))
+    };
+    Mode mode = Mode::Keep;
+    int32_t offset = 0;
+    int32_t length = 0;
+};
+
+inline bool slice_lora_pair_for_tp(const LoraPairData& src,
+                                   const LoraTpSlice& sl,
+                                   LoraPairData& dst,
+                                   std::string& err) {
+    if (sl.mode == LoraTpSlice::Mode::Keep) {
+        dst = src;
+        return true;
+    }
+    if (sl.mode == LoraTpSlice::Mode::Drop) {
+        dst = LoraPairData{};
+        return true;
+    }
+    const int32_t count = (std::max)(1, src.n_experts);
+    if (sl.mode == LoraTpSlice::Mode::SliceIn) {
+        if (sl.offset < 0 || sl.length <= 0 || sl.offset + sl.length > src.n_in) {
+            err = "LoRA TP SliceIn out of bounds for '" + src.base_name + "'";
+            return false;
+        }
+        const std::size_t elem = lora_dtype_bytes(src.a_type);
+        const std::size_t want_src =
+            static_cast<std::size_t>(count) * static_cast<std::size_t>(src.rank) *
+            static_cast<std::size_t>(src.n_in) * elem;
+        if (elem == 0u || src.a_bytes.size() != want_src) {
+            err = "LoRA TP SliceIn payload size mismatch for '" + src.base_name + "'";
+            return false;
+        }
+        dst = src;
+        dst.n_in = sl.length;
+        dst.a_bytes.resize(static_cast<std::size_t>(count) * static_cast<std::size_t>(src.rank) *
+                           static_cast<std::size_t>(sl.length) * elem);
+        const std::size_t copy_bytes = static_cast<std::size_t>(sl.length) * elem;
+        for (int32_t e = 0; e < count; ++e) {
+            for (int32_t k = 0; k < src.rank; ++k) {
+                const std::size_t src_off =
+                    ((static_cast<std::size_t>(e) * static_cast<std::size_t>(src.rank) + static_cast<std::size_t>(k)) *
+                         static_cast<std::size_t>(src.n_in) +
+                     static_cast<std::size_t>(sl.offset)) *
+                    elem;
+                const std::size_t dst_off =
+                    (static_cast<std::size_t>(e) * static_cast<std::size_t>(src.rank) + static_cast<std::size_t>(k)) *
+                    copy_bytes;
+                std::memcpy(dst.a_bytes.data() + dst_off, src.a_bytes.data() + src_off, copy_bytes);
+            }
+        }
+        return true;
+    }
+    if (sl.mode == LoraTpSlice::Mode::SliceOut) {
+        if (sl.offset < 0 || sl.length <= 0 || sl.offset + sl.length > src.n_out) {
+            err = "LoRA TP SliceOut out of bounds for '" + src.base_name + "'";
+            return false;
+        }
+        const std::size_t elem = lora_dtype_bytes(src.b_type);
+        const std::size_t row_bytes = static_cast<std::size_t>(src.rank) * elem;
+        const std::size_t want_src =
+            static_cast<std::size_t>(count) * static_cast<std::size_t>(src.n_out) * row_bytes;
+        if (elem == 0u || src.b_bytes.size() != want_src) {
+            err = "LoRA TP SliceOut payload size mismatch for '" + src.base_name + "'";
+            return false;
+        }
+        dst = src;
+        dst.n_out = sl.length;
+        dst.b_bytes.resize(static_cast<std::size_t>(count) * static_cast<std::size_t>(sl.length) * row_bytes);
+        const std::size_t slice_bytes = static_cast<std::size_t>(sl.length) * row_bytes;
+        for (int32_t e = 0; e < count; ++e) {
+            const std::size_t src_off =
+                (static_cast<std::size_t>(e) * static_cast<std::size_t>(src.n_out) +
+                 static_cast<std::size_t>(sl.offset)) *
+                row_bytes;
+            const std::size_t dst_off = static_cast<std::size_t>(e) * slice_bytes;
+            std::memcpy(dst.b_bytes.data() + dst_off, src.b_bytes.data() + src_off, slice_bytes);
+        }
+        return true;
+    }
+    err = "unknown LoRA TP slice mode";
+    return false;
+}
+
+template <typename SliceFn>
+inline bool slice_lora_adapters_for_tp(const std::vector<LoraAdapterData>& full,
+                                       SliceFn&& slice_fn,
+                                       std::vector<LoraAdapterData>& out,
+                                       std::string& err) {
+    out.clear();
+    out.reserve(full.size());
+    for (const LoraAdapterData& src_ad : full) {
+        LoraAdapterData dst_ad;
+        dst_ad.path = src_ad.path;
+        dst_ad.name = src_ad.name;
+        dst_ad.architecture = src_ad.architecture;
+        dst_ad.alpha = src_ad.alpha;
+        dst_ad.user_scale = src_ad.user_scale;
+        dst_ad.max_rank = src_ad.max_rank;
+        dst_ad.digest = src_ad.digest;
+        dst_ad.pairs.reserve(src_ad.pairs.size());
+        for (const LoraPairData& pair : src_ad.pairs) {
+            LoraTpSlice sl{};
+            if (!slice_fn(pair, sl, err)) return false;
+            if (sl.mode == LoraTpSlice::Mode::Drop) continue;
+            LoraPairData sliced;
+            if (!slice_lora_pair_for_tp(pair, sl, sliced, err)) return false;
+            dst_ad.pairs.push_back(std::move(sliced));
+        }
+        out.push_back(std::move(dst_ad));
+    }
+    return true;
+}
+
+inline float lora_read_elem_f32(const uint8_t* base, std::size_t idx, LoraDType dt) noexcept {
+    if (dt == LoraDType::F32) {
+        float v = 0.0f;
+        std::memcpy(&v, base + idx * 4u, 4u);
+        return v;
+    }
+    uint16_t bits = 0;
+    std::memcpy(&bits, base + idx * 2u, 2u);
+    return dt == LoraDType::F16 ? lora_f16_to_f32(bits) : lora_bf16_to_f32(bits);
+}
+
+// Host FP32 LoRA application for CPU-lane MoE experts (100% identical math to GPU bank).
+inline void lora_apply_pair_cpu_f32(const LoraPairData& pair,
+                                    float eff_scale,
+                                    int32_t expert_idx,
+                                    const float* x,
+                                    float* y) noexcept {
+    if (eff_scale == 0.0f || pair.rank <= 0 || pair.rank > kMaxLoraRank) return;
+    if (pair.n_experts > 0 && (expert_idx < 0 || expert_idx >= pair.n_experts)) return;
+    const std::size_t e = pair.n_experts > 0 ? static_cast<std::size_t>(expert_idx) : 0u;
+    const std::size_t a_stride =
+        static_cast<std::size_t>(pair.rank) * static_cast<std::size_t>(pair.n_in) * lora_dtype_bytes(pair.a_type);
+    const std::size_t b_stride =
+        static_cast<std::size_t>(pair.n_out) * static_cast<std::size_t>(pair.rank) * lora_dtype_bytes(pair.b_type);
+    const uint8_t* a_ptr = pair.a_bytes.data() + e * a_stride;
+    const uint8_t* b_ptr = pair.b_bytes.data() + e * b_stride;
+    float tmp[kMaxLoraRank];
+    for (int32_t k = 0; k < pair.rank; ++k) {
+        const std::size_t row_off = static_cast<std::size_t>(k) * static_cast<std::size_t>(pair.n_in);
+        float acc = 0.0f;
+        for (int32_t i = 0; i < pair.n_in; ++i) {
+            acc = std::fma(x[i], lora_read_elem_f32(a_ptr, row_off + static_cast<std::size_t>(i), pair.a_type), acc);
+        }
+        tmp[k] = acc;
+    }
+    for (int32_t o = 0; o < pair.n_out; ++o) {
+        const std::size_t row_off = static_cast<std::size_t>(o) * static_cast<std::size_t>(pair.rank);
+        float acc = 0.0f;
+        for (int32_t k = 0; k < pair.rank; ++k) {
+            acc = std::fma(lora_read_elem_f32(b_ptr, row_off + static_cast<std::size_t>(k), pair.b_type), tmp[k], acc);
+        }
+        y[o] = std::fma(eff_scale, acc, y[o]);
+    }
+}
+
+// Per-block layout entry for Mistral 5 NemoChonk Nano schema builder.
+struct NemochonkLoraBlockDesc {
+    bool is_dsa = false;       // true: DSA MQA mixer, false: GDP linear-attention mixer
+    int8_t ffn_kind = 0;       // 0: None, 1: Dense FFN, 2: Latent Shortcut MoE
+};
+
+// Schema builder for Mistral 5 NemoChonk Nano (40 blocks: 32 GDP + 8 DSA, Dense + 3D Latent MoE + output head).
+inline LoraModelSchema make_nemochonk_lora_schema(const std::vector<NemochonkLoraBlockDesc>& blocks,
+                                                  int64_t dim = 3072,
+                                                  int64_t hidden_dim = 12288,
+                                                  int64_t vocab_size = 262144,
+                                                  int64_t n_heads = 16,
+                                                  int64_t n_kv_heads = 1,
+                                                  int64_t head_dim = 256,
+                                                  int64_t dsa_n_heads = 4,
+                                                  int64_t dsa_head_dim = 128,
+                                                  int64_t gdp_q_dim = 3072,
+                                                  int64_t gdp_k_dim = 9216,
+                                                  int64_t gdp_v_dim = 4608,
+                                                  int64_t gdp_o_dim = 1536,
+                                                  int64_t gdp_n_v_heads = 24,
+                                                  int64_t gdp_num_hh = 3,
+                                                  int64_t num_experts = 512,
+                                                  int64_t expert_latent_dim = 768,
+                                                  int64_t expert_hidden_dim = 4096) {
+    LoraModelSchema s;
+    s.n_layers = static_cast<int32_t>(blocks.size());
+    s.n_mtp_layers = 0;
+    s.n_experts = static_cast<int32_t>(num_experts);
+    s.accepted_architectures = {"nemochonk", "nano", "nemochonk_nano", "mistral5_nano", "mistral_5_nano"};
+
+    const int64_t dsa_q_dim = n_heads * head_dim;
+    const int64_t dsa_kv_dim = n_kv_heads * head_dim;
+    const int64_t dsa_idx_q_dim = dsa_n_heads * dsa_head_dim;
+    const int64_t gdp_beta_dim = gdp_n_v_heads * gdp_num_hh;
+
+    for (int32_t b = 0; b < s.n_layers; ++b) {
+        const auto& blk = blocks[static_cast<std::size_t>(b)];
+        if (blk.is_dsa) {
+            s.add_layer_target(b, "attn_q.weight", LoraTarget::AttnQ, dim, dsa_q_dim);
+            s.add_layer_target(b, "attn_k.weight", LoraTarget::AttnK, dim, dsa_kv_dim);
+            s.add_layer_target(b, "attn_v.weight", LoraTarget::AttnV, dim, dsa_kv_dim);
+            s.add_layer_target(b, "attn_output.weight", LoraTarget::AttnOutput, dsa_q_dim, dim);
+            s.add_layer_target(b, "indexer.attn_q_b.weight", LoraTarget::IndexerAttnQB, dim, dsa_idx_q_dim);
+            s.add_layer_target(b, "indexer.attn_k.weight", LoraTarget::IndexerAttnK, dim, dsa_head_dim);
+            s.add_layer_target(b, "indexer.proj.weight", LoraTarget::IndexerProj, dim, dsa_n_heads);
+        } else {
+            s.add_layer_target(b, "attn_q.weight", LoraTarget::AttnQ, dim, gdp_q_dim);
+            s.add_layer_target(b, "attn_k.weight", LoraTarget::AttnK, dim, gdp_k_dim);
+            s.add_layer_target(b, "attn_v.weight", LoraTarget::AttnV, dim, gdp_v_dim);
+            s.add_layer_target(b, "attn_gate.weight", LoraTarget::GdnGate, dim, gdp_o_dim);
+            s.add_layer_target(b, "ssm_alpha.weight", LoraTarget::GdnSsmAlpha, dim, gdp_n_v_heads);
+            s.add_layer_target(b, "ssm_beta.weight", LoraTarget::GdnSsmBeta, dim, gdp_beta_dim);
+            s.add_layer_target(b, "attn_output.weight", LoraTarget::AttnOutput, gdp_o_dim, dim);
+        }
+        if (blk.ffn_kind == 1) {
+            s.add_layer_target(b, "ffn_up.weight", LoraTarget::FfnUp, dim, hidden_dim);
+            s.add_layer_target(b, "ffn_down.weight", LoraTarget::FfnDown, hidden_dim, dim);
+        } else if (blk.ffn_kind == 2) {
+            s.add_layer_target(b, "ffn_gate_inp.weight", LoraTarget::MoeRouter, dim, num_experts);
+            s.add_layer_target(b, "ffn_latent_down.weight", LoraTarget::FfnRoutedDown, dim, expert_latent_dim);
+            s.add_layer_target(b, "ffn_latent_up.weight", LoraTarget::FfnRoutedUp, expert_latent_dim, dim);
+            s.add_layer_target(b, "ffn_up_shexp.weight", LoraTarget::SharedUp, dim, expert_hidden_dim);
+            s.add_layer_target(b, "ffn_down_shexp.weight", LoraTarget::SharedDown, expert_hidden_dim, dim);
+            if (num_experts > 0) {
+                s.add_layer_target(b, "ffn_up_exps.weight", LoraTarget::MoeUpExps, expert_latent_dim, expert_hidden_dim);
+                s.add_layer_target(b, "ffn_down_exps.weight", LoraTarget::MoeDownExps, expert_hidden_dim, expert_latent_dim);
+            }
+        }
+    }
+    s.add_target("output.weight", -1, LoraTarget::LmHead, dim, vocab_size);
+    return s;
+}
+
+// Per-layer feature mask for DeepSeek-V4.1-Flash schema builder.
+struct Dsv41LoraLayerDesc {
+    bool kv_src = false;
+    bool has_comp_gate = false;
+    bool ix_src = false;
+    bool owns_k = false;
+    bool has_engram = false;
+    int32_t n_exp = 0;
+};
+
+// Schema builder for DeepSeek-V4.1-Flash (MLA + Indexer + HC + Engram + Shared/Routed 3D MoE + Head).
+inline LoraModelSchema make_dsv41_lora_schema(const std::vector<Dsv41LoraLayerDesc>& layers,
+                                              int64_t dim,
+                                              int64_t vocab_size,
+                                              int64_t heads,
+                                              int64_t hd,
+                                              int64_t q_lora,
+                                              int64_t o_lora,
+                                              int64_t o_groups,
+                                              int64_t ff,
+                                              int64_t hc,
+                                              int64_t ix_heads,
+                                              int64_t ix_hd,
+                                              int64_t n_exp_default,
+                                              int64_t eg_in_dim = 0,
+                                              int32_t n_mtp_layers = 0) {
+    LoraModelSchema s;
+    s.n_layers = static_cast<int32_t>(layers.size());
+    s.n_mtp_layers = n_mtp_layers;
+    s.n_experts = static_cast<int32_t>(n_exp_default);
+    s.accepted_architectures = {"deepseek41", "deepseek_v41", "dsv41", "deepseek-v4.1-flash", "deepseek41_flash"};
+
+    const int64_t q_dim = heads * hd;
+    const int64_t oa_dim = o_groups * o_lora;
+    const int64_t hc_in = hc * dim;
+    const int64_t hc_out = (2 + hc) * hc;
+
+    for (int32_t il = 0; il < s.n_layers; ++il) {
+        const auto& ld = layers[static_cast<std::size_t>(il)];
+        s.add_layer_target(il, "attn_q_a.weight", LoraTarget::AttnQA, dim, q_lora);
+        s.add_layer_target(il, "attn_q_b.weight", LoraTarget::AttnQB, q_lora, q_dim);
+        s.add_layer_target(il, "attn_kv.weight", LoraTarget::AttnKv, dim, hd);
+        if (ld.kv_src) {
+            s.add_layer_target(il, "attn_compressor_kv.weight", LoraTarget::AttnCompKv, dim, hd);
+            if (ld.has_comp_gate) {
+                s.add_layer_target(il, "attn_compressor_gate.weight", LoraTarget::AttnCompGate, dim, hd);
+            }
+        }
+        s.add_layer_target(il, "attn_output_a.weight", LoraTarget::AttnOutA, q_dim, oa_dim);
+        s.add_layer_target(il, "attn_output_b.weight", LoraTarget::AttnOutB, oa_dim, dim);
+        if (ld.ix_src) {
+            s.add_layer_target(il, "indexer.attn_q_b.weight", LoraTarget::IndexerAttnQB, q_lora, ix_heads * ix_hd);
+            s.add_layer_target(il, "indexer.proj.weight", LoraTarget::IndexerProj, dim, ix_heads);
+            if (ld.owns_k) {
+                s.add_layer_target(il, "indexer.attn_k.weight", LoraTarget::IndexerAttnK, hd, ix_hd);
+            }
+        }
+        if (hc > 0) {
+            s.add_layer_target(il, "hc_attn_fn.weight", LoraTarget::HcAttnFn, hc_in, hc_out);
+            s.add_layer_target(il, "hc_ffn_fn.weight", LoraTarget::HcFfnFn, hc_in, hc_out);
+        }
+        if (ld.has_engram && eg_in_dim > 0) {
+            s.add_layer_target(il, "engram_kv.weight", LoraTarget::EngramKV, eg_in_dim, (hc + 1) * dim);
+        }
+        const int64_t n_exp = ld.n_exp > 0 ? static_cast<int64_t>(ld.n_exp) : n_exp_default;
+        s.add_layer_target(il, "ffn_gate_inp.weight", LoraTarget::MoeRouter, dim, n_exp);
+        s.add_layer_target(il, "ffn_gate_shexp.weight", LoraTarget::SharedGate, dim, ff);
+        s.add_layer_target(il, "ffn_up_shexp.weight", LoraTarget::SharedUp, dim, ff);
+        s.add_layer_target(il, "ffn_down_shexp.weight", LoraTarget::SharedDown, ff, dim);
+        if (n_exp > 0) {
+            s.add_layer_target(il, "ffn_gate_exps.weight", LoraTarget::MoeGateExps, dim, ff);
+            s.add_layer_target(il, "ffn_up_exps.weight", LoraTarget::MoeUpExps, dim, ff);
+            s.add_layer_target(il, "ffn_down_exps.weight", LoraTarget::MoeDownExps, ff, dim);
+        }
+    }
+    s.add_target("output.weight", -1, LoraTarget::LmHead, dim, vocab_size);
     return s;
 }
 

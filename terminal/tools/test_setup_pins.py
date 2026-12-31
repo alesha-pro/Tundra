@@ -455,16 +455,23 @@ class Requirements(unittest.TestCase):
         lines = setup.requirement_lines()
         legacy = sorted(setup.PY_PACKAGES) + ["nvidia-cublas==13.0.2.14"]
         deps = {"markupsafe", "certifi", "charset-normalizer", "idna", "urllib3", "colorama"}
-        # the packages it has stay as they are; only what is new and wanted is installed: zstandard (the Mac converters read the .strata manifest with it, 0.2.26)
-        # and truststore (#3722: the operating system's certificates)
-        self.assertEqual(self.pip(legacy, lines, installed=deps)[0], ['zstandard==0.25.0', 'truststore==0.10.5; python_version >= "3.10"'])
+        # the packages it has stay as they are; only what is new and wanted is installed: zstandard (the Mac converters read the .strata manifest with it, 0.2.26),
+        # tokenizers (Muse-Glimmer SM86 frontend), and truststore (#3722: the operating system's certificates)
+        self.assertEqual(self.pip(legacy, lines, installed=deps)[0],
+                         ['zstandard==0.25.0', 'tokenizers==0.23.3', 'truststore==0.10.5; python_version >= "3.10"'])
         deps.add("truststore")
+        self.assertEqual(self.pip(legacy, lines, installed=deps)[0], ['zstandard==0.25.0', 'tokenizers==0.23.3'])
+        deps.add("tokenizers")
         self.assertEqual(self.pip(legacy, lines, installed=deps)[0], ['zstandard==0.25.0'])
         deps.add("zstandard")
         self.assertEqual(self.pip(legacy, lines, installed=deps)[0], [])
         missing = [p for p in legacy if p != "psutil"]                         # an older list without psutil
         ran, _ = self.pip(missing, lines, installed=deps)
         self.assertEqual(ran, ["psutil==7.2.2"])
+
+    def test_tokenizers_is_pinned(self):
+        lines = setup.requirement_lines()
+        self.assertIn("tokenizers==0.23.3", lines)
 
     def test_a_changed_pin_is_installed(self):
         lines = setup.requirement_lines()

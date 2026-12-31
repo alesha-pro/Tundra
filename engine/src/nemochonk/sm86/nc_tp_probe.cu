@@ -11,17 +11,18 @@ __global__ void post(volatile unsigned* p,unsigned salt){
 #define REQUIRE(x) do{if((x)!=cudaSuccess)return 2;}while(0)
 int main(int argc,char** argv){
     if(argc==2 && (!std::strcmp(argv[1],"--help") || !std::strcmp(argv[1],"-h"))){
-        std::printf("Usage: %s GPU0 GPU1 GPU2 GPU3\nTest peer transfers between four CUDA devices.\n",argv[0]);
+        std::printf("Usage: %s GPU0 GPU1 [GPU2 [GPU3]]\nTest peer transfers between 2 to 4 CUDA devices.\n",argv[0]);
         return 0;
     }
-    if(argc!=5)return 1;
-    unsigned *d[4], h[count];
-    int gpu[4];
-    for(int r=0;r<4;r++){
+    if(argc<3 || argc>5)return 1;
+    const int n=argc-1;
+    unsigned *d[4]={}, h[count];
+    int gpu[4]={};
+    for(int r=0;r<n;r++){
         gpu[r]=std::atoi(argv[r+1]);
         REQUIRE(cudaSetDevice(gpu[r]));REQUIRE(cudaMalloc(d+r,sizeof(h)));
     }
-    for(int i=0;i<4;i++)for(int j=0;j<4;j++)if(i!=j){
+    for(int i=0;i<n;i++)for(int j=0;j<n;j++)if(i!=j){
         REQUIRE(cudaSetDevice(gpu[i]));
         REQUIRE(cudaDeviceEnablePeerAccess(gpu[j],0));
         for(int mode=0;mode<2;mode++){

@@ -1,5 +1,5 @@
 // home_cpus_test: the widest CPU set a thread of the engine takes (include/strata/platform/home_cpus.hpp).  Without a home
-// set a thread that widens gets every CPU the process may use (as before); with one it stays inside it, also when it
+// set a thread that widens keeps its current affinity; with one it stays inside it, also when it
 // started on a single CPU (the host's, inherited).  No GPU.
 #include "strata/platform/home_cpus.hpp"
 
@@ -43,9 +43,9 @@ int main() {
         std::printf("home_cpus_test: skipped (this process may run on %zu CPU)\n", start.size());
         return 0;
     }
-    {   // no home: the old behaviour, every CPU the process may use
+    {   // No home snapshot: respect the inherited mask.
         const cpu_set_t h = strata::platform::home_mask();
-        expect(CPU_COUNT(&h) == CPU_SETSIZE, "no home: the mask is every CPU number");
+        expect(CPU_COUNT(&h) == (int) start.size(), "no home: keep the launch mask");
         std::vector<int> got;
         std::thread t([&] {
             pin_one(start.front());
@@ -53,15 +53,21 @@ int main() {
             got = mine();
         });
         t.join();
-        expect(got == start, "no home: a pinned thread widens back to all the process's CPUs");
+        expect(got == std::vector<int>{start.front()}, "no home: cannot widen beyond the caller");
     }
     const std::vector<int> half(start.begin(), start.begin() + (long) (start.size() / 2));
     strata::platform::set_home_cpus({});   // empty: nothing changes
     {
         const cpu_set_t h = strata::platform::home_mask();
-        expect(CPU_COUNT(&h) == CPU_SETSIZE, "empty home list: still every CPU number");
+        expect(CPU_COUNT(&h) == (int) start.size(), "empty home list: still the launch mask");
     }
     strata::platform::set_home_cpus(half);
+    expect(!strata::platform::gpu_cpu_partitioned(), "a launcher or NUMA mask leaves the pool spin policy alone");
+    strata::platform::set_home_cpus(half, true);
+    expect(strata::platform::gpu_cpu_partitioned(), "share the per-GPU placement with the lazy worker pool");
+    expect(strata::platform::home_cpu_allowed(half.front()), "allow a CPU in this partition");
+    expect(!strata::platform::home_cpu_allowed(start.back()), "reject a CPU in the other partition");
+    expect(!strata::platform::home_cpu_allowed(-1) && !strata::platform::home_cpu_allowed(CPU_SETSIZE), "reject invalid CPUs");
     {
         std::vector<int> got;
         std::thread t([&] {

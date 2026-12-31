@@ -104,9 +104,9 @@ class Families(unittest.TestCase):
 
     def test_a_wrong_variable_stops_the_start(self):
         with self.assertRaises(mf.ModularFlagError) as caught:
-            modular_env.apply(HY41, {"TUNDRA_TP": "3"})
+            modular_env.apply(HY41, {"TUNDRA_TP": "5"})
         self.assertEqual(caught.exception.exit_code, 2)
-        self.assertIn("TUNDRA_TP: 1, 2 or 4 is expected", caught.exception.errors[0])
+        self.assertIn("TUNDRA_TP: 1, 2, 3 or 4 is expected", caught.exception.errors[0])
 
 
 class Hy41(unittest.TestCase):
@@ -243,9 +243,43 @@ class OtherFamilies(unittest.TestCase):
         lora_tail = lora_out[lora_out.index("--lora"):]
         self.assertEqual(lora_tail, ["--lora", at("a.lora.gguf"), "--lora", f"{at('b.lora.gguf')}:0.5",
                                      "--lora", f"{at('c.lora.gguf')}:0.0", "--lora", f"{at('d.lora.gguf')}:1.0"])
-        for unsupported, label in ((NANO, "Nano"), (INKLING, "Inkling"), (DSV41, "DeepSeek V4.1")):
+        for unsupported, label in ((NANO, "Nano"), (INKLING, "Inkling")):
             errs = refused(unsupported, "--lora", "fix.lora.gguf")
             self.assertTrue(errs and f"--lora: {label} does not take it" in errs[0], (label, errs))
+
+    def test_lora_on_nano_sm86_and_dsv41(self):
+        # Nano SM86 (1x and multi-GPU TP2/TP3/TP4) forwards stacked --lora flags and replaces stale profile entries.
+        for gpus in ("1", "2", "3", "4"):
+            nano_sm86 = {"exe": "/opt/tundra/tundra-nemochonk-sm86", "arch": nemochonk_kind.ARCH,
+                         "args": ["--model", "/m/nano", "--gpus", gpus, "--lora", "/old/prev.lora.gguf"]}
+            out = modular_env.apply(nano_sm86, asked("--lora", "a.lora.gguf", "--lora", "b.lora.gguf:0.5",
+                                                     "--lora", "c.lora.gguf:0"))["args"]
+            self.assertNotIn("/old/prev.lora.gguf", out)
+            self.assertEqual(out[out.index("--lora"):],
+                             ["--lora", at("a.lora.gguf"), "--lora", f"{at('b.lora.gguf')}:0.5",
+                              "--lora", f"{at('c.lora.gguf')}:0.0"])
+        # Legacy portable Nano binary refuses --lora cleanly pointing to tundra-nemochonk-sm86.
+        legacy_err = refused(NANO, "--lora", "fix.lora.gguf")
+        self.assertTrue(legacy_err and "tundra-nemochonk-sm86" in legacy_err[0], legacy_err)
+
+        # DeepSeek-V4.1-Flash forwards stacked --lora on 1x and multi-GPU TP2/TP4.
+        for tp in ("1", "2", "4"):
+            dsv_prev = {**DSV41, "args": [*DSV41["args"], "--lora", "/old/prev.lora.gguf"]}
+            dsv_out = modular_env.apply(dsv_prev, asked("--tp", tp, "--lora", "a.lora.gguf",
+                                                        "--lora", "b.lora.gguf:0.25",
+                                                        "--lora", "c.lora.gguf:0"))["args"]
+            self.assertNotIn("/old/prev.lora.gguf", dsv_out)
+            self.assertEqual(pair(dsv_out, "--tp"), ["--tp", tp])
+            self.assertEqual(dsv_out[dsv_out.index("--lora"):],
+                             ["--lora", at("a.lora.gguf"), "--lora", f"{at('b.lora.gguf')}:0.25",
+                              "--lora", f"{at('c.lora.gguf')}:0.0"])
+
+        # TUNDRA_LORA_SCALE applies to unscaled entries in TUNDRA_LORA.
+        env_scaled = {"TUNDRA_LORA": "a.lora.gguf;b.lora.gguf:0.25", "TUNDRA_LORA_SCALE": "0.5;0.75"}
+        scaled_args = modular_env.apply(DSV41, env_scaled)["args"]
+        self.assertEqual(scaled_args[scaled_args.index("--lora"):],
+                         ["--lora", f"{Path('a.lora.gguf').resolve()}:0.5",
+                          "--lora", f"{Path('b.lora.gguf').resolve()}:0.25"])
 
     def test_lora_on_hy41_and_glimmer(self):
         # HY41 fixture defaults to --tp 4: active LoRA is refused on multi-GPU TP/EP, while :0 no-op is allowed.
@@ -284,6 +318,20 @@ class OtherFamilies(unittest.TestCase):
         self.assertTrue(g_err and "multi-GPU" in g_err[0], g_err)
         g_zero = modular_env.apply(g_tp2, asked("--lora", "fix.lora.gguf:0"))["args"]
         self.assertEqual(pair(g_zero, "--lora"), ["--lora", f"{at('fix.lora.gguf')}:0.0"])
+
+        # Glimmer SM86 supports --tp 1/2/3/4, replacing saved --gpus, and refuses --tp > 1 with active --lora.
+        g_sm86 = {"exe": "/opt/tundra/tundra-glimmer-sm86", "arch": muse_kind.ARCH,
+                  "args": ["--model-dir", "/m", "--gpus", "4"]}
+        for deg in ("1", "2", "3", "4"):
+            tp_out = modular_env.apply(g_sm86, asked("--tp", deg))["args"]
+            self.assertNotIn("--gpus", tp_out)
+            self.assertEqual(pair(tp_out, "--tp"), ["--tp", deg])
+        tp3_lora_err = refused(g_sm86, "--tp", "3", "--lora", "fix.lora.gguf")
+        self.assertTrue(tp3_lora_err and "multi-GPU" in tp3_lora_err[0], tp3_lora_err)
+        g_prof_lora = {"exe": "/opt/tundra/tundra-glimmer-sm86", "arch": muse_kind.ARCH,
+                       "args": ["--model-dir", "/m", "--lora", "/m/fix.lora.gguf"]}
+        prof_lora_err = refused(g_prof_lora, "--tp", "2")
+        self.assertTrue(prof_lora_err and "multi-GPU" in prof_lora_err[0], prof_lora_err)
 
     def test_glimmer_is_dense(self):
         for words in (("--offload", "ram"), ("--offload", "nvme"), ("--expert-predictor", "net.gguf"), ("--tp", "2"), ("--cvec", "a.gguf"),

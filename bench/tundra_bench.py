@@ -14,6 +14,10 @@ targets are measured in mirrored order (A B B A), which cancels slow drift such
 as a card that warms up. Every answer is checked for looped repetition, and a
 looped answer never contributes a speed.
 
+A second mode needs no server. `tundra_bench.py quality --ref A --cand B`
+compares the logit dumps of two builds position by position and can fail on a
+quality limit; `tundra_bench.py quality --help` lists its options.
+
 Standard library only. See bench/README.md for the method and the options.
 """
 from __future__ import annotations
@@ -906,6 +910,12 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["quality"]:  # compare two logit dumps: no server is measured
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import quality_metrics
+        return quality_metrics.main(argv[1:], prog="tundra_bench.py quality")
     opts = parse_args(argv)
     if opts.render:
         report = json.loads(Path(opts.render).read_text(encoding="utf-8"))

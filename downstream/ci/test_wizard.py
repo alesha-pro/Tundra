@@ -911,8 +911,9 @@ def test_a_real_run_with_launch_writes_and_edits_the_profile(tmp_path):
     assert edited["args"] == ["--placement", "tp4"] and edited["gpu"] == [0, 1, 2, 3]
 
 
-def test_a_real_run_stops_before_it_can_do_harm(tmp_path):
+def test_a_real_run_stops_before_it_can_do_harm(tmp_path, monkeypatch):
     system = one_card_system()
+    monkeypatch.setattr(wizard.sys, "executable", str(tmp_path / "python"))
     code, screen = go(["--yes", "--model", "qwen4"], system=system, root=tmp_path, tools=())
     assert code == wizard.MISSING_TOOL and not screen.ran and "pip install huggingface_hub" in screen.text
     system.free_gib = 3

@@ -151,7 +151,10 @@ void contracts() {
     c = {};
     c.lora_adapters = {{"glimmer.lora.gguf", 0.75f, true}};
     check(glimmer.plan(ctx).config.lora_adapters.size() == 1, "Glimmer TP1 LoRA accepted");
-    invalid([&]{ nano.plan(ctx); });
+    check(nano.plan(ctx).config.lora_adapters.size() == 1, "Nano TP1 LoRA accepted");
+    c.tp_degree = 4;
+    check(nano.plan(ctx).ranks.size() == 4 && nano.plan(ctx).config.lora_adapters.size() == 1,
+          "Nano TP4 LoRA accepted");
     c.tp_degree = 2;
     invalid([&]{ glimmer.plan(ctx); });
     c.lora_adapters = {{"glimmer.lora.gguf", 0.0f, true}};
@@ -159,6 +162,7 @@ void contracts() {
     c.tp_degree = 1;
     c.lora_adapters = {{"", 1.0f, false}};
     invalid([&]{ glimmer.plan(ctx); });
+    invalid([&]{ nano.plan(ctx); });
     c = {};
     c.drafter_path = "draft.gguf";
     check(glimmer.plan(ctx).config.specdec_kind == core::SpecDecKind::DFlash2, "DFlash auto");
@@ -265,11 +269,59 @@ void live(bool glimmer, const std::string& model, const std::string& companion, 
 
 #if defined(SM_GN_CORE) && defined(SM_GN_PLUGINS)
 #include "tundra/core/lora.hpp"
+#include "../../src/nemochonk/sm86/nc_cli_devices.hpp"
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
+#include <random>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 std::vector<std::string> g_captured_native_argv;
+
+struct ScopedTempDir {
+    std::filesystem::path dir;
+    explicit ScopedTempDir(const char* prefix) {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path();
+#ifndef _WIN32
+        std::string tmpl = (base / (std::string(prefix) + "_XXXXXX")).string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char* made = ::mkdtemp(buf.data());
+        if (!made) throw std::runtime_error("mkdtemp failed for isolated test directory");
+        dir = fs::path(made);
+#else
+        static std::atomic<uint64_t> counter{0};
+        std::random_device rd;
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const uint64_t seq = ++counter;
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            fs::path cand = base / (std::string(prefix) + "_" + std::to_string(_getpid()) + "_" +
+                                    std::to_string(stamp) + "_" + std::to_string(seq) + "_" +
+                                    std::to_string(rd()));
+            std::error_code ec;
+            if (fs::create_directory(cand, ec)) {
+                dir = std::move(cand);
+                return;
+            }
+        }
+        throw std::runtime_error("failed to create isolated test directory");
+#endif
+    }
+    ~ScopedTempDir() {
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    }
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+};
 
 void set_test_env(const char* key, const char* val) {
 #ifdef _WIN32
@@ -282,9 +334,13 @@ void set_test_env(const char* key, const char* val) {
 
 struct ScopedLoraEnv {
     static constexpr const char* kKeys[] = {
-        "TUNDRA_LORA", "TUNDRA_LORA_SCALE_FLAG",
-        "STRATA_LORA", "STRATA_LORA_SCALE_FLAG",
-        "TUNDRA_TP",   "STRATA_TP"
+        "TUNDRA_LORA", "TUNDRA_LORA_SCALE", "TUNDRA_LORA_SCALE_FLAG",
+        "STRATA_LORA", "STRATA_LORA_SCALE", "STRATA_LORA_SCALE_FLAG",
+        "TUNDRA_TP",   "STRATA_TP",
+        "TUNDRA_EP",   "STRATA_EP",
+        "TUNDRA_PARALLEL", "STRATA_PARALLEL",
+        "TUNDRA_OFFLOAD",  "STRATA_OFFLOAD",
+        "TUNDRA_SPECDEC",  "STRATA_SPECDEC"
     };
     void clear_all() {
         for (const char* k : kKeys) set_test_env(k, nullptr);
@@ -303,10 +359,22 @@ int tundra_native_main(int argc, char** argv) {
 #define SM_RUN_glimmer 1
 #define SM_RUN_SM86 1
 #define TUNDRA_NATIVE_ENTRY_MAIN glimmer_native_entry_test_main
+#define TUNDRA_NATIVE_ENTRY_NS glimmer_native_entry_test_ns
 #include "native_entry.cpp"
+#undef TUNDRA_NATIVE_ENTRY_NS
 #undef TUNDRA_NATIVE_ENTRY_MAIN
 #undef SM_RUN_SM86
 #undef SM_RUN_glimmer
+
+#define SM_RUN_nano 1
+#define SM_RUN_SM86 1
+#define TUNDRA_NATIVE_ENTRY_MAIN nano_sm86_native_entry_test_main
+#define TUNDRA_NATIVE_ENTRY_NS nano_sm86_native_entry_test_ns
+#include "native_entry.cpp"
+#undef TUNDRA_NATIVE_ENTRY_NS
+#undef TUNDRA_NATIVE_ENTRY_MAIN
+#undef SM_RUN_SM86
+#undef SM_RUN_nano
 
 namespace {
 std::vector<core::LoraArgSpec> parse_second_stage_loras(const std::vector<std::string>& av) {
@@ -341,11 +409,11 @@ int run_glimmer_entry(std::initializer_list<std::string> cli_words) {
     return glimmer_native_entry_test_main(static_cast<int>(buf.size()), ptrs.data());
 }
 
+int run_nano_sm86_entry(std::initializer_list<std::string> cli_words);
+
 void test_native_entry_lora_bridge() {
-    namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "tundra_glimmer_lora_entry_test";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
+    ScopedTempDir tmp("tundra_glimmer_lora_entry_test");
+    const auto& dir = tmp.dir;
     const std::string f1 = (dir / "g1.lora.gguf").string();
     const std::string f2 = (dir / "g2.lora.gguf").string();
     const std::string f3 = (dir / "g3.lora.gguf").string();
@@ -425,8 +493,375 @@ void test_native_entry_lora_bridge() {
         check(cli_zero.size() == 1 && cli_zero[0].path == f2 &&
                   cli_zero[0].scale == 0.0f && cli_zero[0].scale_explicit,
               "CLI --lora :0 must override env and stale mask");
+
+        // Phase 2C: Nano SM86 native_entry forwards --lora across 1x and TP2/TP3/TP4, plus TUNDRA_LORA_SCALE.
+        for (const char* tp : {"1", "2", "3", "4"}) {
+            guard.clear_all();
+            check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", tp, "--lora", f1 + ":0.5", "--lora", f2 + ":0"}) == 0,
+                  "nano sm86 tp lora rc");
+            const auto nl = parse_second_stage_loras(g_captured_native_argv);
+            check(nl.size() == 2 && nl[0].path == f1 && nl[0].scale == 0.5f &&
+                      nl[1].path == f2 && nl[1].scale == 0.0f && nl[1].scale_explicit,
+                  "nano sm86 tp lora forwarding mismatch");
+        }
+        guard.clear_all();
+        const std::string env_pair = f1 + ";" + f2 + ":0.25";
+        set_test_env("TUNDRA_LORA", env_pair.c_str());
+        set_test_env("TUNDRA_LORA_SCALE", "0.75;0.5");
+        set_test_env("TUNDRA_LORA_SCALE_FLAG", "0;1");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86"}) == 0, "nano sm86 env LORA_SCALE rc");
+        const auto env_nl = parse_second_stage_loras(g_captured_native_argv);
+        check(env_nl.size() == 2 && env_nl[0].path == f1 && env_nl[0].scale == 0.75f &&
+                  env_nl[1].path == f2 && env_nl[1].scale == 0.25f,
+              "nano sm86 TUNDRA_LORA_SCALE must scale only unscaled entries");
     }
-    fs::remove_all(dir);
+}
+
+int run_nano_sm86_entry(std::initializer_list<std::string> cli_words) {
+    std::vector<std::string> buf(cli_words);
+    std::vector<char*> ptrs;
+    ptrs.reserve(buf.size() + 1);
+    for (auto& s : buf) ptrs.push_back(s.data());
+    ptrs.push_back(nullptr);
+    g_captured_native_argv.clear();
+    return nano_sm86_native_entry_test_main(static_cast<int>(buf.size()), ptrs.data());
+}
+
+struct NanoStage2State {
+    int tp_size = 0;
+    std::string placement = "auto";
+    std::string weights_mode = "original";
+    std::string dense_quant;
+    int num_gpus_flag = -1;
+    bool gpu_ids_explicit = false;
+    std::vector<int> gpu_ids = {0};
+};
+
+// Mirrors sm86/nc_main.cpp argument extraction and calls the shared nc_resolve_cli_devices helper.
+bool resolve_nano_stage2(const std::vector<std::string>& av, NanoStage2State& st, std::string& err) {
+    st = {};
+    for (std::size_t i = 1; i < av.size(); ++i) {
+        const std::string& a = av[i];
+        auto nx = [&]() -> const std::string& {
+            check(i + 1 < av.size(), "stage2 missing flag value");
+            return av[++i];
+        };
+        if (a == "--tp") {
+            int v = 0;
+            const auto& raw = nx();
+            if (!strata::nemochonk::nc_parse_strict_int(raw, v) || v < 1 || v > 4) {
+                err = "invalid --tp";
+                return false;
+            }
+            st.tp_size = v;
+        } else if (a == "--placement") {
+            st.placement = nx();
+        } else if (a == "--weights") {
+            st.weights_mode = nx();
+        } else if (a == "--dense-quant") {
+            st.dense_quant = nx();
+        } else if (a == "--gpus") {
+            int v = 0;
+            const auto& raw = nx();
+            if (!strata::nemochonk::nc_parse_strict_int(raw, v) || v < 1 || v > 8) {
+                err = "invalid --gpus";
+                return false;
+            }
+            if (st.num_gpus_flag > 0 && st.num_gpus_flag != v) {
+                err = "conflicting --gpus";
+                return false;
+            }
+            st.num_gpus_flag = v;
+        } else if (a == "--gpu-ids") {
+            std::vector<int> ids;
+            if (!strata::nemochonk::nc_parse_gpu_ids_strict(nx(), ids, err)) return false;
+            if (st.gpu_ids_explicit && st.gpu_ids != ids) {
+                err = "conflicting --gpu-ids";
+                return false;
+            }
+            st.gpu_ids = std::move(ids);
+            st.gpu_ids_explicit = true;
+        } else if (a == "--model") {
+            (void)nx();
+        }
+    }
+    return strata::nemochonk::nc_resolve_cli_devices(
+        st.tp_size, st.placement, st.weights_mode,
+        st.num_gpus_flag, st.gpu_ids_explicit, st.gpu_ids, err);
+}
+
+void test_native_entry_nano_sm86_cli() {
+    ScopedLoraEnv guard;
+    auto has_flag = [](const std::vector<std::string>& av, std::string_view key) {
+        return std::find(av.begin(), av.end(), key) != av.end();
+    };
+    auto get_flag = [](const std::vector<std::string>& av, std::string_view key) -> std::string {
+        for (std::size_t i = 1; i + 1 < av.size(); ++i) {
+            if (av[i] == key) return av[i + 1];
+        }
+        return {};
+    };
+
+    // P1 #1: explicit ordered --gpu-ids preserved when combined with matching --gpus in either order.
+    {
+        NanoStage2State st;
+        std::string err;
+        guard.clear_all();
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--gpu-ids", "1,2,3", "--gpus", "3"}) == 0,
+              "tp3 gpu-ids + gpus 3 must succeed");
+        check(get_flag(g_captured_native_argv, "--gpu-ids") == "1,2,3" &&
+                  !has_flag(g_captured_native_argv, "--gpus"),
+              "tp3 gpu-ids + gpus 3 must preserve --gpu-ids and drop redundant --gpus");
+        check(resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.gpu_ids == std::vector<int>({1, 2, 3}) && st.tp_size == 3 && st.placement == "tp3",
+              "tp3 gpu-ids + gpus 3 stage2 must keep 1,2,3");
+
+        guard.clear_all();
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--gpus", "3", "--gpu-ids", "1,2,3", "--tp", "3"}) == 0,
+              "reversed gpus 3 + gpu-ids + tp3 must succeed");
+        check(resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.gpu_ids == std::vector<int>({1, 2, 3}),
+              "reversed order must keep 1,2,3");
+
+        guard.clear_all();
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--gpu-ids", "3,1,2", "--gpus", "3"}) == 0,
+              "non-monotonic explicit order must succeed");
+        check(resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.gpu_ids == std::vector<int>({3, 1, 2}),
+              "explicit rank order 3,1,2 must be preserved");
+
+        guard.clear_all();
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--gpu-ids", "1,2,3"}) == 0,
+              "tp3 gpu-ids alone must succeed");
+        check(resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.gpu_ids == std::vector<int>({1, 2, 3}),
+              "tp3 gpu-ids alone must keep 1,2,3");
+
+        // Conflicting --gpus count vs --gpu-ids must fail with rc=2 in either order.
+        guard.clear_all();
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--gpu-ids", "1,2,3", "--gpus", "1"}) == 2,
+              "tp3 gpu-ids 1,2,3 + gpus 1 must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--gpus", "1", "--gpu-ids", "1,2,3", "--tp", "3"}) == 2,
+              "reversed gpus 1 + gpu-ids 1,2,3 + tp3 must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--gpu-ids", "1,2", "--gpus", "3"}) == 2,
+              "tp3 gpu-ids 1,2 + gpus 3 must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--gpu-ids", "2"}) == 2,
+              "tp3 singleton --gpu-ids 2 must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--gpu-ids", "1,1,2"}) == 2,
+              "tp3 duplicate --gpu-ids must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--gpus", "1,2,3"}) == 2,
+              "tp3 comma list in --gpus must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--gpu-ids", "1,2,3", "--gpus", "1"}) == 2,
+              "no-tp conflicting --gpu-ids and --gpus must fail");
+    }
+
+    // P1 #2: --tp 3 / TUNDRA_TP=3 with --parallel ep/hybrid and unknown --placement must fail with rc=2.
+    {
+        NanoStage2State st;
+        std::string err;
+        guard.clear_all();
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--parallel", "ep"}) == 2,
+              "tp3 + parallel ep must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp=3", "--parallel=ep"}) == 2,
+              "tp=3 + parallel=ep must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--parallel", "hybrid"}) == 2,
+              "tp3 + parallel hybrid must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--parallel", "tp"}) == 0,
+              "tp3 + parallel tp must succeed");
+        check(resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.gpu_ids == std::vector<int>({0, 1, 2}) && st.placement == "tp3",
+              "tp3 + parallel tp stage2");
+
+        guard.clear_all();
+        set_test_env("TUNDRA_TP", "3");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--parallel", "ep"}) == 2,
+              "TUNDRA_TP=3 + parallel ep must fail");
+        guard.clear_all();
+        set_test_env("STRATA_TP", "3");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--parallel", "ep"}) == 2,
+              "STRATA_TP=3 + parallel ep must fail");
+        guard.clear_all();
+        set_test_env("TUNDRA_PARALLEL", "ep");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3"}) == 2,
+              "tp3 + TUNDRA_PARALLEL=ep must fail");
+        set_test_env("TUNDRA_TP", "3");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86"}) == 2,
+              "TUNDRA_TP=3 + TUNDRA_PARALLEL=ep must fail");
+
+        guard.clear_all();
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--placement", "wrong"}) == 2,
+              "tp3 + placement wrong must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "2", "--placement", "wrong"}) == 2,
+              "tp2 + placement wrong must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "4", "--placement", "wrong"}) == 2,
+              "tp4 + placement wrong must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--offload", "ram", "--placement", "wrong"}) == 2,
+              "offload ram + placement wrong must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--placement", "wrong"}) == 2,
+              "placement wrong alone must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--placement", "tp3", "--parallel", "ep"}) == 2,
+              "placement tp3 + parallel ep must fail");
+    }
+
+    // Existing 14/14 native_entry CLI validation checks (9 negative + 5 positive + TP4 q6all default).
+    {
+        NanoStage2State st;
+        std::string err;
+        guard.clear_all();
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "2", "--tp", "3"}) == 2,
+              "duplicate --tp must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "2", "--placement", "tp4"}) == 2,
+              "tp2 vs placement tp4 must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "1", "--placement", "tp3"}) == 2,
+              "tp1 vs placement tp3 must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--placement", "split"}) == 2,
+              "tp3 vs placement split must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--gpu-ids", "0,1"}) == 2,
+              "tp3 vs 2 gpu-ids must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--ep", "2"}) == 2,
+              "tp3 vs ep2 must fail");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3", "--offload", "ram"}) == 2,
+              "tp3 vs offload ram must fail");
+        set_test_env("TUNDRA_TP", "3");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--ep", "2"}) == 2,
+              "TUNDRA_TP=3 vs ep2 must fail");
+        guard.clear_all();
+        set_test_env("TUNDRA_TP", "2");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--placement", "tp4"}) == 2,
+              "TUNDRA_TP=2 vs placement tp4 must fail");
+
+        guard.clear_all();
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "2"}) == 0 &&
+                  resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.gpu_ids == std::vector<int>({0, 1}) && st.placement == "tp2",
+              "valid --tp 2");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3"}) == 0 &&
+                  resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.gpu_ids == std::vector<int>({0, 1, 2}) && st.placement == "tp3",
+              "valid --tp 3");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "4"}) == 0 &&
+                  resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.gpu_ids == std::vector<int>({0, 1, 2, 3}) && st.placement == "tp4" &&
+                  st.dense_quant == "q6all",
+              "valid --tp 4 keeps q6all default");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "4", "--weights", "fast"}) == 0 &&
+                  resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.dense_quant.empty(),
+              "valid --tp 4 --weights fast does not force q6all");
+        set_test_env("TUNDRA_TP", "3");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86"}) == 0 &&
+                  resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.tp_size == 3 && st.placement == "tp3",
+              "valid TUNDRA_TP=3");
+        guard.clear_all();
+        set_test_env("TUNDRA_TP", "4");
+        check(run_nano_sm86_entry({"tundra-nemochonk-sm86", "--tp", "3"}) == 0 &&
+                  resolve_nano_stage2(g_captured_native_argv, st, err) &&
+                  st.tp_size == 3 && st.placement == "tp3",
+              "CLI --tp 3 overrides TUNDRA_TP=4");
+    }
+
+    // Direct stage-2 (nc_main.cpp) device resolver checks without native_entry mediation.
+    {
+        std::string err;
+        std::vector<int> ids = {1, 2, 3};
+        check(strata::nemochonk::nc_resolve_cli_devices(3, "auto", "fast", 3, true, ids, err) &&
+                  ids == std::vector<int>({1, 2, 3}),
+              "direct stage2 preserves explicit 1,2,3 when --gpus 3 matches");
+        ids = {1, 2, 3};
+        check(!strata::nemochonk::nc_resolve_cli_devices(3, "auto", "fast", 1, true, ids, err),
+              "direct stage2 rejects --gpus 1 with 3 explicit ids");
+        ids = {2};
+        check(!strata::nemochonk::nc_resolve_cli_devices(3, "auto", "fast", -1, true, ids, err),
+              "direct stage2 rejects singleton explicit id for --tp 3");
+        ids = {2};
+        check(strata::nemochonk::nc_resolve_cli_devices(0, "auto", "original", 1, true, ids, err) &&
+                  ids == std::vector<int>({2}),
+              "direct stage2 preserves explicit single gpu id with --gpus 1");
+        ids = {0};
+        check(!strata::nemochonk::nc_resolve_cli_devices(3, "wrong", "fast", -1, false, ids, err),
+              "direct stage2 rejects unknown placement");
+        check(!strata::nemochonk::nc_parse_gpu_ids_strict("1,,2", ids, err) &&
+                  !strata::nemochonk::nc_parse_gpu_ids_strict("1,1,2", ids, err) &&
+                  !strata::nemochonk::nc_parse_gpu_ids_strict("-1,2,3", ids, err),
+              "direct stage2 rejects malformed/duplicate/negative gpu-ids");
+    }
+}
+
+void test_native_entry_glimmer_sm86_cli() {
+    ScopedTempDir tmp("tundra_glimmer_sm86_cli_test");
+    const std::string f1 = (tmp.dir / "g1.lora.gguf").string();
+    {
+        std::ofstream out(f1, std::ios::binary);
+        out << "GGUF";
+    }
+    ScopedLoraEnv guard;
+    auto has_flag = [](const std::vector<std::string>& av, std::string_view key) {
+        return std::find(av.begin(), av.end(), key) != av.end();
+    };
+    auto get_flag = [](const std::vector<std::string>& av, std::string_view key) -> std::string {
+        for (std::size_t i = 1; i + 1 < av.size(); ++i) {
+            if (av[i] == key) return av[i + 1];
+        }
+        return {};
+    };
+
+    // TP2, TP3, TP4 and TUNDRA_TP=3 translate cleanly to --tensor-degree with ordered --gpu-ids.
+    guard.clear_all();
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "2"}) == 0 &&
+              get_flag(g_captured_native_argv, "--tensor-degree") == "2",
+          "glimmer sm86 --tp 2");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "3"}) == 0 &&
+              get_flag(g_captured_native_argv, "--tensor-degree") == "3",
+          "glimmer sm86 --tp 3");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp=3", "--parallel", "4"}) == 0 &&
+              get_flag(g_captured_native_argv, "--tensor-degree") == "3" &&
+              get_flag(g_captured_native_argv, "--parallel") == "4",
+          "glimmer sm86 --tp=3 --parallel 4");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "3", "--gpu-ids", "2,1,0"}) == 0 &&
+              get_flag(g_captured_native_argv, "--tensor-degree") == "3" &&
+              get_flag(g_captured_native_argv, "--gpu-ids") == "2,1,0",
+          "glimmer sm86 --tp 3 --gpu-ids 2,1,0");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "3", "--gpu-ids=2,1,0", "--gpus=3"}) == 0 &&
+              get_flag(g_captured_native_argv, "--gpu-ids") == "2,1,0" &&
+              !has_flag(g_captured_native_argv, "--gpus"),
+          "glimmer sm86 --tp 3 --gpu-ids=2,1,0 drops redundant --gpus=3");
+
+    set_test_env("TUNDRA_TP", "3");
+    check(run_glimmer_entry({"tundra-glimmer-sm86"}) == 0 &&
+              get_flag(g_captured_native_argv, "--tensor-degree") == "3",
+          "glimmer sm86 TUNDRA_TP=3");
+    guard.clear_all();
+
+    // Invalid TP degrees, duplicate/mismatched --gpu-ids, and EP conflicts fail with rc=2.
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "5"}) == 2, "glimmer sm86 --tp 5 must fail");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp=0"}) == 2, "glimmer sm86 --tp=0 must fail");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp"}) == 2, "glimmer sm86 bare --tp must fail");
+    set_test_env("TUNDRA_TP", "5");
+    check(run_glimmer_entry({"tundra-glimmer-sm86"}) == 2, "glimmer sm86 TUNDRA_TP=5 must fail");
+    guard.clear_all();
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "3", "--gpu-ids", "1,1,1"}) == 2,
+          "glimmer sm86 duplicate --gpu-ids must fail");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "3", "--gpu-ids", "0,1"}) == 2,
+          "glimmer sm86 mismatched --gpu-ids count must fail");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "1", "--gpus", "2"}) == 2,
+          "glimmer sm86 --tp 1 --gpus 2 must fail");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "3", "--parallel", "ep"}) == 2,
+          "glimmer sm86 --tp 3 --parallel ep must fail");
+
+    // Active LoRA is accepted on 1 GPU and refused on TP > 1 / --gpus > 1 / multi-ID --gpu-ids; :0 is allowed.
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--gpu-ids", "2", "--lora", f1}) == 0,
+          "glimmer sm86 single --gpu-ids 2 + active --lora must succeed");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "2", "--lora", f1}) == 2,
+          "glimmer sm86 --tp 2 + active --lora must fail");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "3", "--lora", f1}) == 2,
+          "glimmer sm86 --tp 3 + active --lora must fail");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--gpus", "2", "--lora", f1}) == 2,
+          "glimmer sm86 --gpus 2 + active --lora must fail");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--gpu-ids", "0,1", "--lora", f1}) == 2,
+          "glimmer sm86 --gpu-ids 0,1 + active --lora must fail");
+    check(run_glimmer_entry({"tundra-glimmer-sm86", "--tp", "3", "--lora", f1 + ":0"}) == 0,
+          "glimmer sm86 --tp 3 + zero-scale --lora must succeed");
 }
 } // namespace
 #endif
@@ -435,6 +870,8 @@ int main(int argc, char** argv) try {
     contracts();
 #if defined(SM_GN_CORE) && defined(SM_GN_PLUGINS)
     test_native_entry_lora_bridge();
+    test_native_entry_nano_sm86_cli();
+    test_native_entry_glimmer_sm86_cli();
 #endif
     if (argc != 1) {
         const bool glimmer = std::string(argv[1]) == "glimmer";

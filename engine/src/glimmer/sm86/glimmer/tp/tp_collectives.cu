@@ -17,12 +17,13 @@ struct alignas(128) Bell {unsigned ready;};
 struct Bells {Bell stage[4][32],fan[4],wide[2][32][4],pair[8];};
 struct Counters {unsigned seq[4][32],fan,fault,wide[2][32],pair[8];};
 bool valid(const std::vector<int>& ids){
-    if(ids.size()!=2&&ids.size()!=4)return false;
+    if(ids.size()<2||ids.size()>4)return false;
     for(int d:ids)if(d<0||std::count(ids.begin(),ids.end(),d)!=1)return false;
     return true;
 }
 bool probe(const std::vector<int>& ids,int timeout_ms){
-    if(!valid(ids)||getenv("GLIMMER_FORCE_HOST"))return false;
+    const char* tp_host=getenv("GLIMMER_TP_HOST");
+    if(!valid(ids)||getenv("GLIMMER_FORCE_HOST")||(tp_host&&std::atoi(tp_host)!=0))return false;
     std::error_code ec;
     auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
     if(ec)return false;
@@ -46,7 +47,7 @@ bool probe(const std::vector<int>& ids,int timeout_ms){
     return false;
 }
 bool Group::init(const std::vector<int>& ids,bool ok,bool shared){
-    if(count||(shared?ids.size()!=2&&ids.size()!=4:!valid(ids)))return false;
+    if(count||(ids.size()!=2&&ids.size()!=4)||(!shared&&!valid(ids)))return false;
     count=ids.size();peer=ok;
     for(int i=0;i<count;i++){
         dev[i]=ids[i];

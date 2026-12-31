@@ -37,8 +37,14 @@ ExecutionConfig prepare(const RuntimeContext& ctx, ModelCapabilities model) {
         throw std::invalid_argument("invalid CPU lane or draft budget");
     if (!c.router_plugin_spec.empty() || !c.looped_adapter_path.empty())
         throw std::invalid_argument("the target has a fixed native router and depth schedule");
-    if (!c.lora_adapters.empty())
-        throw std::invalid_argument("--lora is not supported on " + std::string(model.family_id));
+    if (!c.lora_adapters.empty()) {
+        if (model.family_id != "dsv41")
+            throw std::invalid_argument("--lora is not supported on " + std::string(model.family_id));
+        for (const auto& l : c.lora_adapters) {
+            if (l.path.empty() || !std::isfinite(l.scale))
+                throw std::invalid_argument("dsv41 --lora requires a file path and finite scale");
+        }
+    }
 #ifdef TUNDRA_MODEL_PARALLEL
     {
         const parallel::Topology requested(c);

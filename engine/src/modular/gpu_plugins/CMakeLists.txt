@@ -25,14 +25,21 @@ if(TUNDRA_MODULAR_CUDA)
     foreach(_lora_consumer IN ITEMS
             strata_kernels strata_engine strata_prefill
             glimmer86 glimmer86_session
+            nano86 strata_dsv41_runtime
             tundra_hy41_own tundra_hy41 strata_hy4_flash)
         if(TARGET ${_lora_consumer})
             target_compile_definitions(${_lora_consumer} PUBLIC TUNDRA_WITH_LORA=1)
             target_link_libraries(${_lora_consumer} PUBLIC tundra_lora)
         endif()
     endforeach()
+    foreach(_lora_cu20 IN ITEMS nano86 strata_dsv41_runtime)
+        if(TARGET ${_lora_cu20})
+            set_target_properties(${_lora_cu20} PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+        endif()
+    endforeach()
     foreach(_lora_exe IN ITEMS
-            strata strata-glimmer strata-glimmer-sm86 strata-hy4 strata-hy4-gguf)
+            strata strata-glimmer strata-glimmer-sm86 strata-nemochonk-sm86
+            strata-dsv41 strata-hy4 strata-hy4-gguf)
         if(TARGET ${_lora_exe})
             target_compile_definitions(${_lora_exe} PRIVATE TUNDRA_WITH_LORA=1)
             target_link_libraries(${_lora_exe} PRIVATE tundra_lora)

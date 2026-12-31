@@ -506,7 +506,30 @@ ParseResult parse_cli(std::span<const std::string_view> args, const EnvLookup& e
                             sf = cut == std::string_view::npos ? std::string_view{} : sf.substr(cut + 1);
                         }
                     }
+                    if (const auto lscale = read_env(env, "LORA_SCALE")) {
+                        std::vector<float> vals;
+                        std::string serr;
+                        if (!parse_lora_scales_delim(lscale->value, ';', vals, serr)) {
+                            set.fail(lscale->name, serr);
+                        } else {
+                            const std::size_t cnt = config.lora_adapters.size() - first_lora;
+                            if (cnt > 0u && vals.size() != 1u && vals.size() != cnt) {
+                                set.fail(lscale->name, "expected 1 or " + std::to_string(cnt) +
+                                                           " scale value(s), got " + std::to_string(vals.size()));
+                            } else {
+                                for (std::size_t i = 0; i < cnt; ++i) {
+                                    LoraSpec& item = config.lora_adapters[first_lora + i];
+                                    if (!item.scale_explicit) {
+                                        item.scale = vals.size() == 1u ? vals[0] : vals[i];
+                                        item.scale_explicit = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+            } else if (const auto lscale = read_env(env, "LORA_SCALE")) {
+                set.fail(lscale->name, "it sets a scale for TUNDRA_LORA, which is not set");
             }
         }
         if (!have_cvec_start) {

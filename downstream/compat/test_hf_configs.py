@@ -151,3 +151,31 @@ def test_prepare_nano_and_glimmer_defaults(tmp_path, monkeypatch):
     glimmer_cfg = prepare.prepare("glimmer")
     glimmer_args = glimmer_cfg["args"]
     assert glimmer_args[glimmer_args.index("--kv-type") + 1] == "auto"
+
+
+@pytest.mark.parametrize("name", ["qwen4", "ud", "flash"])
+def test_speculative_options_reach_engine(tmp_path, monkeypatch, name):
+    from configs import prepare
+
+    root = tmp_path / "models" / name
+    (root / "ngram").mkdir(parents=True)
+    suffix = ".exe" if prepare.os.name == "nt" else ""
+    (tmp_path / ("tundra" + suffix)).touch()
+    for file in ("target-00001-of-00002.gguf", "ngram/ple.gguf" if name == "qwen4" else "target-00002-of-00002.gguf",
+                 "expert-profile.bin", "dflash2.pack"):
+        (root / file).touch()
+    monkeypatch.setattr(prepare, "ROOT", tmp_path)
+    with monkeypatch.context() as prep:
+        prep.setattr(prepare.subprocess, "run", lambda *a, **kw: None)
+        default = prepare.prepare(name)
+        assert "--adaptive-draft" not in default["args"] and "--corpus-draft" not in default["args"]
+        with pytest.raises(ValueError, match="need DFlash2"):
+            prepare.prepare(name, drafting="off", corpus_draft=True)
+        cfg = prepare.prepare(name, adaptive_draft=True, corpus_draft=True)
+    monkeypatch.setattr(compat.drafting, "pack_ready", lambda *a: True)
+    monkeypatch.setattr(compat.drafting, "hardware_of_config", lambda cfg: ("cuda", ["sm_86"]))
+    monkeypatch.setattr(compat.server, "drafting_vram_mib", lambda *a: 24576)
+    args = compat.server.engine_args(cfg, cfg["exe"])
+    assert args.count("--adaptive-draft") == args.count("--corpus-draft") == 1
+    assert args[args.index("--draft") + 1] == "dflash2"
+    assert args.count("--spec") == 1 and args[args.index("--spec") + 1] == "8"

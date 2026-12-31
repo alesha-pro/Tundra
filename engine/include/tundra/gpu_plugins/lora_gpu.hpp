@@ -75,12 +75,24 @@ public:
     void clear() noexcept;
 
     // Stage validated host adapters (`effective_scale == 0` pairs are skipped
-    // with zero VRAM and zero runtime kernel launches) and upload to the
-    // current CUDA device when at least one active pair exists.
+    // with zero VRAM and zero runtime kernel launches unless
+    // `keep_zero_scale_adapters` is true for dynamic HTTP `lora_scales`
+    // switching in serve mode) and upload to the current CUDA device when at
+    // least one staged pair exists.
     bool init(const std::vector<core::LoraAdapterData>& adapters,
               int32_t model_layers,
               std::string& err,
-              int prompt_top_k = 0);
+              int prompt_top_k = 0,
+              bool keep_zero_scale_adapters = false);
+
+    // Preflight per-adapter runtime scales without mutating bank state (validates
+    // scale count, finiteness, and effective per-pair products across all entries).
+    bool validate_adapter_scales(const std::vector<float>& scales, std::string& err) const;
+
+    // Dynamically update per-adapter runtime scales (host-only O(pairs), zero
+    // device allocation, zero spills). Setting all scales to 0 deactivates the
+    // bank cleanly (`active() == false`, zero kernel launches, bit-exact parity).
+    bool set_adapter_scales(const std::vector<float>& scales, std::string& err);
 
     // Ensure the active LoRA slab and scratch buffers are replicated onto the
     // caller's current CUDA device (used by `--layer-split` multi-GPU stages).
@@ -91,10 +103,15 @@ public:
 
     uint64_t digest() const noexcept { return digest_; }
     int32_t max_rank() const noexcept { return max_rank_; }
-    std::size_t active_pair_count() const noexcept { return entries_.size(); }
+    std::size_t active_pair_count() const noexcept { return active_pairs_; }
     std::size_t num_adapters() const noexcept { return active_adapters_; }
+    std::size_t loaded_adapter_count() const noexcept { return adapter_names_.size(); }
+    const std::vector<std::string>& adapter_names() const noexcept { return adapter_names_; }
+    const std::vector<float>& default_scales() const noexcept { return default_scales_; }
+    const std::vector<float>& active_scales() const noexcept { return active_scales_; }
+    std::string info_lora_adapters() const;
     std::size_t vram_bytes() const noexcept {
-        if (!active_ || num_devices_ <= 0) return 0u;
+        if (host_slab_.empty() || num_devices_ <= 0) return 0u;
         const std::size_t tmp_bytes =
             2u * static_cast<std::size_t>(kLoraChunkTok) * static_cast<std::size_t>(max_rank_) * sizeof(float);
         return static_cast<std::size_t>(num_devices_) * (host_slab_.size() + tmp_bytes + moe_bytes_);
@@ -120,13 +137,21 @@ public:
         return has(layer, core::LoraTarget::MoeGateExps) || has(layer, core::LoraTarget::MoeUpExps) ||
                has(layer, core::LoraTarget::MoeDownExps);
     }
-    bool any_moe_exps() const noexcept { return moe_rows_ > 0; }
+    bool any_moe_exps() const noexcept { return active_ && any_moe_exps_; }
+    bool any_moe_exps_staged() const noexcept { return moe_rows_ > 0; }
+    int moe_row_capacity() const noexcept { return moe_rows_; }
     std::size_t device_bytes() const noexcept {
         return host_slab_.size() + 2ull * kLoraChunkTok * max_rank_ * sizeof(float) + moe_bytes_;
     }
 
     cudaError_t apply_moe(int layer, core::LoraTarget target, RoutedRows rows,
                           const float* x, int n_in, float* y, int n_out, cudaStream_t stream) const noexcept;
+    cudaError_t apply_moe_bf16_to_bf16(int layer, core::LoraTarget target, RoutedRows rows,
+                                       const void* x_bf16, int n_in, void* y_bf16, int n_out,
+                                       cudaStream_t stream) const noexcept;
+    cudaError_t apply_moe_bf16_to_f32(int layer, core::LoraTarget target, RoutedRows rows,
+                                      const void* x_bf16, int n_in, float* y_f32, int n_out,
+                                      cudaStream_t stream) const noexcept;
     cudaError_t prepare_prompt(PromptExpertScratch& out, const int32_t* ids, const int32_t* slot,
                                int rows, int width, int ff, cudaStream_t stream) const noexcept;
     static cudaError_t upload_batch(PromptExpertBatch* plan, const PromptExpertBatch& batch,
@@ -252,11 +277,15 @@ public:
 
 private:
     struct PairEntry {
+        int32_t layer = -1;
+        core::LoraTarget target = core::LoraTarget::Count;
+        int32_t adapter_index = 0;
         int32_t n_in = 0;
         int32_t n_out = 0;
         int32_t rank = 0;
         core::LoraDType a_type = core::LoraDType::F32;
         core::LoraDType b_type = core::LoraDType::F32;
+        float base_scale = 0.0f;
         float scale = 0.0f;
         std::size_t a_offset = 0;
         std::size_t b_offset = 0;
@@ -275,6 +304,19 @@ private:
         uint8_t* moe = nullptr;
         bool ready = false;
     };
+
+    void rebuild_active_state() noexcept;
+
+    cudaError_t apply_moe_typed(int layer,
+                                core::LoraTarget target,
+                                RoutedRows rows,
+                                const void* x,
+                                core::LoraDType x_type,
+                                int n_in,
+                                void* y,
+                                core::LoraDType y_type,
+                                int n_out,
+                                cudaStream_t stream) const noexcept;
 
     cudaError_t apply_typed(int32_t layer,
                             core::LoraTarget target,
@@ -299,11 +341,18 @@ private:
     std::size_t moe_bytes_ = 0, prompt_offset_ = 0;
     bool active_ = false;
     bool any_gdn_ab_ = false;
+    bool any_moe_exps_ = false;
     int32_t model_layers_ = 0;
     int32_t max_rank_ = 0;
     std::size_t active_adapters_ = 0;
+    std::size_t active_pairs_ = 0;
     uint64_t digest_ = 0;
     uint64_t head_mask_ = 0;
+    std::vector<std::string> adapter_names_;
+    std::vector<float> default_scales_;
+    std::vector<float> active_scales_;
+    std::vector<uint64_t> adapter_digests_;
+    std::vector<uint8_t> adapter_staged_;
     std::vector<uint64_t> layer_masks_;
     std::vector<SlotRange> slot_ranges_;
     std::vector<PairEntry> entries_;

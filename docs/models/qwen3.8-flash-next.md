@@ -75,6 +75,8 @@ How to read it:
 | `--max-context N` | Smaller window, less memory |
 | `--offload ram` or `nvme` | Where the weights beyond VRAM live |
 | `--specdec dflash2` or `off` | Use a DFlash-2 drafter when the profile names one |
+| `--adaptive-draft` | Experimental. Let DFlash-2 vary the number of guesses on one GPU |
+| `--corpus-draft` | Experimental. Reuse guesses from recent replies in a single-user process |
 | `--parallel N` | Serve N chats at once, see below |
 | `--gpu 0,1,2 --split mixed` | A pair and a single card serve separate chats. The pair shares output projections only. Each engine loads its own model copy. |
 | `--kv-archive-gb N` | Set a parked-chat budget per engine, with KV pages in locked RAM. |
@@ -83,7 +85,11 @@ How to read it:
 | `--looped-adapter FILE.safetensors` | Load the [Looped checkpoint](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) |
 | `python configs/prepare.py flash --kv-type q4` | Write the KV format into the profile |
 
+Both options are off by default. Pass them to `configs/prepare.py` with a matching DFlash-2 pack. See [how drafting works and when to leave it off](../RESEARCH.md#adaptive-drafting).
+
 Mixed replicas, the RAM archive and the on-demand picture reader use the shared CUDA runner. We have not measured these options with Flash-Next weights.
+
+Flash-Next keeps its usual prompt kernels by default. On one RTX 30 card without an active LoRA adapter, `TUNDRA_W4A8_PREFILL=1` lets you try [integer expert tiles](../RESEARCH.md#ampere-kernel-and-quantization-stack). It does not change how experts move from RAM.
 
 ## Capabilities
 

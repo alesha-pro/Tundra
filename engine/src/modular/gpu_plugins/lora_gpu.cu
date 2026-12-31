@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 
@@ -36,8 +37,8 @@ __device__ __forceinline__ int moe_slice(RoutedRows p, int i, int count, const i
 template<class W>
 struct alignas(2 * sizeof(W)) WeightPair { W x, y; };
 
-template<class W>
-__global__ void moe_a(RoutedRows p, const int32_t* map, int count, const W* a, const float* x,
+template<class W, class ActT>
+__global__ void moe_a(RoutedRows p, const int32_t* map, int count, const W* a, const ActT* x,
                       int width, int rank, bool down, float* tmp) {
     __shared__ float sums[4];
     const int tid = threadIdx.x;
@@ -47,29 +48,31 @@ __global__ void moe_a(RoutedRows p, const int32_t* map, int count, const W* a, c
         const int e = moe_slice(p, i, count, map);
         if (e < 0) continue;
         const int t = down ? i : (p.tok ? p.tok[i] : i / p.top_k);
-        const float* v = x + static_cast<std::size_t>(t) * width;
+        const ActT* v = x + static_cast<std::size_t>(t) * width;
         const W* w = a + (static_cast<std::size_t>(e) * rank + blockIdx.x) * width;
         float sum = 0;
-        if ((width & 1) == 0 && !(reinterpret_cast<uintptr_t>(v) & 7)) {
+        if ((width & 1) == 0 &&
+            !(reinterpret_cast<uintptr_t>(v) & (2 * sizeof(ActT) - 1)) &&
+            !(reinterpret_cast<uintptr_t>(w) & (2 * sizeof(W) - 1))) {
             for (int j = tid; j < width / 2; j += 128) {
-                const float2 vx = reinterpret_cast<const float2*>(v)[j];
+                const auto vx = reinterpret_cast<const WeightPair<ActT>*>(v)[j];
                 const auto aw = reinterpret_cast<const WeightPair<W>*>(w)[j];
-                sum = fmaf(vx.x, to_f32(aw.x), sum);
-                sum = fmaf(vx.y, to_f32(aw.y), sum);
+                sum = fmaf(to_f32(vx.x), to_f32(aw.x), sum);
+                sum = fmaf(to_f32(vx.y), to_f32(aw.y), sum);
             }
         } else {
-            for (int j = tid; j < width; j += 128) sum = fmaf(v[j], to_f32(w[j]), sum);
+            for (int j = tid; j < width; j += 128) sum = fmaf(to_f32(v[j]), to_f32(w[j]), sum);
         }
         for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
         if (!(tid & 31)) sums[tid >> 5] = sum;
         __syncthreads();
-        if (!tid) tmp[i * rank + blockIdx.x] = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+        if (!tid) tmp[static_cast<std::size_t>(i) * rank + blockIdx.x] = (sums[0] + sums[1]) + (sums[2] + sums[3]);
         __syncthreads();
     }
 }
 
-template<class W>
-__global__ void moe_b(RoutedRows p, const int32_t* map, int count, const W* b, float* y,
+template<class W, class OutT>
+__global__ void moe_b(RoutedRows p, const int32_t* map, int count, const W* b, OutT* y,
                       int width, int rank, bool down, const float* tmp, float scale) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= width) return;
@@ -80,10 +83,13 @@ __global__ void moe_b(RoutedRows p, const int32_t* map, int count, const W* b, f
         if (e < 0) continue;
         const W* w = b + static_cast<std::size_t>(e) * rank * width + o;
         float sum = 0;
-        for (int k = 0; k < rank; ++k) sum = fmaf(to_f32(w[k * width]), tmp[i * rank + k], sum);
+        for (int k = 0; k < rank; ++k) {
+            sum = fmaf(to_f32(w[static_cast<std::size_t>(k) * width]),
+                       tmp[static_cast<std::size_t>(i) * rank + k], sum);
+        }
         const int dst = down && p.dst ? p.dst[i] : i;
-        float& out = y[static_cast<std::size_t>(dst) * width + o];
-        out = fmaf(scale, sum, out);
+        OutT* out = y + static_cast<std::size_t>(dst) * width + o;
+        store_from_f32(out, fmaf(scale, sum, to_f32(*out)));
     }
 }
 
@@ -301,11 +307,18 @@ void LoraBankGPU::clear() noexcept {
     moe_bytes_ = prompt_offset_ = 0;
     active_ = false;
     any_gdn_ab_ = false;
+    any_moe_exps_ = false;
     model_layers_ = 0;
     max_rank_ = 0;
     active_adapters_ = 0;
+    active_pairs_ = 0;
     digest_ = 0;
     head_mask_ = 0;
+    adapter_names_.clear();
+    default_scales_.clear();
+    active_scales_.clear();
+    adapter_digests_.clear();
+    adapter_staged_.clear();
     layer_masks_.clear();
     slot_ranges_.clear();
     entries_.clear();
@@ -314,10 +327,104 @@ void LoraBankGPU::clear() noexcept {
     num_devices_ = 0;
 }
 
+std::string LoraBankGPU::info_lora_adapters() const {
+    std::string out;
+    for (std::size_t i = 0; i < adapter_names_.size(); ++i) {
+        if (i > 0u) out.push_back(',');
+        out += core::lora_url_encode_token(adapter_names_[i]);
+        out.push_back(':');
+        char buf[64];
+        const float sc = (i < default_scales_.size()) ? default_scales_[i] : 1.0f;
+        std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(sc));
+        out += buf;
+    }
+    return out;
+}
+
+void LoraBankGPU::rebuild_active_state() noexcept {
+    active_ = false;
+    any_gdn_ab_ = false;
+    any_moe_exps_ = false;
+    active_adapters_ = 0;
+    active_pairs_ = 0;
+    digest_ = 0;
+    head_mask_ = 0;
+    std::fill(layer_masks_.begin(), layer_masks_.end(), 0ULL);
+
+    std::vector<uint8_t> ad_has_active(adapter_names_.size(), 0u);
+    for (PairEntry& entry : entries_) {
+        const std::size_t ai = static_cast<std::size_t>(entry.adapter_index);
+        const float user_scale = (ai < active_scales_.size()) ? active_scales_[ai] : 0.0f;
+        entry.scale = entry.base_scale * user_scale;
+        if (entry.scale == 0.0f) continue;
+
+        ++active_pairs_;
+        if (ai < ad_has_active.size()) ad_has_active[ai] = 1u;
+        const uint64_t bit = uint64_t{1} << static_cast<uint32_t>(entry.target);
+        if (entry.layer < 0) {
+            head_mask_ |= bit;
+        } else if (static_cast<std::size_t>(entry.layer) < layer_masks_.size()) {
+            layer_masks_[static_cast<std::size_t>(entry.layer)] |= bit;
+            if (entry.target == core::LoraTarget::GdnSsmAlpha ||
+                entry.target == core::LoraTarget::GdnSsmBeta) {
+                any_gdn_ab_ = true;
+            }
+            if (core::is_lora_expert(entry.target)) {
+                any_moe_exps_ = true;
+            }
+        }
+    }
+
+    uint64_t combined_digest = 14695981039346656037ULL;
+    for (std::size_t ai = 0; ai < adapter_names_.size(); ++ai) {
+        if (!ad_has_active[ai]) continue;
+        ++active_adapters_;
+        uint32_t scale_bits = 0;
+        const float sc = active_scales_[ai];
+        std::memcpy(&scale_bits, &sc, sizeof(scale_bits));
+        const uint64_t ad_mix = adapter_digests_[ai] ^ (static_cast<uint64_t>(scale_bits) * 0x9e3779b97f4a7c15ULL);
+        combined_digest ^= ad_mix + 0x9e3779b97f4a7c15ULL + (combined_digest << 6) + (combined_digest >> 2);
+    }
+
+    if (active_pairs_ > 0u) {
+        active_ = true;
+        digest_ = combined_digest;
+    }
+}
+
+bool LoraBankGPU::validate_adapter_scales(const std::vector<float>& scales, std::string& err) const {
+    if (scales.size() != adapter_names_.size()) {
+        err = "LoraBankGPU::set_adapter_scales: scale count mismatch";
+        return false;
+    }
+    for (std::size_t i = 0; i < scales.size(); ++i) {
+        if (!std::isfinite(scales[i])) {
+            err = "LoraBankGPU::set_adapter_scales: non-finite scale";
+            return false;
+        }
+    }
+    for (const PairEntry& entry : entries_) {
+        const std::size_t ai = static_cast<std::size_t>(entry.adapter_index);
+        if (ai < scales.size() && !std::isfinite(entry.base_scale * scales[ai])) {
+            err = "LoraBankGPU::set_adapter_scales: non-finite effective scale";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool LoraBankGPU::set_adapter_scales(const std::vector<float>& scales, std::string& err) {
+    if (!validate_adapter_scales(scales, err)) return false;
+    active_scales_ = scales;
+    rebuild_active_state();
+    return true;
+}
+
 bool LoraBankGPU::init(const std::vector<core::LoraAdapterData>& adapters,
                        int32_t model_layers,
                        std::string& err,
-                       int prompt_top_k) {
+                       int prompt_top_k,
+                       bool keep_zero_scale_adapters) {
     clear();
     if (model_layers <= 0) {
         err = "LoraBankGPU::init: invalid model_layers";
@@ -332,23 +439,35 @@ bool LoraBankGPU::init(const std::vector<core::LoraAdapterData>& adapters,
         return true;
     }
 
+    adapter_names_.reserve(adapters.size());
+    default_scales_.reserve(adapters.size());
+    active_scales_.reserve(adapters.size());
+    adapter_digests_.reserve(adapters.size());
+    adapter_staged_.assign(adapters.size(), 0u);
+
     struct StagedPair {
+        int32_t adapter_index = 0;
         const core::LoraPairData* pair = nullptr;
+        float base_scale = 0.0f;
         float eff_scale = 0.0f;
         std::vector<int32_t> slices;
     };
     std::vector<std::vector<StagedPair>> per_slot(total_slots);
     std::size_t slab_bytes = 0;
-    uint64_t combined_digest = 14695981039346656037ULL;
 
-    for (const core::LoraAdapterData& adapter : adapters) {
+    for (std::size_t ai = 0; ai < adapters.size(); ++ai) {
+        const core::LoraAdapterData& adapter = adapters[ai];
         if (!std::isfinite(adapter.user_scale) || !std::isfinite(adapter.alpha)) {
             err = adapter.path + ": non-finite LoRA adapter scalar";
             clear();
             return false;
         }
-        if (adapter.user_scale == 0.0f) continue;
-        bool adapter_has_effective_pair = false;
+        adapter_names_.push_back(core::lora_canonical_adapter_name(adapter.path));
+        default_scales_.push_back(adapter.user_scale);
+        active_scales_.push_back(adapter.user_scale);
+        adapter_digests_.push_back(adapter.digest);
+
+        if (!keep_zero_scale_adapters && adapter.user_scale == 0.0f) continue;
         for (const core::LoraPairData& pair : adapter.pairs) {
             const uint32_t target_u = static_cast<uint32_t>(pair.target);
             if (pair.layer < -1 || pair.layer >= model_layers || target_u >= core::kLoraTargetCount) {
@@ -387,13 +506,15 @@ bool LoraBankGPU::init(const std::vector<core::LoraAdapterData>& adapters,
                 clear();
                 return false;
             }
-            const float eff_scale = adapter.pair_effective_scale(pair);
-            if (!std::isfinite(eff_scale)) {
+            const float base_scale = adapter.pair_base_scale(pair);
+            const float eff_scale = base_scale * adapter.user_scale;
+            if (!std::isfinite(base_scale) || !std::isfinite(eff_scale)) {
                 err = adapter.path + ": non-finite effective LoRA scale on '" + pair.base_name + "'";
                 clear();
                 return false;
             }
-            if (eff_scale == 0.0f) continue;
+            if (base_scale == 0.0f) continue;
+            if (!keep_zero_scale_adapters && eff_scale == 0.0f) continue;
             // Filter out pairs where A or B is identically zero before populating layer/head masks,
             // so a zero-delta adapter never alters fused kernel selection or floating-point reduction order.
             auto slices = core::lora_active_slices(pair);
@@ -407,25 +528,19 @@ bool LoraBankGPU::init(const std::vector<core::LoraAdapterData>& adapters,
                     clear();
                     return false;
                 }
-                moe_rows_ = kMoePromptChunk * (std::max)(1, prompt_top_k);
+                moe_rows_ = (prompt_top_k > 0) ? (kMoePromptChunk * prompt_top_k) : 256;
             }
             slab_bytes += align16(want_a_bytes * slices.size()) + align16(want_b_bytes * slices.size());
             if (slices.size() < count) slab_bytes += align16(count * sizeof(int32_t));
-            per_slot[slot_index(pair.layer, pair.target)].push_back({&pair, eff_scale, std::move(slices)});
+            per_slot[slot_index(pair.layer, pair.target)].push_back(
+                {static_cast<int32_t>(ai), &pair, base_scale, eff_scale, std::move(slices)});
             max_rank_ = (std::max)(max_rank_, pair.rank);
-            adapter_has_effective_pair = true;
-        }
-        if (adapter_has_effective_pair) {
-            ++active_adapters_;
-            uint32_t scale_bits = 0;
-            std::memcpy(&scale_bits, &adapter.user_scale, sizeof(scale_bits));
-            const uint64_t ad_mix = adapter.digest ^ (static_cast<uint64_t>(scale_bits) * 0x9e3779b97f4a7c15ULL);
-            combined_digest ^= ad_mix + 0x9e3779b97f4a7c15ULL + (combined_digest << 6) + (combined_digest >> 2);
+            adapter_staged_[ai] = 1u;
         }
     }
 
     if (max_rank_ <= 0 || slab_bytes == 0u) {
-        // Every adapter had scale == 0 (pure no-op with zero VRAM overhead).
+        // Every adapter had scale == 0 (or zero weights): pure no-op with zero VRAM overhead.
         return true;
     }
 
@@ -445,6 +560,9 @@ bool LoraBankGPU::init(const std::vector<core::LoraAdapterData>& adapters,
             const auto b_off = align16(a_off + sa * sp.slices.size());
             cursor = align16(b_off + sb * sp.slices.size());
             PairEntry entry;
+            entry.layer = p.layer;
+            entry.target = p.target;
+            entry.adapter_index = sp.adapter_index;
             entry.n_experts = p.n_experts;
             if (sp.slices.size() < count) {
                 entry.map_offset = cursor;
@@ -477,20 +595,11 @@ bool LoraBankGPU::init(const std::vector<core::LoraAdapterData>& adapters,
             entry.rank = p.rank;
             entry.a_type = p.a_type;
             entry.b_type = p.b_type;
+            entry.base_scale = sp.base_scale;
             entry.scale = sp.eff_scale;
             entry.a_offset = a_off;
             entry.b_offset = b_off;
             entries_.push_back(entry);
-
-            const uint64_t bit = uint64_t{1} << static_cast<uint32_t>(p.target);
-            if (p.layer < 0) {
-                head_mask_ |= bit;
-            } else {
-                layer_masks_[static_cast<std::size_t>(p.layer)] |= bit;
-                if (p.target == core::LoraTarget::GdnSsmAlpha || p.target == core::LoraTarget::GdnSsmBeta) {
-                    any_gdn_ab_ = true;
-                }
-            }
         }
     }
 
@@ -504,8 +613,7 @@ bool LoraBankGPU::init(const std::vector<core::LoraAdapterData>& adapters,
                 moe_rows_ * (3ull * moe_ff_ * sizeof(float) + (moe_ff_ / 32ull) * 36);
         }
     }
-    active_ = true;
-    digest_ = combined_digest;
+    rebuild_active_state();
     if (!replicate_to_current_device(err)) {
         clear();
         return false;
@@ -514,7 +622,7 @@ bool LoraBankGPU::init(const std::vector<core::LoraAdapterData>& adapters,
 }
 
 bool LoraBankGPU::replicate_to_current_device(std::string& err) {
-    if (!active_) return true;
+    if (host_slab_.empty()) return true;
     int dev = -1;
     cudaError_t ce = cudaGetDevice(&dev);
     if (ce != cudaSuccess || dev < 0 || dev >= kLoraMaxDevices) {
@@ -574,8 +682,16 @@ cudaError_t routed_activation(const float* gate, const float* up, float* act, vo
     return cudaGetLastError();
 }
 
-cudaError_t LoraBankGPU::apply_moe(int layer, core::LoraTarget target, RoutedRows rows,
-                                   const float* x, int n_in, float* y, int n_out, cudaStream_t stream) const noexcept {
+cudaError_t LoraBankGPU::apply_moe_typed(int layer,
+                                         core::LoraTarget target,
+                                         RoutedRows rows,
+                                         const void* x,
+                                         core::LoraDType x_type,
+                                         int n_in,
+                                         void* y,
+                                         core::LoraDType y_type,
+                                         int n_out,
+                                         cudaStream_t stream) const noexcept {
     if (!core::is_lora_expert(target)) return cudaErrorInvalidValue;
     if (!has(layer, target) || !rows.rows) return cudaSuccess;
     if (!x || !y || !rows.ids || rows.rows < 0 || rows.rows > moe_rows_ || rows.top_k <= 0 ||
@@ -589,33 +705,77 @@ cudaError_t LoraBankGPU::apply_moe(int layer, core::LoraTarget target, RoutedRow
     const bool down = target == core::LoraTarget::MoeDownExps;
     for (uint32_t idx = 0; idx < range.count; ++idx) {
         const auto& pe = entries_[range.begin + idx];
+        if (pe.scale == 0.0f) continue;
         if (pe.n_in != n_in || pe.n_out != n_out) return cudaErrorInvalidValue;
         const auto* map = pe.map_offset ? reinterpret_cast<const int32_t*>(img.slab + pe.map_offset) : nullptr;
         const unsigned ny = (std::min)(rows.rows, 256);
-        const auto launch_a = [&](auto weight) {
+        const auto launch_a = [&](auto weight, auto act) {
             using W = decltype(weight);
-            moe_a<<<dim3(pe.rank, ny), 128, 0, stream>>>(rows, map, pe.n_experts,
-                reinterpret_cast<const W*>(img.slab + pe.a_offset), x, n_in, pe.rank, down, tmp);
+            using A = decltype(act);
+            moe_a<W, A><<<dim3(pe.rank, ny), 128, 0, stream>>>(rows, map, pe.n_experts,
+                reinterpret_cast<const W*>(img.slab + pe.a_offset),
+                reinterpret_cast<const A*>(x), n_in, pe.rank, down, tmp);
         };
-        const auto launch_b = [&](auto weight) {
+        const auto launch_b = [&](auto weight, auto out) {
             using W = decltype(weight);
-            moe_b<<<dim3((n_out + 63) / 64, ny), 64, 0, stream>>>(rows, map, pe.n_experts,
-                reinterpret_cast<const W*>(img.slab + pe.b_offset), y, n_out, pe.rank, down, tmp, pe.scale);
+            using O = decltype(out);
+            moe_b<W, O><<<dim3((n_out + 63) / 64, ny), 64, 0, stream>>>(rows, map, pe.n_experts,
+                reinterpret_cast<const W*>(img.slab + pe.b_offset),
+                reinterpret_cast<O*>(y), n_out, pe.rank, down, tmp, pe.scale);
         };
-        switch (pe.a_type) {
-            case core::LoraDType::F32: launch_a(float{}); break;
-            case core::LoraDType::F16: launch_a(__half{}); break;
-            case core::LoraDType::BF16: launch_a(__nv_bfloat16{}); break;
+        if (x_type == core::LoraDType::F32) {
+            switch (pe.a_type) {
+                case core::LoraDType::F32: launch_a(float{}, float{}); break;
+                case core::LoraDType::F16: launch_a(__half{}, float{}); break;
+                case core::LoraDType::BF16: launch_a(__nv_bfloat16{}, float{}); break;
+            }
+        } else if (x_type == core::LoraDType::BF16) {
+            switch (pe.a_type) {
+                case core::LoraDType::F32: launch_a(float{}, __nv_bfloat16{}); break;
+                case core::LoraDType::F16: launch_a(__half{}, __nv_bfloat16{}); break;
+                case core::LoraDType::BF16: launch_a(__nv_bfloat16{}, __nv_bfloat16{}); break;
+            }
+        } else {
+            return cudaErrorInvalidValue;
         }
         if (const auto ce = cudaGetLastError(); ce != cudaSuccess) return ce;
-        switch (pe.b_type) {
-            case core::LoraDType::F32: launch_b(float{}); break;
-            case core::LoraDType::F16: launch_b(__half{}); break;
-            case core::LoraDType::BF16: launch_b(__nv_bfloat16{}); break;
+        if (y_type == core::LoraDType::F32) {
+            switch (pe.b_type) {
+                case core::LoraDType::F32: launch_b(float{}, float{}); break;
+                case core::LoraDType::F16: launch_b(__half{}, float{}); break;
+                case core::LoraDType::BF16: launch_b(__nv_bfloat16{}, float{}); break;
+            }
+        } else if (y_type == core::LoraDType::BF16) {
+            switch (pe.b_type) {
+                case core::LoraDType::F32: launch_b(float{}, __nv_bfloat16{}); break;
+                case core::LoraDType::F16: launch_b(__half{}, __nv_bfloat16{}); break;
+                case core::LoraDType::BF16: launch_b(__nv_bfloat16{}, __nv_bfloat16{}); break;
+            }
+        } else {
+            return cudaErrorInvalidValue;
         }
         if (const auto ce = cudaGetLastError(); ce != cudaSuccess) return ce;
     }
     return cudaSuccess;
+}
+
+cudaError_t LoraBankGPU::apply_moe(int layer, core::LoraTarget target, RoutedRows rows,
+                                   const float* x, int n_in, float* y, int n_out, cudaStream_t stream) const noexcept {
+    return apply_moe_typed(layer, target, rows, x, core::LoraDType::F32, n_in, y, core::LoraDType::F32, n_out, stream);
+}
+
+cudaError_t LoraBankGPU::apply_moe_bf16_to_bf16(int layer, core::LoraTarget target, RoutedRows rows,
+                                                const void* x_bf16, int n_in, void* y_bf16, int n_out,
+                                                cudaStream_t stream) const noexcept {
+    return apply_moe_typed(layer, target, rows, x_bf16, core::LoraDType::BF16, n_in,
+                           y_bf16, core::LoraDType::BF16, n_out, stream);
+}
+
+cudaError_t LoraBankGPU::apply_moe_bf16_to_f32(int layer, core::LoraTarget target, RoutedRows rows,
+                                               const void* x_bf16, int n_in, float* y_f32, int n_out,
+                                               cudaStream_t stream) const noexcept {
+    return apply_moe_typed(layer, target, rows, x_bf16, core::LoraDType::BF16, n_in,
+                           y_f32, core::LoraDType::F32, n_out, stream);
 }
 
 cudaError_t LoraBankGPU::prepare_prompt(PromptExpertScratch& out, const int32_t* ids, const int32_t* slot,
@@ -683,6 +843,7 @@ cudaError_t LoraBankGPU::apply_typed(int32_t layer,
 
     for (uint32_t idx = 0; idx < range.count; ++idx) {
         const PairEntry& pe = entries_[range.begin + idx];
+        if (pe.scale == 0.0f) continue;
         if (x_ld < pe.n_in || y_ld < pe.n_out) return cudaErrorInvalidValue;
         const void* a_ptr = img.slab + pe.a_offset;
         const void* b_ptr = img.slab + pe.b_offset;

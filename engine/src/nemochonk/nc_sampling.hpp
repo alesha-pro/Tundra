@@ -93,7 +93,9 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
     }
     if (cands.empty()) { set_greedy(); return; }
 
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    });
     if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
 
     double sum = 0.0;

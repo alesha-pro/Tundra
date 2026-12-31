@@ -1,0 +1,182 @@
+name: Tundra Nightly
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      geometry:
+        description: Build geometry (both, q4_lite, or flash_next)
+        type: choice
+        default: both
+        options:
+          - both
+          - q4_lite
+          - flash_next
+      publish:
+        description: Update the rolling nightly GitHub pre-release (requires geometry=both)
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: tundra-nightly-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CUDA_VISIBLE_DEVICES: ""
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      full_pair: ${{ steps.plan.outputs.full_pair }}
+    steps:
+      - name: Compute nightly build matrix and version
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REQ_GEOMETRY: ${{ inputs.geometry }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+
+          event = os.environ.get("EVENT_NAME", "")
+          req = "both" if event == "schedule" else (os.environ.get("REQ_GEOMETRY") or "both")
+          all_legs = [
+              {
+                  "geometry": "q4_lite",
+                  "flags": "",
+                  "out": "dist-q4_lite",
+                  "artifact": "tundra-nightly-linux-x86_64-cuda12.8-q4_lite",
+              },
+              {
+                  "geometry": "flash_next",
+                  "flags": "-DAMPERE_LOOPED_FLASH_NEXT=ON",
+                  "out": "dist-flash_next",
+                  "artifact": "tundra-nightly-linux-x86_64-cuda12.8-flash_next",
+              },
+          ]
+          legs = all_legs if req == "both" else [leg for leg in all_legs if leg["geometry"] == req]
+          if not legs:
+              raise SystemExit(f"unknown geometry: {req}")
+          version = "0.3.0." + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+          full_pair = "true" if len(legs) == 2 else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"matrix={json.dumps(legs, separators=(',', ':'))}\n")
+              fh.write(f"full_pair={full_pair}\n")
+          PY
+  linux:
+    needs: plan
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      CUDAToolkit_ROOT: /usr/local/cuda-12.8
+      OPENBLAS_NUM_THREADS: "1"
+      NIGHTLY_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git ninja-build python3-pip build-essential
+          python3 -m pip install cmake==3.31.10 tokenizers==0.23.3
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Build sm_86 nightly
+        working-directory: engine
+        run: |
+          cmake --preset ampere-first -DSTRATA_GEOMETRY=${{ matrix.geometry }} ${{ matrix.flags }} \
+            -DSTRATA_GLIMMER_SM86=ON -DSTRATA_NANO_SM86=ON
+          cmake --build build/ampere-first --target SpillGate ampere-products -j 3
+          python3 ../downstream/ci/check_products.py build/ampere-first
+      - name: Package nightly archive and check Ubuntu 22.04 ABI
+        run: |
+          python3 downstream/ci/package.py engine/build/ampere-first \
+            --version "$NIGHTLY_VERSION" --channel nightly --arch 86 --out "${{ matrix.out }}"
+          python3 tools/packaging/release/scan_tar_abi.py "${{ matrix.out }}"/*.tar.gz --ceiling 2.34
+          python3 downstream/ci/package.py --scan "${{ matrix.out }}"/*.tar.gz
+          (cd "${{ matrix.out }}" && sha256sum -c SHA256SUMS)
+          mkdir smoke
+          tar xzf "${{ matrix.out }}"/*.tar.gz -C smoke
+          ver_out="$(smoke/bin/tundra --version)"
+          echo "$ver_out"
+          printf "%s\n" "$ver_out" | grep -Fq "$NIGHTLY_VERSION"
+          grep -Eq "^tokenizers==" smoke/requirements.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.out }}/
+          if-no-files-found: error
+  docker-smoke:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: nightly-artifacts
+      - name: Smoke test Linux CUDA archives in a clean container
+        run: |
+          found=0
+          for archive in nightly-artifacts/*/*.tar.gz; do
+            [ -f "$archive" ] || continue
+            found=1
+            downstream/ci/docker_smoke_linux.sh "$archive"
+          done
+          test "$found" -eq 1
+  publish:
+    needs:
+      - plan
+      - linux
+      - docker-smoke
+    if: (github.event_name == 'schedule' || inputs.publish == true) && needs.plan.outputs.full_pair == 'true'
+    concurrency:
+      group: tundra-nightly-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      NIGHTLY_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: nightly-artifacts
+      - name: Prepare and verify complete nightly geometry pair
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for geom in q4_lite flash_next; do
+            dir="nightly-artifacts/tundra-nightly-linux-x86_64-cuda12.8-${geom}"
+            test -d "$dir"
+            test -f "$dir/SHA256SUMS"
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+            set -- "$dir"/*.tar.gz
+            test "$#" -eq 1
+            test -f "$1"
+            dest="release-assets/tundra-${NIGHTLY_VERSION}-${geom}-linux-x86_64-cuda12.8.tar.gz"
+            cp "$1" "$dest"
+          done
+          (cd release-assets && sha256sum *.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Publish rolling nightly pre-release with backup and rollback
+        run: downstream/ci/publish_nightly.sh

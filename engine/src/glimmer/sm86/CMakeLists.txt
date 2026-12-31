@@ -8,13 +8,14 @@ add_library(glimmer86 STATIC
   glimmer/kernels/attn_sm86.cu glimmer/kernels/norm_quant_sm86.cu glimmer/kernels/gguf.cu
   glimmer/prefill/attention.cu glimmer/prefill/linear.cu glimmer/prefill/transport.cu
   glimmer/target/target_engine.cu glimmer/draft/dflash_engine.cu glimmer/draft/spec_commit.cu
-  glimmer/selector/selector_sm86.cu glimmer/tp/tp_collectives.cu)
+  glimmer/selector/selector_sm86.cu glimmer/tp/tp_collectives.cu
+  glimmer/kernels/attn_paged.cu glimmer/prefill/fast_prefill.cu glimmer/tp/tp_gathered.cu)
 target_include_directories(glimmer86 PUBLIC . third_party ../../../include)
 target_compile_definitions(glimmer86 PUBLIC GLIMMER_GGUF)
 target_compile_features(glimmer86 PUBLIC cxx_std_20 cuda_std_17)
 target_compile_options(glimmer86 PUBLIC "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-Xcompiler=-fopenmp>")
 target_link_libraries(glimmer86 PUBLIC OpenMP::OpenMP_CXX OpenSSL::Crypto)
-add_library(glimmer86_session STATIC runner/glimmer_runner.cu)
+add_library(glimmer86_session STATIC runner/glimmer_runner.cu runner/multi_slot.cu)
 target_link_libraries(glimmer86_session PUBLIC glimmer86 CUDA::cudart)
 add_executable(strata-glimmer-sm86 runner/glimmer_main.cpp)
 target_link_libraries(strata-glimmer-sm86 PRIVATE glimmer86_session)
@@ -23,7 +24,7 @@ set_target_properties(glimmer86_probe PROPERTIES OUTPUT_NAME tp_probe)
 add_dependencies(strata-glimmer-sm86 glimmer86_probe)
 set_target_properties(glimmer86 glimmer86_session strata-glimmer-sm86 glimmer86_probe PROPERTIES CUDA_STANDARD 17)
 if(STRATA_BUILD_TESTS)
-  foreach(test requests attention block_b_linear block_c_target block_de)
+  foreach(test requests attention block_b_linear block_c_target block_de m5_glimmer)
     if(test STREQUAL "requests")
       set(ext cpp)
     else()

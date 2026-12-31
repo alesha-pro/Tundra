@@ -879,8 +879,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         const uint64_t key = add_cvec_on
             ? rq.cvec_gate.cache_key(backend.control_digest())
             : (pg.control_on ? backend.control_digest() : 0);
+        const bool prompt_cache_eff = cfg.prompt_cache && backend.supports_prompt_cache();
         if (rq.bank_key!=key) {
-            if (cfg.prompt_cache) park_current(rq);
+            if (prompt_cache_eff) park_current(rq);
             rq.cached_prefix.clear();
             rq.shared_prefix.clear();
             rq.prompt_ckpt_prefix.clear();
@@ -980,7 +981,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // A prompt with pictures (STRATA_INK_PIC_REUSE, default on) takes the same test, plus: the pictures inside the resident prefix must be the same pictures
         // (a SHA-256 of the exact pixels and the pad run's position, ink_pic_reuse.h). The shared (pinned) prefix stays text only.
         int reuse = 0;
-        const bool use_cache = cfg.prompt_cache && pg.cache_prompt;
+        const bool use_cache = prompt_cache_eff && pg.cache_prompt;
         if (use_cache && (pg.images.empty() || pic_reuse)) {
             int full_match = 0;
             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
@@ -1286,7 +1287,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         }
 
         // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
-        if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
+        if (use_dspark && n_active == 1 && (P == 1 || !backend.supports_batched_dspark_sampled()) &&
+            reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
             reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
             reqs[sole_slot].cur_pos + 8 < eff_max_ctx &&
             !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
@@ -1479,9 +1481,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
         }
 
-        // 2b. Opt-in Batched Multi-Slot Greedy Speculative Step (B >= 2 concurrent decoding slots in ONE pass!)
-        if (use_dspark && spec_tree && n_active >= 2 && backend.supports_batched_dspark()) {
+        // 2b. Batched Multi-Slot Speculative Step (greedy AND exact-coupled sampled across ALL active decoding slots!)
+        if (use_dspark && spec_tree && n_active >= 1 &&
+            (backend.supports_batched_dspark() || backend.supports_batched_dspark_sampled())) {
             bool all_bspec_ok = true;
+            bool all_greedy = true;
             std::vector<int> bs_slots; bs_slots.reserve(n_active);
             std::vector<int32_t> bs_anc; bs_anc.reserve(n_active);
             std::vector<int> bs_pos; bs_pos.reserve(n_active);
@@ -1489,17 +1493,18 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             for (int s = 0; s < P; ++s) {
                 auto& rq = reqs[s];
                 if (!rq.active) continue;
-                if (rq.prefill_pos < rq.prompt_len || !rq.s.greedy() || rq.s.penalties() ||
+                if (rq.prefill_pos < rq.prompt_len || rq.s.penalties() ||
                     rq.s.hold_budget > 0 || rq.generated + 2 > rq.max_new || rq.cur_pos + 8 >= eff_max_ctx) {
                     all_bspec_ok = false;
                     break;
                 }
+                if (!rq.s.greedy()) all_greedy = false;
                 bs_slots.push_back(s);
                 bs_anc.push_back(rq.next_tok);
                 bs_pos.push_back(rq.cur_pos);
                 bs_rem.push_back(rq.max_new - rq.generated);
             }
-            if (all_bspec_ok && bs_slots.size() >= 2) {
+            if (all_bspec_ok && all_greedy && (bs_slots.size() >= 2 || (P >= 2 && backend.supports_batched_dspark_sampled())) && backend.supports_batched_dspark()) {
                 const int B = static_cast<int>(bs_slots.size());
                 std::vector<int32_t> bs_emit(static_cast<size_t>(B) * 8, 0);
                 std::vector<int> bs_ne(B, 0), bs_dr(B, 0);
@@ -1543,6 +1548,78 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                             if (fin) finish_req(rq, fin);
                         }
                     }
+                    continue;
+                }
+            } else if (all_bspec_ok && !all_greedy && (bs_slots.size() >= 2 || P >= 2) && backend.supports_batched_dspark_sampled()) {
+                const int B = static_cast<int>(bs_slots.size());
+                int max_kd = 7;
+                for (int b = 0; b < B; ++b) max_kd = std::min(max_kd, std::max(1, bs_rem[b] - 1));
+                int K_ver = 0;
+                std::vector<int32_t> drafts_7;
+                CandRows cand_ms;
+                std::string berr;
+                if (backend.dspark_spec_draft_verify_batched_cand(
+                        B, bs_slots.data(), bs_anc.data(), bs_pos.data(), max_kd, K_ver, drafts_7, cand_ms, berr) && K_ver >= 2) {
+                    const int K_d = K_ver - 1;
+                    std::vector<int> n_acc(B, 0);
+                    std::vector<int> nonfin_slots;
+                    std::vector<int32_t> acc_toks((size_t)B * 8, 0);
+                    for (int b = 0; b < B; ++b) {
+                        auto& rq = reqs[bs_slots[b]];
+                        rq.drafts_offered += K_d;
+                        const int cap = std::min(K_ver, bs_rem[b]);
+                        int kept = 0;
+                        bool done = false;
+                        bool nonfin = false;
+                        const char* fin = nullptr;
+                        for (int k = 0; k < cap; ++k) {
+                            const int row = b * K_ver + k;
+                            if (!cand_ms.finite[row]) {
+                                rq.cached_prefix.clear();
+                                rq.prompt_ckpt_prefix.clear();
+                                rq.shared_prefix.clear();
+                                nonfin_slots.push_back(rq.slot);
+                                finish_req(rq, "nonfinite");
+                                nonfin = true;
+                                done = true;
+                                break;
+                            }
+                            const float* cv = cand_ms.val.data() + (size_t)row * InkBackend::kInkCandidates;
+                            const int32_t* ci = cand_ms.idx.data() + (size_t)row * InkBackend::kInkCandidates;
+                            const int32_t tok = sample_candidates(cv, ci, cand_ms.k, rq.s, rq.rng);
+                            acc_toks[(size_t)b * 8 + kept] = tok;
+                            rq.hist.push_back(tok);
+                            rq.gen_ids.push_back(tok);
+                            rq.cached_prefix.push_back(k == 0 ? rq.next_tok : drafts_7[(size_t)b * 7 + (k - 1)]);
+                            ++rq.generated;
+                            ++kept;
+                            if (rq.is_solo) proto("T %d", tok);
+                            else if (rq.is_ext_gen) proto("T %s %d", rq.req_id.c_str(), tok);
+                            else proto("BT %d %d", rq.slot, tok);
+
+                            if (is_stop_tok(tok)) { fin = "stop"; done = true; break; }
+                            if (rq.generated >= rq.max_new || rq.cur_pos + kept + 1 >= eff_max_ctx) { fin = "length"; done = true; break; }
+                            if (cfg.anti_loop && detect_repetition_loop(rq.gen_ids)) { fin = "stop"; done = true; break; }
+                            if (k < K_d && tok == drafts_7[(size_t)b * 7 + k]) {
+                                ++rq.drafts_accepted;
+                                continue;
+                            }
+                            break;
+                        }
+                        n_acc[b] = nonfin ? 0 : std::max(1, kept);
+                        if (!done) {
+                            rq.next_tok = acc_toks[(size_t)b * 8 + (kept - 1)];
+                            rq.cur_pos += kept;
+                        } else if (!nonfin) {
+                            rq.cur_pos += kept;
+                            if (fin) finish_req(rq, fin);
+                        }
+                    }
+                    if (!backend.dspark_spec_commit_batched(B, bs_slots.data(), bs_pos.data(), n_acc.data(), K_ver, acc_toks.data(), 8, berr)) {
+                        proto("ERR fatal GPU error: %s", berr.empty() ? "multi-slot speculative commit failed" : berr.c_str());
+                        return 1;
+                    }
+                    for (int ns : nonfin_slots) backend.reset_slot(ns);
                     continue;
                 }
             }

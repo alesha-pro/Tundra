@@ -114,3 +114,77 @@ def test_build_geometry(tmp_path, text, expected):
     (tmp_path / "CMakeCache.txt").write_text("STRATA_GEOMETRY:STRING=mystery\n")
     with pytest.raises(ValueError):
         package.build_geometry(tmp_path)
+
+
+def test_staged_package_pins_tokenizers_and_linux_cuda12_wrapper(tmp_path, monkeypatch):
+    """Issue #57: packaged requirements.txt pins tokenizers and Linux bin/tundra probes CUDA 12 lib dirs."""
+    monkeypatch.setattr(package, "WIN", False)
+    monkeypatch.setattr(package, "SUFFIX", "")
+    monkeypatch.setattr(package, "PLATFORM", "linux-x86_64")
+    monkeypatch.setattr(package, "subprocess", SimpleNamespace(
+        check_output=package.subprocess.check_output, run=lambda *args, **kwargs: None))
+    build = tmp_path / "build"
+    for path in programs(build):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"runner")
+        path.chmod(0o755)
+    folder = tmp_path / "release"
+    manifest = package.stage(build, folder, package.PRODUCT_VERSION, ["sm_86"])
+    reqs = (folder / "requirements.txt").read_text(encoding="utf-8")
+    assert any(line.strip().startswith("tokenizers==") for line in reqs.splitlines())
+    assert "requirements.txt" in {f["path"] for f in manifest["files"]}
+    wrapper = (folder / "bin/tundra").read_text(encoding="utf-8")
+    assert wrapper.startswith("#!/bin/sh\n")
+    assert "LD_LIBRARY_PATH" in wrapper
+    assert "/usr/local/cuda-12.8/lib64" in wrapper
+    assert "terminal/strata.py" in wrapper
+
+    if os.name != "nt":
+        import subprocess as real_sub
+
+        (folder / "lib").mkdir()
+        probe = tmp_path / "print_ld.py"
+        probe.write_text("import os, sys; print(os.environ.get('LD_LIBRARY_PATH', '<UNSET>'))\n", encoding="utf-8")
+        # Replace final exec target with python3 probe to inspect normalized LD_LIBRARY_PATH in /bin/sh.
+        test_wrap = tmp_path / "test_wrap.sh"
+        test_wrap.write_text(
+            wrapper.replace('"$TUNDRA_HOME/terminal/strata.py"', f'"{probe}"').replace(
+                'TUNDRA_HOME="$(cd "$(dirname "$0")/.." && pwd)"',
+                f'TUNDRA_HOME="{folder}"',
+            ),
+            encoding="utf-8",
+        )
+        test_wrap.chmod(0o755)
+        env = dict(os.environ, LD_LIBRARY_PATH=":/user::/path with space:/user:")
+        got = real_sub.check_output(["/bin/sh", str(test_wrap)], env=env, text=True).strip()
+        assert got.startswith("/user:/path with space:")
+        assert "::" not in got
+        assert not got.startswith(":") and not got.endswith(":")
+        assert str(folder / "lib") in got.split(":")
+
+
+def test_staged_nightly_reports_installed_nightly_version(tmp_path, monkeypatch):
+    """P2-5: staged nightly bin/tundra --version prints the installed nightly version from install-meta.json."""
+    import subprocess as real_sub
+    import sys
+
+    monkeypatch.setattr(package, "WIN", False)
+    monkeypatch.setattr(package, "SUFFIX", "")
+    monkeypatch.setattr(package, "PLATFORM", "linux-x86_64")
+    monkeypatch.setattr(package, "subprocess", SimpleNamespace(
+        check_output=package.subprocess.check_output, run=lambda *args, **kwargs: None))
+    build = tmp_path / "build"
+    for path in programs(build):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"runner")
+        path.chmod(0o755)
+    folder = tmp_path / "nightly-release"
+    package.stage(build, folder, "0.3.0.20261231", ["sm_86"], channel="nightly")
+    done = real_sub.run(
+        [sys.executable, str(folder / "terminal/strata.py"), "--version"],
+        capture_output=True,
+        text=True,
+        cwd=folder,
+        check=True,
+    )
+    assert done.stdout.startswith("tundra 0.3.0.20261231 (nightly; python "), done.stdout

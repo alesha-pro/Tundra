@@ -225,7 +225,16 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     if DRAFT_HEAD_FAIL not in text:
         # #9837: the full usage text pushes this diagnostic out of the startup log tail.
         unknown = re.search(r"^unknown argument: [ \t]*\S[^\r\n]*", text, re.MULTILINE)
-        return ". " + unknown[0].rstrip() if unknown else commit_failure_hint(text)
+        if unknown:
+            return ". " + unknown[0].rstrip()
+        try:
+            from serve.loader_diag import linux_loader_note
+            so_note = linux_loader_note(None, text)
+            if so_note:
+                return so_note
+        except Exception:
+            pass
+        return commit_failure_hint(text)
     said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
             if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
@@ -330,8 +339,12 @@ def start_exit_note(rc: int | None, exe=None) -> str:
         except Exception:                           # noqa: BLE001 - a nicety
             pass
     try:                                            # 0xC0000135: say which DLL (the loader prints nothing)
-        from serve.loader_diag import missing_note
+        from serve.loader_diag import linux_loader_note, missing_note
         note += missing_note(rc, exe)
+        if sys.platform.startswith("linux") and rc == 127:
+            exe_parent = Path(str(exe)).parent if exe else None
+            extra = [exe_parent / "lib"] if exe_parent is not None else []
+            note += linux_loader_note(rc, extra_dirs=extra)
     except Exception:
         pass
     if rc is not None and ((rc < 0 and os.name != "nt" and -rc == int(getattr(signal, "SIGILL", 4))) or

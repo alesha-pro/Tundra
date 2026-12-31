@@ -458,9 +458,28 @@ class ReplicaEngine:
 
     @property
     def info(self) -> dict:
+        from serve.server import engine_dynamic_lora_adapters, format_lora_adapters_info
+
         i = dict(self.engines[0].info)
+        living = [e for e in self.engines if e.alive()]
+        pool = living if living else list(self.engines)
+        lora_keys = ("lora_dynamic_scales", "lora_adapters", "lora_adapters_list", "lora_count")
+        has_lora_meta = any(
+            any(k in (getattr(e, "info", None) or {}) for k in lora_keys) for e in pool
+        ) or any(k in i for k in lora_keys)
+        if has_lora_meta:
+            adapters, all_dyn = engine_dynamic_lora_adapters(self)
+            i["lora_dynamic_scales"] = 1 if (all_dyn and adapters) else 0
+            if all_dyn and adapters:
+                i["lora_count"] = len(adapters)
+                i["lora_adapters_list"] = [dict(a) for a in adapters]
+                i["lora_adapters"] = format_lora_adapters_info(adapters)
+            else:
+                i.pop("lora_adapters", None)
+                i.pop("lora_adapters_list", None)
+                i.pop("lora_count", None)
         i["replicas"] = len(self.engines)
-        i["replicas_alive"] = sum(1 for e in self.engines if e.alive())
+        i["replicas_alive"] = len(living)
         return i
 
     @info.setter
@@ -624,11 +643,21 @@ class ReplicaEngine:
         seconds = max(0, missing) / prefill + queue + 1 / decode
         return seconds, missing, -width, self.routed[k], k
 
-    def route(self, ids) -> int:
+    def route(self, ids, *, lora_sampling=None) -> int:
         """The replica for this prompt (and its running count raised): lowest cost among the living ones."""
+        from serve.server import (
+            LoraCompatibilityError,
+            has_lora_request_constraint,
+            worker_matches_lora_request,
+        )
+
         got = None if self.mixed_widths else self.router.matched(ids)
+        want_lora = has_lora_request_constraint(lora_sampling)
+        no_lora_compat = False
+        n_alive = 0
         with self.lock:
             alive = [k for k, e in enumerate(self.engines) if e.alive()]
+            n_alive = len(alive)
             if self.mixed_widths:
                 if self.closing:
                     return -1
@@ -646,35 +675,44 @@ class ReplicaEngine:
                 got = self.router.matched(ids)
             if not alive:
                 return -1
-            caps = {k: max(1, int(getattr(self.engines[k], "batch", 0) or 0)) for k in alive}
-            pf = [self.prefill_ewma[k] for k in alive]
-            dec = [self.decode_ewma[k] for k in alive]
-            pf_known = all(v is not None for v in pf)
-            dec_known = all(v is not None for v in dec)
-            pf_skew = pf_known and max(pf) > 1.05 * min(pf)
-            dec_skew = dec_known and max(dec) > 1.05 * min(dec)
-            opened = [k for k in alive if self.inflight[k] < caps[k]]
-            # Equal-capacity, equal-speed replicas keep their original routing, including prefix affinity.
-            heterogeneous = len(set(caps.values())) > 1 or pf_skew or dec_skew
-            candidates = opened if (self.mixed_widths or heterogeneous) and opened else alive
-            if self.mixed_widths:
-                k = min(candidates, key=lambda k: self._mixed_score(k, len(ids) - got[k], caps[k]))
-            elif pf_skew:
-                fastest = max(pf)
-                speed = {k: max(0.05, self.prefill_ewma[k] / fastest) for k in alive}
-                cost = {k: (len(ids) - got[k]) / speed[k] + self.load_tokens * self.inflight[k] for k in candidates}
-                k = min(candidates, key=lambda k: (cost[k], self.inflight[k], -speed[k], self.routed[k]))
-            else:
-                cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in candidates}
-                # Decode rate is only an idle tie-breaker, not a proxy for prefill time.
-                if not pf_known and dec_skew and all(self.inflight[k] == 0 for k in alive):
-                    k = min(candidates, key=lambda k: (cost[k], self.inflight[k], -self.decode_ewma[k], self.routed[k]))
+            if want_lora:
+                alive = [k for k in alive if worker_matches_lora_request(self.engines[k], lora_sampling)]
+                if not alive:
+                    no_lora_compat = True
+            if not no_lora_compat:
+                caps = {k: max(1, int(getattr(self.engines[k], "batch", 0) or 0)) for k in alive}
+                pf = [self.prefill_ewma[k] for k in alive]
+                dec = [self.decode_ewma[k] for k in alive]
+                pf_known = all(v is not None for v in pf)
+                dec_known = all(v is not None for v in dec)
+                pf_skew = pf_known and max(pf) > 1.05 * min(pf)
+                dec_skew = dec_known and max(dec) > 1.05 * min(dec)
+                opened = [k for k in alive if self.inflight[k] < caps[k]]
+                # Equal-capacity, equal-speed replicas keep their original routing, including prefix affinity.
+                heterogeneous = len(set(caps.values())) > 1 or pf_skew or dec_skew
+                candidates = opened if (self.mixed_widths or heterogeneous) and opened else alive
+                if self.mixed_widths:
+                    k = min(candidates, key=lambda k: self._mixed_score(k, len(ids) - got[k], caps[k]))
+                elif pf_skew:
+                    fastest = max(pf)
+                    speed = {k: max(0.05, self.prefill_ewma[k] / fastest) for k in alive}
+                    cost = {k: (len(ids) - got[k]) / speed[k] + self.load_tokens * self.inflight[k] for k in candidates}
+                    k = min(candidates, key=lambda k: (cost[k], self.inflight[k], -speed[k], self.routed[k]))
                 else:
-                    k = min(candidates, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
-            self.inflight[k] += 1
-            self.routed[k] += 1
-        if len(alive) < len(self.engines):
+                    cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in candidates}
+                    # Decode rate is only an idle tie-breaker, not a proxy for prefill time.
+                    if not pf_known and dec_skew and all(self.inflight[k] == 0 for k in alive):
+                        k = min(candidates, key=lambda k: (cost[k], self.inflight[k], -self.decode_ewma[k], self.routed[k]))
+                    else:
+                        k = min(candidates, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
+                self.inflight[k] += 1
+                self.routed[k] += 1
+        if n_alive < len(self.engines):
             self.heal()
+        if no_lora_compat:
+            raise LoraCompatibilityError(
+                "lora_scales: no living replica matches the validated dynamic LoRA adapter configuration"
+            )
         return k
 
     def _observe_speed(self, k, figures, prompt_len, first_s, allow_cancel=False):
@@ -755,7 +793,12 @@ class ReplicaEngine:
 
     def _generate(self, ids, max_new, sampling, cancel, embeddings):
         # imported here: serve.server imports this module
-        from serve.server import EngineDied, EngineNonFinite
+        from serve.server import (
+            EngineDied,
+            EngineNonFinite,
+            verify_worker_lora_request,
+            worker_matches_lora_request,
+        )
         from serve.server_parts.base import (
             HOLD_BIND_KEY,
             HOLD_ENGINE_KEY,
@@ -790,7 +833,8 @@ class ReplicaEngine:
                         alive_ok = (cand.alive() and (ok_gen is None or cur_gen == ok_gen)
                                     and (want_gen is None or cur_gen == want_gen))
                         cap_ok = getattr(cand, "can_hold_token", False) is True
-                        if eng_ok and gen_ok and alive_ok and cap_ok:
+                        lora_ok = worker_matches_lora_request(cand, child_sampling)
+                        if eng_ok and gen_ok and alive_ok and cap_ok and lora_ok:
                             pinned_k = ok_k
                             self.inflight[pinned_k] += 1
                             self.routed[pinned_k] += 1
@@ -817,7 +861,7 @@ class ReplicaEngine:
             if sum(1 for eng in self.engines if eng.alive()) < len(self.engines):
                 self.heal()
         else:
-            k = self.route(ids)
+            k = self.route(ids, lora_sampling=child_sampling)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
         e = self.engines[k]
@@ -858,6 +902,7 @@ class ReplicaEngine:
                     if cancel is not None and cancel.is_set():
                         return
                 held = True
+            verify_worker_lora_request(e, child_sampling)
             native_before = e.last
             if embeddings is not None:
                 gen = e.generate(ids, max_new, child_sampling, cancel, embeddings=embeddings)

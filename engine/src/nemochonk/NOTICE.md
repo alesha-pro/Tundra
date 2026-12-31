@@ -35,3 +35,31 @@ The prefill design of `ncx/ncx_expert_bw_big.inc` (one expert-grouped block-scal
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+## QEngine (MIT)
+
+Several Ampere (`sm_86`) Mistral 5 Nano optimizations in `engine/src/nemochonk/sm86/` adapt public ideas and static prior data from QEngine (https://github.com/bpx03/QEngine, commit `f5d940ad`, MIT License):
+- Static 28x512 MoE expert heat prior table in `sm86/nc_moe_heat.hpp` (`src/models/mistral5/moe_heat.h`).
+- Opt-in load-time INT8 g128 quantization of the 32 recurrent GDP layers (`sm86/nc_gdp_i8_sm86.cuh`), sparse column-blocked W2 decode and compacted W4A8 prefill (`sm86/nc_sparse_w2_sm86.cuh`), certified 4-bit LM head screening (`sm86/nc_head_cert_sm86.cuh`), host-RAM KV placement with GPU indexer (`--kv-place ram`), and lockstep TP2 live expert promotion.
+
+    MIT License
+
+    Copyright (c) 2026 Krzysztof Jagus
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.

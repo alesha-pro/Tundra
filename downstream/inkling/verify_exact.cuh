@@ -48,12 +48,13 @@ inline void exact_rows(cudaStream_t st, int T, int groups, const uint8_t* base,
 
 inline bool launch(cudaStream_t st, int T, int groups, const uint8_t* base, const InkExpertDev* ex,
                    const InkLayerMoeInfo& info, const float* x, InkMoeWorkspace& ws, bool packed = false) {
-    if (T < 1 || T > 8 || !info.verify_iq) return false;
+    if (T < 1 || !info.verify_iq) return false;
     // Both paths must use the same limbs, split reductions and down scaling.
     if (info.tc_iq) return launch_fp16(st, T, groups, base, ex, info, x, ws);
+    if (T > 8) return false;
     if (!packed)
         k_ink_quant_q8_1_g32<<<T * (kInkHidden / 256), 256, 0, st>>>(x, ws.xq_g32, T, kInkHidden);
-    if (T == 1) exact_rows<1>(st, T, groups, base, ex, info, x, ws);
+    if (T == 1 && !ws.batch_invar) exact_rows<1>(st, T, groups, base, ex, info, x, ws);
     else exact_rows<2>(st, T, groups, base, ex, info, x, ws);
     return true;
 }

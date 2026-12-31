@@ -30,7 +30,7 @@ void finish(State *s,int k,const int *ptr,bool discard,cudaStream_t stream) {
     advance<<<1,1,0,stream>>>(s,k,ptr,discard);
 }
 Engine::Engine(Config cfg,Workspace buffers,Linear &l):c(cfg),w(buffers),linear(l) {
-    if((c.heads!=8 && c.heads!=16 && c.heads!=32) ||
+    if((!(c.gathered_tp&&c.heads==0) && c.heads!=8 && c.heads!=16 && c.heads!=32) ||
        (c.phase!=0 && c.phase!=128) || c.ffn<256 || c.ffn>19968 || c.ffn%128 ||
        (c.chunk!=256 && c.chunk!=512 && c.chunk!=1024) ||
        !w.z.amax || !w.z.sum || !w.z.a || !w.z.scale)
@@ -96,6 +96,15 @@ __global__ void add_row(B* res,const float* direction,const float* scales,bool b
     }
     emit(x,hidden,out,z);
 }
+void steer_prefill_residual(int m,int layer,const Config& c,B* res,const B* gain,
+                            B* out,Quant z,bool final_layer,cudaStream_t s) {
+    if(c.directions && layer>=c.first && layer<=c.last)
+        project_row<<<m,512,0,s>>>(res,c.directions+size_t(layer-1)*hidden,c.scale,
+                                   gain,out,z,final_layer);
+    if(c.add_directions && ((c.add_layer_mask >> layer) & 1ULL) && c.add_prefill_scale)
+        add_row<<<m,512,0,s>>>(res,c.add_directions+size_t(layer)*hidden,c.add_prefill_scale,
+                               true,gain,out,z,final_layer);
+}
 void Engine::shadow(int m,cudaStream_t s,bool output,bool is_prefill,const draft::TreePlan *tree) {
     begin(w.state,m,c.bucket,s);
     w.z.phase=0;
@@ -117,12 +126,15 @@ void Engine::shadow(int m,cudaStream_t s,bool output,bool is_prefill,const draft
         kv.tree=tree;
         linear.project(Op::qkvg,i,m,hidden,w,s);
         linear.mark("attn");
-        bool tp=c.heads<32;
+        bool tp=(!c.gathered_tp)&&(c.heads<32);
         Quant local{};
         local.amax=w.z.amax;
         Quant z=no_row?none:(tp?local:w.z);
         bool stop=w.split8&&!output&&i==51;
-        if(w.split8)
+        if(c.gathered_tp&&c.heads==0){
+            if(stop)return;
+            linear.gather(m,w,Means{nullptr,0,0,0,true},s);
+        }else if(w.split8)
             attention8({w.keys[i],kv.pos,kv.error,c.heads,c.bucket,kv.global?w.split8:256,kv.global,w.packed&&kv.global,0,tree?w.shadow_keys[i]:nullptr,tree},
                        m,w.q,w.k,w.v,w.gate,stop?nullptr:w.x,reinterpret_cast<Mean*>(w.partial),w.cells,s,
                        [&](const Means& p){return linear.gather(m,w,p,s);});
@@ -137,21 +149,23 @@ void Engine::shadow(int m,cudaStream_t s,bool output,bool is_prefill,const draft
             linear.maximum(Op::o,m,w.z.amax,s);
             quantize(m,c.heads*128,w.x,w.z,s);
         }
-        linear.project(Op::o,i,m,c.heads*128,w,s);
+        linear.project(Op::o,i,m,c.gathered_tp?4096:c.heads*128,w,s);
         normalize(Op::o,a.post_attn,a.pre_ffn,false);
         linear.project(Op::gate_up,i,m,hidden,w,s);
         w.z.phase=c.phase;
-        tp=c.ffn<19968;
-        bool fused=c.fused&&m>=3;
-        if(fused){
-            std::swap(w.x,w.g);
-            if(!no_row)quantize_local(m,c.ffn,w.x,tp?local:w.z,s);
-        }else swiglu(m,c.ffn,w.g,w.up,w.x,no_row?none:(tp?local:w.z),s);
-        if(tp&&!no_row) {
-            linear.maximum(Op::down,m,w.z.amax,s);
-            quantize(m,c.ffn,w.x,w.z,s);
+        tp=(!c.gathered_tp)&&(c.ffn<19968);
+        bool fused=(!c.gathered_tp)&&((c.fused&&m>=3)||(c.fast_swiglu&&m>16));
+        if(!c.gathered_tp){
+            if(fused){
+                std::swap(w.x,w.g);
+                if(!no_row)quantize_local(m,c.ffn,w.x,tp?local:w.z,s);
+            }else swiglu(m,c.ffn,w.g,w.up,w.x,no_row?none:(tp?local:w.z),s);
+            if(tp&&!no_row) {
+                linear.maximum(Op::down,m,w.z.amax,s);
+                quantize(m,c.ffn,w.x,w.z,s);
+            }
         }
-        linear.project(Op::down,i,m,c.ffn,w,s);
+        linear.project(Op::down,i,m,c.gathered_tp?19968:c.ffn,w,s);
         if(fused)std::swap(w.x,w.g);
         w.z.phase=0;
         bool last=i==51;
@@ -180,15 +194,17 @@ void Engine::shadow(int m,cudaStream_t s,bool output,bool is_prefill,const draft
 }
 void Engine::commit_tree(const int *committed_count,const int8_t *path_indices,
                          const int *commit_k,cudaStream_t s) {
-    const int groups=c.heads==32?2:1;
-    if(w.split8) {
-        commit_tree_kv_split8(w.d_keys,w.d_shadow_keys,&w.state->pos,&w.state->error,
-                              committed_count,path_indices,groups,w.packed,s);
-    } else {
-        const KvFormat fmt=w.kv_fmt!=KvFormat::Q4?w.kv_fmt:(w.wide_kv?KvFormat::Int8:KvFormat::Q4);
-        commit_tree_kv_regular(w.d_keys,w.d_values,w.d_shadow_keys,w.d_shadow_values,
-                               &w.state->pos,&w.state->error,committed_count,path_indices,
-                               groups,fmt,s);
+    if(c.heads>0) {
+        const int groups=c.heads==32?2:1;
+        if(w.split8) {
+            commit_tree_kv_split8(w.d_keys,w.d_shadow_keys,&w.state->pos,&w.state->error,
+                                  committed_count,path_indices,groups,w.packed,s);
+        } else {
+            const KvFormat fmt=w.kv_fmt!=KvFormat::Q4?w.kv_fmt:(w.wide_kv?KvFormat::Int8:KvFormat::Q4);
+            commit_tree_kv_regular(w.d_keys,w.d_values,w.d_shadow_keys,w.d_shadow_values,
+                                   &w.state->pos,&w.state->error,committed_count,path_indices,
+                                   groups,fmt,s);
+        }
     }
     finish(w.state,0,commit_k,false,s);
 }

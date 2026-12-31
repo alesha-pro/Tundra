@@ -68,6 +68,9 @@ struct DevBuf {
         REQUIRE(host.size() == count);
         if (count > 0u) {
             cuda_check(cudaMemcpy(ptr, host.data(), count * sizeof(T), cudaMemcpyHostToDevice), "cudaMemcpy H2D");
+            // Default-stream pageable H2D does not order against cudaStreamNonBlocking consumers;
+            // synchronize device before returning so subsequent nonblocking launches see final bytes.
+            cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize after H2D");
         }
     }
     std::vector<T> download() const {
@@ -901,6 +904,174 @@ void test_prior_cuda_error() {
     std::printf("lora_gpu_test --prior-cuda-error: sticky CUDA error propagation passed\n");
 }
 
+// Phase 2C: live per-request set_adapter_scales (1 -> 0 -> weighted), keep_zero_scale_adapters,
+// and BF16 3D MoE apply_moe_bf16_to_bf16 / apply_moe_bf16_to_f32 parity.
+void test_phase2c_dynamic_scales_and_bf16_moe() {
+    LoraAdapterData ad0;
+    ad0.path = "/tmp/alpha.lora.gguf";
+    ad0.alpha = 16.0f;
+    ad0.user_scale = 1.0f;
+    ad0.max_rank = 8;
+    ad0.digest = 0x1111ULL;
+    ad0.pairs.push_back(make_pair(0, LoraTarget::AttnQ, 64, 48, 8, LoraDType::F16, LoraDType::F16, 1001));
+
+    LoraAdapterData ad1;
+    ad1.path = "/tmp/beta.lora.gguf";
+    ad1.alpha = 8.0f;
+    ad1.user_scale = 0.0f;
+    ad1.max_rank = 4;
+    ad1.digest = 0x2222ULL;
+    ad1.pairs.push_back(make_pair(0, LoraTarget::AttnQ, 64, 48, 4, LoraDType::BF16, LoraDType::BF16, 1002));
+
+    LoraBankGPU bank;
+    std::string err;
+    REQUIRE(bank.init({ad0, ad1}, 2, err, 0, /*keep_zero_scale_adapters=*/true));
+    REQUIRE(bank.loaded_adapter_count() == 2u);
+    REQUIRE(bank.default_scales().size() == 2u && bank.default_scales()[0] == 1.0f && bank.default_scales()[1] == 0.0f);
+    REQUIRE(bank.adapter_names().size() == 2u && bank.adapter_names()[0] == "alpha" && bank.adapter_names()[1] == "beta");
+    REQUIRE(bank.info_lora_adapters().find("alpha:") != std::string::npos);
+    REQUIRE(bank.info_lora_adapters().find("beta:") != std::string::npos);
+    REQUIRE(bank.active());
+
+    const int T = 4;
+    const std::vector<float> x = make_vals(T * 64, 0.0625f, 1010);
+    const std::vector<float> y0 = make_vals(T * 48, 0.125f, 1011);
+    DevBuf<float> d_x(x.size()), d_y(y0.size());
+    d_x.upload(x);
+    CudaStream stream;
+
+    // 1. Switch both scales to 0.0 -> inactive, digest==0, bit-exact untouched output!
+    REQUIRE(bank.set_adapter_scales({0.0f, 0.0f}, err));
+    REQUIRE(!bank.active() && bank.digest() == 0ULL && !bank.has(0, LoraTarget::AttnQ));
+    d_y.upload(y0);
+    cuda_check(bank.apply_f32(0, LoraTarget::AttnQ, d_x.ptr, 64, d_y.ptr, 48, T, stream), "dyn zero apply_f32");
+    stream.sync();
+    const auto y_zero = d_y.download();
+    REQUIRE(std::memcmp(y_zero.data(), y0.data(), y0.size() * sizeof(float)) == 0);
+
+    // 2. Switch to (0.5, -0.75) -> matches FP64 host reference for weighted sum of both adapters!
+    REQUIRE(bank.set_adapter_scales({0.5f, -0.75f}, err));
+    REQUIRE(bank.active() && bank.digest() != 0ULL && bank.has(0, LoraTarget::AttnQ));
+    d_y.upload(y0);
+    cuda_check(bank.apply_f32(0, LoraTarget::AttnQ, d_x.ptr, 64, d_y.ptr, 48, T, stream), "dyn active apply_f32");
+    stream.sync();
+    const auto y_dyn = d_y.download();
+    LoraAdapterData ad0_s = ad0; ad0_s.user_scale = 0.5f;
+    LoraAdapterData ad1_s = ad1; ad1_s.user_scale = -0.75f;
+    std::vector<double> x_d(x.begin(), x.end()), y_ref(y0.begin(), y0.end());
+    host_ref_apply_f64({ad0_s, ad1_s}, 0, LoraTarget::AttnQ, x_d, 64, y_ref, 48, T);
+    for (std::size_t i = 0; i < y_dyn.size(); ++i) {
+        REQUIRE(std::fabs(static_cast<double>(y_dyn[i]) - y_ref[i]) < 5e-5);
+    }
+
+    // 3. Invalid scale vectors rejected cleanly.
+    REQUIRE(!bank.set_adapter_scales({1.0f}, err));
+    REQUIRE(!bank.set_adapter_scales({1.0f, std::numeric_limits<float>::quiet_NaN()}, err));
+
+    // 4. 3D MoE BF16 -> BF16 (up/gate) and BF16 -> F32 (down) parity.
+    const int n_exp = 4, n_in = 64, n_out = 32, r = 8;
+    LoraPairData up_p;
+    up_p.base_name = "blk.0.ffn_up_exps.weight";
+    up_p.layer = 0;
+    up_p.target = LoraTarget::MoeUpExps;
+    up_p.n_in = n_in;
+    up_p.n_out = n_out;
+    up_p.rank = r;
+    up_p.n_experts = n_exp;
+    up_p.a_type = LoraDType::BF16;
+    up_p.b_type = LoraDType::BF16;
+    up_p.a_bytes = encode_weights(make_vals(static_cast<std::size_t>(n_exp * n_in * r), 0.03125f, 1101), LoraDType::BF16);
+    up_p.b_bytes = encode_weights(make_vals(static_cast<std::size_t>(n_exp * r * n_out), 0.03125f, 1102), LoraDType::BF16);
+
+    LoraPairData dn_p;
+    dn_p.base_name = "blk.0.ffn_down_exps.weight";
+    dn_p.layer = 0;
+    dn_p.target = LoraTarget::MoeDownExps;
+    dn_p.n_in = n_out;
+    dn_p.n_out = n_in;
+    dn_p.rank = r;
+    dn_p.n_experts = n_exp;
+    dn_p.a_type = LoraDType::F16;
+    dn_p.b_type = LoraDType::F16;
+    dn_p.a_bytes = encode_weights(make_vals(static_cast<std::size_t>(n_exp * n_out * r), 0.03125f, 1103), LoraDType::F16);
+    dn_p.b_bytes = encode_weights(make_vals(static_cast<std::size_t>(n_exp * r * n_in), 0.03125f, 1104), LoraDType::F16);
+
+    LoraAdapterData moe_ad;
+    moe_ad.path = "moe_bf16.lora.gguf";
+    moe_ad.alpha = 8.0f;
+    moe_ad.user_scale = 0.75f;
+    moe_ad.max_rank = r;
+    moe_ad.digest = 0x3333ULL;
+    moe_ad.pairs.push_back(up_p);
+    moe_ad.pairs.push_back(dn_p);
+
+    LoraBankGPU moe_bank;
+    REQUIRE(moe_bank.init({moe_ad}, 2, err, /*prompt_top_k=*/2, /*keep_zero_scale_adapters=*/true));
+    REQUIRE(moe_bank.any_moe_exps() && moe_bank.any_moe_exps_staged());
+
+    const int n_rows = 6;
+    const std::vector<int32_t> h_exp = {0, 2, 1, 3, 0, 2};
+    const std::vector<int32_t> h_tok = {0, 0, 1, 1, 2, 2};
+    DevBuf<int32_t> d_exp(n_rows), d_tok(n_rows);
+    d_exp.upload(h_exp);
+    d_tok.upload(h_tok);
+
+    // Up projection: BF16 [3, n_in] -> BF16 [n_rows, n_out]
+    const std::vector<float> x_up_f = make_vals(3 * n_in, 0.0625f, 1110);
+    const std::vector<float> y_up_f = make_vals(n_rows * n_out, 0.125f, 1111);
+    std::vector<uint16_t> x_up_bf(x_up_f.size()), y_up_bf(y_up_f.size());
+    for (std::size_t i = 0; i < x_up_f.size(); ++i) x_up_bf[i] = lora_f32_to_bf16(x_up_f[i]);
+    for (std::size_t i = 0; i < y_up_f.size(); ++i) y_up_bf[i] = lora_f32_to_bf16(y_up_f[i]);
+    DevBuf<uint16_t> dx_up(x_up_bf.size()), dy_up(y_up_bf.size());
+    dx_up.upload(x_up_bf);
+    dy_up.upload(y_up_bf);
+
+    RoutedRows rr_up{d_exp.ptr, n_rows, 2, d_tok.ptr};
+    cuda_check(moe_bank.apply_moe_bf16_to_bf16(0, LoraTarget::MoeUpExps, rr_up, dx_up.ptr, n_in,
+                                               dy_up.ptr, n_out, stream),
+               "apply_moe_bf16_to_bf16");
+    stream.sync();
+    const auto y_up_gpu = dy_up.download();
+    const float sc_up = moe_ad.pair_effective_scale(up_p);
+    for (int row = 0; row < n_rows; ++row) {
+        const int e = h_exp[static_cast<std::size_t>(row)];
+        const int t = h_tok[static_cast<std::size_t>(row)];
+        std::vector<float> x_row(n_in), y_row(n_out);
+        for (int i = 0; i < n_in; ++i) x_row[i] = lora_bf16_to_f32(x_up_bf[t * n_in + i]);
+        for (int o = 0; o < n_out; ++o) y_row[o] = lora_bf16_to_f32(y_up_bf[row * n_out + o]);
+        lora_apply_pair_cpu_f32(up_p, sc_up, e, x_row.data(), y_row.data());
+        for (int o = 0; o < n_out; ++o) {
+            const float gv = lora_bf16_to_f32(y_up_gpu[row * n_out + o]);
+            const float ref_bf = lora_bf16_to_f32(lora_f32_to_bf16(y_row[o]));
+            // BF16 output has 7 mantissa bits (1 ULP = ~0.0078125 * |val|).
+            REQUIRE(std::fabs(gv - ref_bf) <= 1.0e-4f + 0.0085f * std::fabs(y_row[o]));
+        }
+    }
+
+    // Down projection: BF16 [n_rows, n_out] -> F32 [n_rows, n_in]
+    const std::vector<float> y_dn_init = make_vals(n_rows * n_in, 0.125f, 1112);
+    DevBuf<float> dy_dn(y_dn_init.size());
+    dy_dn.upload(y_dn_init);
+    RoutedRows rr_dn{d_exp.ptr, n_rows, 1};
+    cuda_check(moe_bank.apply_moe_bf16_to_f32(0, LoraTarget::MoeDownExps, rr_dn, dy_up.ptr, n_out,
+                                              dy_dn.ptr, n_in, stream),
+               "apply_moe_bf16_to_f32");
+    stream.sync();
+    const auto y_dn_gpu = dy_dn.download();
+    const float sc_dn = moe_ad.pair_effective_scale(dn_p);
+    for (int row = 0; row < n_rows; ++row) {
+        const int e = h_exp[static_cast<std::size_t>(row)];
+        std::vector<float> x_row(n_out), y_row(n_in);
+        for (int i = 0; i < n_out; ++i) x_row[i] = lora_bf16_to_f32(y_up_gpu[row * n_out + i]);
+        for (int o = 0; o < n_in; ++o) y_row[o] = y_dn_init[row * n_in + o];
+        lora_apply_pair_cpu_f32(dn_p, sc_dn, e, x_row.data(), y_row.data());
+        for (int o = 0; o < n_in; ++o) {
+            REQUIRE(std::fabs(y_dn_gpu[row * n_in + o] - y_row[o]) < 1.0e-4f);
+        }
+    }
+    std::printf("Phase 2C dynamic scales + BF16 3D MoE LoRA passed\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -926,6 +1097,7 @@ int main(int argc, char** argv) {
     test_routed(512, 10, 2560, 640);
     test_bf16_and_f16_output_and_wide_targets();
     test_stacking_lanes_epilogue_and_cuda_graph();
+    test_phase2c_dynamic_scales_and_bf16_moe();
     std::printf("lora_gpu_test: ALL CHECKS PASSED\n");
     return 0;
 }

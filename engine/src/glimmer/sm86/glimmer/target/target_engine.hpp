@@ -16,7 +16,7 @@ struct Config {
     const float* add_prefill_scale=nullptr;
     const float* add_decode_scales=nullptr;
     uint64_t add_layer_mask=0;
-    bool no_row_quant=false,no_quant=false,fused=false,wide_a8=false;
+    bool no_row_quant=false,no_quant=false,fused=false,wide_a8=false,gathered_tp=false,fast_swiglu=false;
     void* user=nullptr;
     bool (*residual)(void*,int,void*,int,void*)=nullptr;
 };
@@ -70,6 +70,7 @@ class Engine {
     Linear &linear;
 public:
     Engine(Config,Workspace,Linear&); // initialize outside capture
+    void set_bucket(int b) noexcept { if(b>=1&&b<=1048576) c.bucket=b; }
     // Caller supplies normalized embeddings in res. One shadow at a time.
     // Without output, 8-bit attention stops at the last keys and values:
     // taps are complete, but res and x are not, and there is no head.
@@ -101,4 +102,6 @@ public:
 // A failed begin poisons the state. Cache writes must not use invalid positions.
 void begin(State*,int rows,int bucket,cudaStream_t);
 void finish(State*,int k,const int *device_k,bool rollback,cudaStream_t);
+void steer_prefill_residual(int m,int layer,const Config&,B* res,const B* gain,
+                            B* out,Quant z,bool final_layer,cudaStream_t);
 }

@@ -31,6 +31,17 @@ Everything on this page is in the source tree. Each entry says what it gives you
 
 **Try it.** See the 12 GB quick start in the [Qwen4 guide](models/qwen4-35b-a3b.md).
 
+## Adaptive drafting
+
+Qwen4 and Flash-Next can try different numbers of guesses on one GPU with one active chat. Both options below are experimental and off by default. They need a compatible DFlash-2 pack. Use a source build.
+
+- `--adaptive-draft` weighs the expected number of accepted tokens against the time to check each window. With `--spec 8`, the model checks zero to seven guesses. The native runner can also compare DFlash-2 and MTP by tokens per millisecond when `--serve --draft auto` loads both.
+- `--corpus-draft` looks for at least 12 matching tokens in recent replies. The target model checks each continuation. The process holds up to 32,768 tokens in memory, shared across chats. Use this only on a single-user server. Requests with caching turned off bypass this history.
+
+Pass either flag to `configs/prepare.py` for `qwen4`, `ud` or `flash`. The native runner also reads `TUNDRA_ADAPTIVE_DRAFT=1` and `TUNDRA_CORPUS_DRAFT=1`. Use the standard settings when you need repeatable output. Checking a different number of tokens at a time can change floating-point rounding.
+
+The calibration and lookup design draw on bpx03/QEngine ([MIT license](../notices/QENGINE-BPX03-MIT.txt)).
+
 ## Batch-invariant RMSNorm
 
 **What you get.** The same numbers whether the model checks one token or sixteen at once. Speculative decoding checks several draft tokens in one pass, so without this a draft could be accepted or rejected differently depending on how wide the pass was.
@@ -107,6 +118,7 @@ On Linux `sm_86`, we checked token agreement on one card (TP=1) and two cards (T
 
 - **Compiled for `sm_86` and `sm_80`.** Every model family has CUDA 12.8 kernels built for RTX 30 cards and the A100. In a trace of 35,207 launches of 353 kernels on an RTX 3090, none spilled registers to memory. The trace did not cover Inkling. See [how we check it](../downstream/docs/BENCHMARKS.md#spillgate-and-cupti).
 - **Low-bit weights without unpacking.** The engine computes directly on packed weights, from 2-bit and 3-bit GSQ-RCO files to `Q4_K`, `Q8_0` and MXFP4.
+- **Integer expert tiles.** With `TUNDRA_W4A8_PREFILL=1` on one `sm_86` card without an active LoRA adapter, selected expert pairs use 8-bit inputs when the average group holds 8 to 384 routed rows. Larger groups keep the usual kernel. Qwen4 also batches more attention queries and gathers compressed embedding rows in parallel. [QEngine](https://github.com/bpx03/QEngine) inspired the scheduling; see its [MIT notice](../notices/QENGINE-BPX03-MIT.txt).
 - **[Hy4.1-Flash](models/hy4.1-flash.md#verified-performance).** During prompt reading, Tensor Cores multiply BF16 weights by two BF16 parts of each input and add the results in FP32. This changes rounding. Set `TUNDRA_HY41_BF16_PROMPT=0` to use the previous calculation. Short generation steps read packed `IQ4_XS` weights directly.
 - **A selectable KV cache.** `--kv-type` stores the chat memory in `fp16`, `bf16`, `fp8`, `q8` or `q4`. Smaller formats are what make 256K windows fit.
 - **Sharing GPUs and system memory.** The experimental [Qwen4 options](models/qwen4-35b-a3b.md) draw on QEngine f5d940ad (Copyright (c) 2026 Krzysztof Jagus, MIT, `notices/QENGINE-BPX03-MIT.txt`). The router weighs cached prompt tokens against the queue and the measured reading rate. A parked chat can return in one KV upload when there is room for a temporary GPU buffer. Otherwise it returns in pieces. The picture reader trades a fresh upload for no resident GPU weights. These options make no speed guarantee.

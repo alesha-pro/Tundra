@@ -75,23 +75,57 @@ def is_muse_model_path(path) -> bool:
 def _normalize_inline_flags(tokens: list[str], names: tuple[str, ...]) -> list[str]:
     out: list[str] = []
     for tok in tokens:
-        name, eq, val = tok.partition("=")
+        s = str(tok)
+        name, eq, val = s.partition("=")
         if eq and name in names:
             out.extend((name, val))
         else:
-            out.append(tok)
+            out.append(s)
     return out
+
+
+def _strip_flag_tokens(tokens: list[str], flag: str) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = str(tokens[i])
+        if tok == flag:
+            i += 2 if (i + 1 < len(tokens) and not str(tokens[i + 1]).startswith("--")) else 1
+            continue
+        if tok.startswith(flag + "="):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def strip_parallel_flags(cfg: dict) -> None:
+    """Remove any saved --parallel / --parallel=N entries from args, user_args, and args_written before applying an explicit override."""
+    for key in ("args", "user_args", "args_written"):
+        if isinstance(cfg.get(key), list):
+            cfg[key] = _strip_flag_tokens(cfg[key], "--parallel")
+
+
+_INLINE_NORM_FLAGS = ("--draft-tree", "--parallel", "--ubatch", "--tp", "--gpus", "--gpu-ids")
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a Muse Glimmer start: the config's and the options the person set by hand over them, and nothing else."""
-    from strata_control import user_args
-    args = _normalize_inline_flags(list(cfg["args"]), ("--draft-tree",))
-    mine = user_args.capture(cfg)
+    from strata_control import glimmer_family as fam, user_args
+    norm_cfg = dict(cfg)
+    for key in ("args", "user_args", "args_written"):
+        if isinstance(norm_cfg.get(key), list):
+            norm_cfg[key] = _normalize_inline_flags(list(norm_cfg[key]), _INLINE_NORM_FLAGS)
+    args = list(norm_cfg["args"])
+    mine = user_args.capture(norm_cfg)
     if mine:
-        mine = _normalize_inline_flags(mine, ("--draft-tree",))
+        mine = _normalize_inline_flags(mine, _INLINE_NORM_FLAGS)
         args = user_args.merge(args, mine)
-    if cfg.get("ui_vision_enabled") is False:
+    par = norm_cfg.get("parallel")
+    if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
+        args += ["--parallel", str(min(par, fam.PARALLEL_MAX))]
+    if norm_cfg.get("ui_vision_enabled") is False:
         from serve.server_parts.http_api import strip_vision_flags
         args = strip_vision_flags(args)
     # #10827: strip --prompt-cache-spread from saved configs (strata-glimmer rejects it as an unknown flag in --serve mode).

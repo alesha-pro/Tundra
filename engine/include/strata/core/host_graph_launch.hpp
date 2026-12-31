@@ -11,6 +11,7 @@
 #include <thread>
 #include <utility>
 #if defined(__linux__)
+#include "strata/platform/home_cpus.hpp"
 #include <pthread.h>
 #include <sched.h>
 #endif
@@ -31,7 +32,6 @@ inline void host_graph_launch_pin() {
         if (e == nullptr || *e == '\0') return nullptr;
         static cpu_set_t s;
         CPU_ZERO(&s);
-        int n = 0;
         for (const char* q = e; *q;) {
             char* end = nullptr;
             const long a = std::strtol(q, &end, 10);
@@ -39,10 +39,12 @@ inline void host_graph_launch_pin() {
             long b = a;
             q = end;
             if (*q == '-') { b = std::strtol(q + 1, &end, 10); q = end; }
-            for (long c = a; c <= b && c < CPU_SETSIZE; ++c) if (c >= 0) { CPU_SET((int) c, &s); ++n; }
+            for (long c = a < 0 ? 0 : a; c <= b && c < CPU_SETSIZE; ++c) CPU_SET((int) c, &s);
             if (*q == ',') ++q;
         }
-        return n > 0 ? &s : nullptr;
+        const auto home = strata::platform::home_mask();
+        CPU_AND(&s, &s, &home);
+        return CPU_COUNT(&s) ? &s : nullptr;
     }();
     if (set != nullptr) (void) pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), set);
 #endif

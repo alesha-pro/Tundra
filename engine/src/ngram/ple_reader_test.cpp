@@ -11,6 +11,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
+#include "strata/platform/home_cpus.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -609,7 +610,17 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
     if (ok_m && ok_r) {
         const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
         std::mt19937 rng(42);
-        for (size_t nt : {(size_t) 0, (size_t) 1, (size_t) 5, (size_t) 16}) {
+#if defined(__linux__)
+        const auto home = strata::platform::home_mask();
+        std::vector<int> cpus;
+        for (int i = 0; i < CPU_SETSIZE; ++i) if (CPU_ISSET(i, &home)) cpus.push_back(i);
+        strata::platform::set_home_cpus(cpus);
+        cpu_set_t host;
+        CPU_ZERO(&host);
+        if (!cpus.empty()) CPU_SET(cpus.front(), &host);
+        const bool pinned = !cpus.empty() && sched_setaffinity(0, sizeof host, &host) == 0;
+#endif
+        for (size_t nt : {(size_t) 0, (size_t) 1, (size_t) 5, (size_t) 16, (size_t) 128, (size_t) 513}) {
             std::vector<uint32_t> req(nt * k::PLE_N_HEADS);
             for (size_t i = 0; i < req.size(); ++i)
                 req[i] = (i % 11 == 0) ? (rows + (uint32_t) (i % 5)) : (uint32_t) (rng() % rows);
@@ -622,6 +633,13 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
                   "ram bytes_read (%llu) != mapped (%llu) at nt=%zu",
                   (unsigned long long) ram.bytes_read(), (unsigned long long) mapped.bytes_read(), nt);
         }
+#if defined(__linux__)
+        if (pinned) {
+            cpu_set_t after;
+            CHECK(!sched_getaffinity(0, sizeof after, &after) && CPU_EQUAL(&host, &after), "PLE moved the host thread");
+            CHECK(!sched_setaffinity(0, sizeof home, &home), "restore service mask");
+        }
+#endif
     }
     ram.close();
     mapped.close();
@@ -661,7 +679,8 @@ void row_hints_follow_the_lock(const std::string& dir) {
     const uint32_t rows = 512;   // 45 KiB: lockable under the 64 KiB RLIMIT_MEMLOCK of older kernels and Docker
     const std::string path = write_format_table(dir, fmt, rows);
     if (path.empty()) { CHECK(false, "cannot write the hint table"); return; }
-    const bool threaded = std::thread::hardware_concurrency() > 1;
+    const auto home = strata::platform::home_mask();
+    const bool threaded = CPU_COUNT(&home) > 1;
     // the row hints of one gather_batch of `tokens` tokens, whose values are checked too; -1 when it fails
     const auto hints = [&](k::PleTable& t, size_t tokens) -> long {
         std::vector<uint32_t> br(tokens * (size_t) k::PLE_N_HEADS);

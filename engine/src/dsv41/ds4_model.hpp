@@ -94,6 +94,10 @@ struct Options {
     // --parallel: conversations held at once (1-8), each its own state - its position, tokens, checkpoints, window rings,
     // the compressors' partial groups, the compressed KV and the index keys (a full context's each); 1: as before
     int seqs = 1;
+    // Native GGUF LoRA adapters ("path[:scale]"), repeatable.
+    std::vector<std::string> lora_specs;
+    // Keep zero-scale adapters staged in VRAM so --serve can activate them dynamically per request.
+    bool lora_serve_mode = false;
 };
 
 /// A picture in the prompt: its span's rows (every position of the span carries the image token), BF16 [span][dim]
@@ -305,6 +309,16 @@ public:
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.
     std::vector<std::string> info_lines() const;
+
+    // Runtime LoRA scale switching (per-request HTTP lora_scales).
+    bool preview_lora_scales(const std::vector<float>& scales, uint64_t& next_digest, std::string& err) const;
+    bool lora_scales_match(const std::vector<float>& scales) const;
+    bool set_lora_scales(const std::vector<float>& scales, std::string& err);
+    size_t lora_loaded_count() const;
+    std::vector<float> lora_default_scales() const;
+    std::vector<float> lora_active_scales() const;
+    std::string info_lora_adapters() const;
+    uint64_t lora_digest() const;
 
     struct Impl;
 

@@ -31,6 +31,11 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
     gg_cpu_gate_up(f, gate, up, act, nt, ff, r0, r1, limit);
 }
 
+void iq_cpu_gate_up_raw(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                        float* const* out_g, float* const* out_u, int r0, int r1) {
+    gg_cpu_gate_up_raw(f, gate, up, act, nt, out_g, out_u, r0, r1);
+}
+
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
     gg_cpu_down(f, down, hq, nt, out, r0, r1);
 }

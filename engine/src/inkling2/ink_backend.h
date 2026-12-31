@@ -71,6 +71,8 @@ struct BackendOpts {
     std::string vision_path;
     std::string vision_reader = "auto";  // --vision-reader auto|gpu|cpu: which reader pictures use (ink_vision_policy.h); auto = the 24 GB rule on the card's real memory
     int vision_idle_s = -1;      // --vision-idle-s N: seconds without a picture before the NVIDIA GPU reader gives its memory back (< 0 = 120, 0 = never)
+    bool fast_prefill = false;   // --fast-prefill (or TUNDRA_INK_FAST_PREFILL=1): opt-in W4A8/W8A8 INT8 Tensor Core prefill + GQA-3 FlashAttention-2
+    int tp = 1;                  // --tp 1|2 (or TUNDRA_INK_TP=2): 2-card Tensor Parallel with P2P and pinned-host fallback
 };
 
 struct BackendStats {
@@ -133,6 +135,7 @@ public:
 
     // Optional prompt-end conversation checkpoint (#6627): saves/restores SWA KV + ShortConv + DSpark state at `seq_len`
     // so multi-turn chats and exact repeats reuse the cached prompt even when hidden thinking or trailing tokens diverge.
+    virtual bool supports_prompt_cache() const { return true; }
     virtual bool save_prompt_checkpoint(int slot, int seq_len) {
         (void)slot; (void)seq_len;
         return false;
@@ -280,6 +283,38 @@ public:
         (void)B; (void)slots; (void)anchor_toks; (void)anchor_pos; (void)max_emits;
         (void)max_stride; (void)out_emitted; (void)out_n_emit; (void)out_drafted; (void)err;
         return 0;
+    }
+
+    // Batched multi-slot sampled speculative decoding (exact top-128 candidate rows, zero full-vocab D2H).
+    // Caller samples from out_cand[b*out_K + k] with each slot's RNG, accepts iff tok == out_drafts_7[b*7 + k],
+    // then calls dspark_spec_commit_batched() to commit exact ShortConv + DSpark taps.
+    virtual bool supports_batched_dspark_sampled() const noexcept { return false; }
+    virtual bool dspark_spec_draft_verify_batched_cand(
+        int B,
+        const int* slots,
+        const int32_t* anchor_toks,
+        const int* anchor_pos,
+        int max_k_draft,
+        int& out_K,
+        std::vector<int32_t>& out_drafts_7,
+        CandRows& out_cand,
+        std::string& err) {
+        (void)B; (void)slots; (void)anchor_toks; (void)anchor_pos; (void)max_k_draft;
+        (void)out_K; (void)out_drafts_7; (void)out_cand; (void)err;
+        return false;
+    }
+    virtual bool dspark_spec_commit_batched(
+        int B,
+        const int* slots,
+        const int* anchor_pos,
+        const int* n_acc,
+        int K,
+        const int32_t* accepted_toks_flat,
+        int stride,
+        std::string& err) {
+        (void)B; (void)slots; (void)anchor_pos; (void)n_acc; (void)K;
+        (void)accepted_toks_flat; (void)stride; (void)err;
+        return false;
     }
 
     // Optional GPU Vision ViT encoder: returns true if encoded on device, false to fall back to CPU ViT.

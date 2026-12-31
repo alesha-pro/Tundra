@@ -106,7 +106,8 @@ public:
     /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
     // On the owning device, after graph capture and before lending any expert slots.
-    uint64_t prepare_residency(int64_t chunk,execution::ExecutionBudget budget);
+    uint64_t prepare_residency(int64_t chunk, execution::ExecutionBudget budget, uint64_t wanted = 0, int64_t tail = -1);
+    static bool ampere_prompt();
     int64_t chunk() const;
 #ifdef STRATA_RTX30_CUDA
     int64_t chunk_max() const;
@@ -459,7 +460,8 @@ public:
 
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                      bool owned_pages, bool src, int64_t tail = -1, bool compact = false);
+                                      bool owned_pages, bool src, int64_t tail = -1, bool compact = false,
+                                      uint64_t* region_charge = nullptr);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages

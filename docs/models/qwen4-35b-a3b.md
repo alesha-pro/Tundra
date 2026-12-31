@@ -77,6 +77,8 @@ How to read it:
 | `--kv-type q8` or `q4` | How the chat memory is stored. `q4` halves it again and can change draft acceptance |
 | `--max-context N` | Smaller window, less memory |
 | `--specdec dflash2`, `mtp` or `off` | Pick the drafter or turn drafting off |
+| `--adaptive-draft` | Experimental. Let DFlash-2 vary the number of guesses on one GPU |
+| `--corpus-draft` | Experimental. Reuse guesses from recent replies in a single-user process |
 | `--offload ram` or `nvme` | Where the weights beyond VRAM live |
 | `--parallel N` | Serve N chats at once, see below |
 | `--gpu 0,1,2 --split mixed` | Run a pair and a single card behind one port. The pair shares output projections only. Each engine needs its own model copy. With four cards the default is two pairs; add `--replicas 4` for four singles. |
@@ -85,6 +87,10 @@ How to read it:
 | `--cvec FILE:SCALE --cvec-layers 1:39` | Steer answers with a control vector |
 | `python configs/prepare.py ud --drafting off` | Write a profile without a drafter |
 | `python configs/prepare.py qwen4 --kv-type q4` | Write the KV format into the profile |
+
+Both options are off by default. Pass them to `configs/prepare.py` with a matching DFlash-2 pack. See [how drafting works and when to leave it off](../RESEARCH.md#adaptive-drafting).
+
+Set `TUNDRA_W4A8_PREFILL=1` before launch to try faster prompt reading on one RTX 30 card. With automatic sizing and all experts on the card, it can use free VRAM instead of evicting experts. It leaves at least 2 GiB or your larger reserve at allocation time. Generation can slow down slightly. Leave the variable unset or set it to `0` for the usual behavior.
 
 ## Capabilities
 

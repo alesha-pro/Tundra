@@ -2,6 +2,7 @@
 #include "dsv41_adapter.hpp"
 #include "native_session.hpp"
 #include "tundra/core/adapter_registry.hpp"
+#include <cstdio>
 #include <filesystem>
 #ifdef TUNDRA_DSV41_CUDA
 #include "ds4_model.hpp"
@@ -59,6 +60,11 @@ public:
         o.layer_hooks = hooks.layers();
         o.external_verify = hooks.external_drafter();
         o.dspark_auto = o.dspark = false; // B6 is not a dflash / MTP checkpoint
+        for (const auto& ad : cfg.lora_adapters) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(ad.scale));
+            o.lora_specs.push_back(ad.path + ":" + buf);
+        }
         std::string err;
         if (!model_.load(o, err)) throw std::runtime_error(err);
         capacity = int(model_.max_context());

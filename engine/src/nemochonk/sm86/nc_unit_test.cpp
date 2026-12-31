@@ -7,6 +7,7 @@
 #include <thread>
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
+#include "nc_safetensors.hpp"
 #include "../nc_tekken.hpp"
 #include "nc_split_policy.hpp"
 
@@ -1184,6 +1185,139 @@ static bool test_live_cache() {
     return ok;
 }
 
+static bool test_gdp_i8_g128_sm86() {
+    float min_dec = 0.0f, cos_pref = 0.0f;
+    bool ok = nc_test_gdp_i8_g128_sm86(&min_dec, &cos_pref);
+    std::printf("[%s] GDP INT8 g128 SM86: min_dec_cos=%.6f pref_cos=%.6f\n",
+                ok ? "PASS" : "FAIL", min_dec, cos_pref);
+    return ok;
+}
+
+static bool test_sparse_w2_sm86() {
+    float dec_v = 0, dec_m = 0, pref_v = 0, pref_m = 0, i8_dec = 0, i8_pref = 0;
+    bool pack_exact = false;
+    bool ok = nc_test_sparse_w2_sm86(&dec_v, &dec_m, &pref_v, &pref_m, &i8_dec, &i8_pref, &pack_exact);
+    std::printf("[%s] Sparse W2 (W2ColMXFP4 I=1344 VRAM+mapped + W2ColI8): pack=%d dec=(%.6f,%.6f) pref=(%.6f,%.6f) i8=(%.6f,%.6f)\n",
+                ok ? "PASS" : "FAIL", int(pack_exact), dec_v, dec_m, pref_v, pref_m, i8_dec, i8_pref);
+    return ok;
+}
+
+static bool test_head_cert_sm86() {
+    bool argmax_ok = false, sample_ok = false;
+    bool ok = nc_test_head_cert_sm86(&argmax_ok, &sample_ok);
+    std::printf("[%s] Certified 4-bit LM Head (mapped-host BF16 + ties + >16K overflow): argmax_exact=%d sample_dist_exact=%d\n",
+                ok ? "PASS" : "FAIL", int(argmax_ok), int(sample_ok));
+    return ok;
+}
+
+static bool test_cpu_w2_col_blocked_avx2() {
+    std::mt19937 rng(202605);
+    std::normal_distribution<float> nd(0.0f, 0.3f);
+    const int L = 768, I = 1344, T = 4;
+    const size_t w1p = static_cast<size_t>(I) * (L / 2);
+    const size_t w1s = static_cast<size_t>(I) * (L / 32);
+    const size_t w2p = static_cast<size_t>(L) * (I / 2);
+    const size_t w2s = static_cast<size_t>(L) * (I / 32);
+    std::vector<uint8_t> hw1p(w1p), hw1s(w1s), hw2p(w2p), hw2s(w2s), hw2col(w2p + w2s);
+    for (auto& b : hw1p) b = static_cast<uint8_t>(rng() & 0xFF);
+    for (auto& b : hw1s) b = static_cast<uint8_t>(120 + (rng() % 8));
+    for (auto& b : hw2p) b = static_cast<uint8_t>(rng() & 0xFF);
+    for (auto& b : hw2s) b = static_cast<uint8_t>(120 + (rng() % 8));
+
+    // Pack W2 row->col matching W2ColBlockMXFP4 (2176 B/block)
+    const int nb = I / 32, nr_cnt = L / 128;
+    for (int g = 0; g < nb; ++g) {
+        for (int nr = 0; nr < nr_cnt; ++nr) {
+            uint8_t* blk = hw2col.data() + static_cast<size_t>(g * nr_cnt + nr) * 2176;
+            const int r_base = nr * 128;
+            for (int r = 0; r < 128; ++r) blk[r] = hw2s[(r_base + r) * nb + g];
+            for (int p = 0; p < 64; ++p) {
+                const uint8_t* p0 = hw2p.data() + (r_base + 2 * p) * (I / 2) + g * 16;
+                const uint8_t* p1 = hw2p.data() + (r_base + 2 * p + 1) * (I / 2) + g * 16;
+                for (int b = 0; b < 16; ++b) {
+                    blk[128 + (2 * b + 0) * 64 + p] = static_cast<uint8_t>((p0[b] & 0x0Fu) | ((p1[b] & 0x0Fu) << 4));
+                    blk[128 + (2 * b + 1) * 64 + p] = static_cast<uint8_t>((p0[b] >> 4) | (p1[b] & 0xF0u));
+                }
+            }
+        }
+    }
+
+    std::vector<float> x(static_cast<size_t>(T) * L);
+    for (auto& v : x) v = nd(rng);
+    CpuExpertGroup grp_row{};
+    grp_row.fmt = ExpertFmt::MXFP4;
+    grp_row.w1_packed = hw1p.data(); grp_row.w1_scale = hw1s.data();
+    grp_row.w2_packed = hw2p.data(); grp_row.w2_scale = hw2s.data();
+    grp_row.w2_col_blocked = false;
+    grp_row.count = T;
+    CpuExpertGroup grp_col = grp_row;
+    grp_col.w2_packed = hw2col.data(); grp_col.w2_scale = nullptr;
+    grp_col.w2_col_blocked = true;
+    const float wts[4] = {0.35f, 0.25f, 0.45f, 0.15f};
+    for (int t = 0; t < T; ++t) {
+        grp_row.token_idx[t] = t; grp_row.weight[t] = wts[t];
+        grp_col.token_idx[t] = t; grp_col.weight[t] = wts[t];
+    }
+
+    CpuMxfp4Pool pool(4);
+    std::vector<float> out_row(static_cast<size_t>(T) * L, 0.0f);
+    std::vector<float> out_col(static_cast<size_t>(T) * L, 0.0f);
+    pool.run_groups(&grp_row, 1, x.data(), out_row.data(), T, L, I, 16.0f);
+    pool.run_groups(&grp_col, 1, x.data(), out_col.data(), T, L, I, 16.0f);
+
+    double dot = 0, na = 0, nb_n = 0;
+    for (size_t i = 0; i < out_row.size(); ++i) {
+        dot += double(out_row[i]) * out_col[i];
+        na += double(out_row[i]) * out_row[i];
+        nb_n += double(out_col[i]) * out_col[i];
+    }
+    double cs = dot / (std::sqrt(na * nb_n) + 1e-12);
+
+    // Also verify bit-exact thread-count invariance for stable Q8 mode on cnt=1 (dot_cpu_q8_4rows) and cnt=4.
+    CpuMxfp4Pool p1(1, true, true);
+    CpuMxfp4Pool p8(8, true, true);
+    std::vector<float> o1(static_cast<size_t>(T) * L, 0.0f), o8(static_cast<size_t>(T) * L, 0.0f);
+    p1.run_groups(&grp_col, 1, x.data(), o1.data(), T, L, I, 16.0f);
+    p8.run_groups(&grp_col, 1, x.data(), o8.data(), T, L, I, 16.0f);
+    float diff4 = 0.0f;
+    for (size_t i = 0; i < o1.size(); ++i) diff4 = std::max(diff4, std::fabs(o1[i] - o8[i]));
+
+    CpuExpertGroup grp1 = grp_col;
+    grp1.count = 1;
+    std::vector<float> s1(L, 0.0f), s8(L, 0.0f);
+    p1.run_groups(&grp1, 1, x.data(), s1.data(), 1, L, I, 16.0f);
+    p8.run_groups(&grp1, 1, x.data(), s8.data(), 1, L, I, 16.0f);
+    float diff1 = 0.0f;
+    for (int i = 0; i < L; ++i) diff1 = std::max(diff1, std::fabs(s1[i] - s8[i]));
+
+    bool ok = cs > 0.99999 && diff4 == 0.0f && diff1 == 0.0f;
+    std::printf("[%s] CPU AVX2 fused sparse W2ColBlockMXFP4 (T=%d, I=%d): cos=%.7f stable_diff=(%.1e,%.1e)\n",
+                ok ? "PASS" : "FAIL", T, I, cs, diff1, diff4);
+    return ok;
+}
+
+static bool test_tp_slice_and_mqa_non4() {
+    bool ok = true;
+    struct Spec { int64_t total; int64_t align; };
+    const Spec specs[] = {{262144, 64}, {4096, 256}, {4096, 64}, {12288, 64}, {3072, 64}, {16, 1}, {24, 1}};
+    for (int tp : {2, 3, 4}) {
+        for (const auto& s : specs) {
+            int64_t cur = 0;
+            for (int r = 0; r < tp; ++r) {
+                auto [off, len] = SafetensorsDir::tp_slice_range(s.total, tp, r, s.align);
+                ok &= (off == cur && len > 0 && (len % s.align == 0));
+                cur += len;
+            }
+            ok &= (cur == s.total);
+        }
+    }
+    float max_dec = 0.0f, max_pref = 0.0f;
+    ok &= nc_test_mqa_non4_sm86(&max_dec, &max_pref);
+    std::printf("[%s] TP2/3/4 slice coverage + MQA H=5,6 (BF16 VRAM + FP8 RAM): max_dec=%.5f max_pref=%.5f\n",
+                ok ? "PASS" : "FAIL", max_dec, max_pref);
+    return ok;
+}
+
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
@@ -1206,6 +1340,11 @@ int main(int argc,char** argv) {
     ok &= test_sk_gpu_vs_cpu_parity();
     ok &= test_parallel_moe_router();
     ok &= test_peer_direct_signal_mxfp4();
+    ok &= test_gdp_i8_g128_sm86();
+    ok &= test_sparse_w2_sm86();
+    ok &= test_head_cert_sm86();
+    ok &= test_cpu_w2_col_blocked_avx2();
+    ok &= test_tp_slice_and_mqa_non4();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

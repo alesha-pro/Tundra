@@ -218,6 +218,12 @@ void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
     }
 }
 
+void gg_cpu_gate_up_raw(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                        float* const* out_g, float* const* out_u, int r0, int r1) {
+    dots(f.tg, gate, f.gu_row, f.n_embd, act, nt, out_g, r0, r1);
+    dots(f.tg, up, f.gu_row, f.n_embd, act, nt, out_u, r0, r1);
+}
+
 void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
     dots(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
 }

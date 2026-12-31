@@ -9,9 +9,13 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <sys/wait.h>
+#endif
 
 namespace cpu = strata::kernels::cpu;
 namespace fs = std::filesystem;
@@ -225,10 +229,52 @@ static void write(const fs::path& p, const std::string& text) {
     std::ofstream(p) << text;
 }
 
+static void partitions() {
+    const std::vector<std::string> all{"0000:03:00.0", "0000:21:00.0", "0000:22:00.0", "0000:e1:00.0"};
+    auto smt = machine(9, 9);   // 36 logical CPUs, core IDs repeat across packages
+    auto vm = machine(36, 0);
+    vm.resize(36);
+    expect(cpu::card_cpu_partition(vm, {all[0]}, all[0]).empty(), "a single card keeps the full mask");
+    expect(cpu::card_cpu_partition(vm, all, "unknown").empty(), "unknown card keeps the launch mask");
+    for (size_t count = 2; count <= 4; ++count) {
+        const std::vector<std::string> cards(all.begin(), all.begin() + count);
+        for (const auto* mask : {&smt, &vm}) {
+            // Each independent engine sees its own device as CUDA 0.
+            std::vector<std::vector<int>> plans(count);
+            std::vector<std::thread> starts;
+            for (size_t r = 0; r < count; ++r)
+                starts.emplace_back([&, r] { plans[r] = cpu::card_cpu_partition(*mask, cards, cards[r]); });
+            for (auto& start : starts) start.join();
+            std::vector<int> owner(36, -1);
+            for (size_t r = 0; r < count; ++r) {
+                expect(!plans[r].empty(), "every host has a CPU");
+                for (int c : plans[r]) {
+                    expect(owner.at(c) == -1, "no host or worker overlaps another card");
+                    owner[c] = (int) r;
+                }
+            }
+            expect(std::count(owner.begin(), owner.end(), -1) == 0, "partitions cover the entire launch mask");
+            expect(owner.front() == (int) count - 1 && owner.back() == 0, "first card away from legacy CPU 0");
+            if (mask == &smt)
+                for (int c = 0; c < 18; ++c) expect(owner[c] == owner[c + 18], "SMT siblings stay together");
+        }
+    }
+    std::vector<cpu::CardNodeCpu> sparse{{3, 0, -1, -1}, {7, 0, -1, -1}, {19, 0, -1, -1}};
+    const std::vector<std::string> pair{all[0], all[1]};
+    expect(cpu::card_cpu_partition(sparse, pair, all[0]) == std::vector<int>({7, 19}), "sparse taskset without sysfs");
+    expect(cpu::card_cpu_partition(sparse, pair, all[1]) == std::vector<int>{3}, "one logical CPU in the small group");
+    expect(cpu::card_cpu_partition(machine(1, 0), pair, all[0]) == std::vector<int>{1}, "two siblings, two hosts");
+    sparse.resize(1);
+    expect(cpu::card_cpu_partition(sparse, pair, all[0]).empty(), "no disjoint masks possible on one CPU");
+    expect(cpu::card_cpu_partition({}, pair, all[0]).empty(), "unreadable mask never generates CPU numbers");
+}
+
 static void readers() {
     const fs::path root = fs::temp_directory_path() / ("card_node_test_" + std::to_string((long long) std::time(nullptr)));
     fs::remove_all(root);
     const fs::path node = root / "devices/system/node";
+    const fs::path online = root / "devices/system/cpu/online";
+    write(online, "0-7\n");
     write(node / "node0/cpulist", "0-1,4-5\n");
     write(node / "node1/cpulist", "2-3,6-7\n");
     write(node / "node2/cpulist", "\n");   // a memory-only node (CXL): not counted
@@ -248,7 +294,49 @@ static void readers() {
     write(root / "bus/pci/devices/0000:22:00.0/numa_node", "junk\n");
 #endif
 
+    const std::map<int, std::vector<int>> topology{{0, {0, 1, 4, 5}}, {1, {2, 3, 6, 7}}};
+    const std::vector<int> full{0, 1, 2, 3, 4, 5, 6, 7};
+    const auto& local = topology.at(1);
+    auto split = [&](const std::vector<int>& allowed, const char* mode = nullptr, int placed = -1, int workers = 0) {
+        return cpu::decide_card_cpu_split(root.string(), "0000:e1:00.0", allowed, topology, placed, mode, workers);
+    };
+    for (const char* mode : {"", "auto", "invalid"}) {
+        const auto d = split(local, mode);
+        expect(d.cpus.empty() && d.why.find("already restricted") != std::string::npos, "a launcher assigned the whole node");
+    }
+    expect(!split({3, 6}).why.empty(), "default keeps a narrow taskset");
+    expect(!split({3, 6}, nullptr, 1).why.empty(), "narrower than the engine's NUMA node");
+    expect(split(local, nullptr, 1).why.empty(), "the engine's own NUMA placement permits a split");
+    expect(split(full).why.empty(), "default permits a split of the full online set");
+    expect(!split(full, "0").why.empty(), "explicit opt-out on a full mask");
+    for (const char* mode : {"1", "ON", "True", "yes"})
+        expect(split(local, mode).why.empty(), std::string("explicit opt-in on a shared taskset: ") + mode);
+    write(online, "0-1,4-5\n");
+    expect(split(topology.at(0)).why.empty() && !split(local).why.empty(), "compare CPU IDs, including offline gaps");
+    write(online, "broken\n");
+    expect(!split(full).why.empty(), "unknown online set keeps affinity");
+    write(online, "0-7\n");
 #if defined(__linux__)
+    const auto driver = root / "bus/pci/drivers/nvidia";
+    for (const char* name : {"0000:e1:00.0", "0000:21:00.0", "bind", "0000:99:99.9", "module"})
+        fs::create_directories(driver / name);
+    expect(cpu::nvidia_card_addresses(root.string(), -1) == std::vector<std::string>({"0000:21:00.0", "0000:e1:00.0"}),
+           "only sorted physical GPU addresses count");
+    expect(cpu::nvidia_card_addresses(root.string(), 1) == std::vector<std::string>{"0000:e1:00.0"}, "NUMA-local cards");
+    expect(split(full).cpus == topology.at(0), "full host, two cards, two physical cores per card");
+    expect(split(local).cpus.empty(), "default leaves a taskset intact on a multi-card host");
+    expect(split(local, "1").cards == 1 && split(local, "1").cpus.empty(), "a sole local card keeps its entire node");
+    expect(split(topology.at(0), "1").cards == 2, "a remote GPU does not select the CPU node's cards");
+    expect(split({0, 2, 4, 6}, "1").cards == 2, "mixed-node affinity counts all cards");
+    expect(split(full, nullptr, -1, 1).cpus == topology.at(0), "one worker plus the host fits two physical cores");
+    const auto small = split(full, nullptr, -1, 2);
+    expect(small.cpus.empty() && small.why.find("--pool-workers 2") != std::string::npos, "SMT siblings do not count twice");
+    fs::create_directories(driver / "0000:80:00.0");
+    write(root / "bus/pci/devices/0000:80:00.0/numa_node", "1\n");
+    const auto forced = split(local, "1");
+    expect(forced.cards == 2 && forced.cpus == std::vector<int>({2, 6}), "split a shared taskset by local cards only");
+    expect(split(local, nullptr, 1).cpus == forced.cpus, "automatic NUMA uses the same local cards");
+    expect(split(local, "yes", -1, 1).cpus.empty(), "forced split still leaves room for explicit workers");
     const auto nodes = cpu::card_node_node_cpus(root.string());
     expect(nodes.size() == 2, "fake sysfs: 2 nodes with CPUs (memory-only node2 and nodeX left out)");
     expect(nodes.count(0) && nodes.at(0) == std::vector<int>({0, 1, 4, 5}), "fake sysfs: node 0's CPUs");
@@ -290,6 +378,36 @@ static void readers() {
 }
 
 #if defined(__linux__)
+// Independent launches inherit the same taskset. Each child learns only its own
+// PCI address, then uses the real Linux affinity calls on its own process.
+static void launches() {
+    const auto start = cpu::card_node_thread_cpus();
+    const auto mask = cpu::card_node_describe("/sys", start, {});
+    std::vector<std::string> cards{"0000:01:00.0"};
+    for (int count = 2; count <= 4 && count <= (int) start.size(); ++count) {
+        cards.push_back(cpu::card_node_bdf(0, count, 0));
+        std::vector<pid_t> children;
+        std::set<int> used;
+        for (const auto& bdf : cards) {
+            const auto group = cpu::card_cpu_partition(mask, cards, bdf);
+            for (int c : group) expect(used.insert(c).second, "independent launches have disjoint CPU sets");
+            const pid_t pid = fork();
+            if (pid == 0) {
+                int failed = 0;
+                cpu::restrict_process_cpus(group, failed);
+                _exit(failed == 0 && !group.empty() && cpu::card_node_thread_cpus() == group ? 0 : 1);
+            }
+            expect(pid > 0, "start child");
+            if (pid > 0) children.push_back(pid);
+        }
+        for (pid_t pid : children) {
+            int status = 0;
+            expect(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "child mask applied");
+        }
+        expect(cpu::card_node_thread_cpus() == start, "launcher affinity preserved");
+    }
+}
+
 // restrict_process_cpus on this process: a second thread exists before the call and must be restricted too
 static void restriction() {
     const std::vector<int> mine = cpu::card_node_thread_cpus();
@@ -331,8 +449,10 @@ static void restriction() {
 
 int main() {
     decisions();
+    partitions();
     readers();
 #if defined(__linux__)
+    launches();
     restriction();
 #endif
     if (g_fail != 0) {

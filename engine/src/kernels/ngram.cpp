@@ -9,6 +9,7 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/platform/home_cpus.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -864,6 +865,19 @@ bool PleTable::collect(float* out2560, std::string& err) {
     return true;
 }
 
+// Large prompt gathers can start on the host's single CPU. Only the new
+// helpers widen to the service mask. Never move the caller or spawn a team
+// for a decode window.
+static unsigned ple_batch_threads(size_t rows) {
+    if (rows < 2048) return 1;
+#if defined(__linux__)
+    const auto home = strata::platform::home_mask();
+    return std::clamp((unsigned) CPU_COUNT(&home), 1u, 8u);
+#else
+    return std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+#endif
+}
+
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
@@ -946,8 +960,8 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             std::vector<uint8_t> raw(unique_rows.size() * impl_->rb);
             const auto ticket = impl_->reader.issue(unique_rows.data(), unique_rows.size(), raw.data());
             if (!impl_->reader.collect(ticket, err)) return false;
-            if (!Impl::check_on() && n >= 2048) {
-                const unsigned n_thr = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+            const unsigned n_thr = ple_batch_threads(n);
+            if (!Impl::check_on() && n_thr > 1) {
                 std::vector<std::thread> workers;
                 workers.reserve(n_thr);
                 const size_t chunk = (n + n_thr - 1) / n_thr;
@@ -956,6 +970,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                     if (i0 >= n) break;
                     const size_t i1 = std::min(n, i0 + chunk);
                     workers.emplace_back([&, i0, i1]() {
+                        strata::platform::widen_to_home();
                         for (size_t i = i0; i < i1; ++i) {
                             impl_->decode(raw.data() + (size_t) row_map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
                         }
@@ -975,12 +990,12 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
-        const unsigned max_thr = std::thread::hardware_concurrency();
-        if (!Impl::check_on() && n >= 2048 && max_thr > 1) {
-            const unsigned use_thr = std::min<unsigned>(std::min(8u, max_thr), (unsigned) ((n + 255) / 256));
+        const unsigned use_thr = ple_batch_threads(n);
+        if (!Impl::check_on() && use_thr > 1) {
             std::vector<std::thread> workers;
             workers.reserve(use_thr - 1u);
             auto work = [&](unsigned tid) {
+                if (tid) strata::platform::widen_to_home();
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
                 for (size_t i = lo; i < hi; ++i)
@@ -1032,8 +1047,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
     // decoded floats are bit-for-bit identical to the serial loop while eliminating the ~40 ms single-thread FP8/BF16
     // PLE dequant stall on NVFP4 and non-IQ4_NL tables.
-    const unsigned max_thr = std::thread::hardware_concurrency();
-    const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    const unsigned n_thr = impl_->data ? ple_batch_threads(n) : 1u;
     if (n_thr > 1u) {
         // Only a LOCKED table is sure to be in RAM. One touched at open but not locked (RLIMIT_MEMLOCK too small) is
         // reclaimable, and on a unified-memory box the expert fill right after open evicts most of it: skipping the
@@ -1059,6 +1073,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             std::vector<std::thread> workers;
             workers.reserve(use_thr - 1u);
             auto work = [&](unsigned tid) {
+                if (tid) strata::platform::widen_to_home();
                 const size_t lo = (n * tid) / use_thr;
                 const size_t hi = (n * (tid + 1u)) / use_thr;
                 const size_t pf = (hi - lo) >= 64 ? 16 : 4;
@@ -1091,6 +1106,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 std::vector<std::thread> workers;
                 workers.reserve(use_thr - 1u);
                 auto work = [&](unsigned tid) {
+                    if (tid) strata::platform::widen_to_home();
                     const size_t lo = w + (cnt * tid) / use_thr;
                     const size_t hi = w + (cnt * (tid + 1u)) / use_thr;
                     uint64_t ok = 0;
@@ -1136,10 +1152,20 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     return true;
 }
 
-bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+namespace {
+void copy_raw_rows(const uint8_t*, uint64_t, size_t, const uint32_t*, size_t, uint8_t*);
+}
+bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out, bool parallel) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    // The generic copy zero-fills invalid rows. IQ4_NL needs the original
+    // 0x88 padding below, so only send complete, in-range batches to it.
+    if (parallel && n >= 2048 && *std::max_element(rows, rows + n) < impl_->n_rows) {
+        copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES, rows, n, out);
+        impl_->bytes_read += (uint64_t)n * PLE_ROW_BYTES;
+        return true;
+    }
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
         if (rows[i] >= impl_->n_rows) {
@@ -1257,14 +1283,16 @@ void copy_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32
             else std::memcpy(o, data + (size_t) rows[i] * rb, rb);
         }
     };
-    const unsigned max_thr = std::thread::hardware_concurrency();
-    const unsigned n_thr = (n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+    const unsigned n_thr = ple_batch_threads(n);
     if (n_thr > 1u) {
         const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((n + 255) / 256));
         std::vector<std::thread> workers;
         workers.reserve(use_thr - 1u);
         for (unsigned tid = 1u; tid < use_thr; ++tid) {
-            workers.emplace_back([&, tid, use_thr] { copy_range((n * tid) / use_thr, (n * (tid + 1u)) / use_thr); });
+            workers.emplace_back([&, tid, use_thr] {
+                strata::platform::widen_to_home();
+                copy_range((n * tid) / use_thr, (n * (tid + 1u)) / use_thr);
+            });
         }
         copy_range(0, n / use_thr);
         for (auto& th : workers) th.join();

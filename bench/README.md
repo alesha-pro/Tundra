@@ -125,6 +125,100 @@ club-3090 samples at temperature 0.6 with top_p 0.95 and top_k 20 (pass `--tempe
 match), it reads 10,000 and 90,000 tokens only, and its concurrency probe is greedy only.
 Compare a number with a published one only when the settings match.
 
+## Quality of a quantized or changed build
+
+Speed does not say whether a smaller or faster build still gives the same answers.
+`bench/quality_metrics.py` checks that from logits. It needs no server and no card. Two builds
+read the same tokens, each one writes the logits of every position, and the script compares the
+two files position by position:
+
+    python3 bench/quality_metrics.py --ref ref.bin --cand cand.bin --markdown \
+        --max-cvar1 0.05 --max-confident-flips 0
+
+    python3 bench/tundra_bench.py quality --ref ref.bin --cand cand.bin    # the same tool
+
+The exit code is 0 when every limit holds or none was given, 1 when a limit is broken or a row
+holds a NaN, 2 when the input could not be used. `--json OUT.JSON` writes every number.
+
+| Number | Definition | What it shows |
+|---|---|---|
+| TV | 0.5 x the sum over all tokens of abs(p_ref - p_cand) at one position, from 0 to 1 | The largest change in the probability of any set of tokens |
+| CVaR 10%, CVaR 1% | The mean TV of the worst 10% and the worst 1% of the positions: the worst ceil(share x N) of N | Damage that sits in a few positions |
+| Top-1 flips | Positions where the most likely token changed | How often greedy decoding would take another token |
+| Confident flips, 1 nat | Flips where the top logit of the reference led the second one by at least 1 nat | Real mistakes, without the harmless near ties |
+| Confident flips, 0.90 | Flips where the reference gave its top token at least 0.90 | The same, by probability |
+| LDD | How far the final hidden state moved, divided by its distance to the nearest decision boundary | Below 1 the top token cannot change |
+| KLD, dNLL | KL(p_ref, p_cand), and the change of the negative log-likelihood of the real next token | The usual numbers, kept for comparison |
+
+TV is reported as mean, p50, p95, p99 and max, KLD as mean, p99 and max, LDD as mean, p95, p99,
+max and the shares below 1 and at or above 1. The largest logit difference and the cosine
+similarity of the logit rows are reported too. A percentile is the nearest rank: the
+ceil(q x N)-th smallest value. The softmax and every sum are computed in float64.
+
+### Why the mean KLD and the PPL are not enough
+
+A mean hides a tail. One of the tests builds this case: 1,000 positions, and at 10 of them the
+candidate swaps the top two tokens, where the reference gave 0.6 and 0.2. The mean KLD is
+0.0044, its p99 is below 0.0001, the PPL moves by 1.1% and 99% of the top tokens agree.
+That passes a usual gate. CVaR 1% is 0.40 and all 10 flips are confident ones. In greedy decoding one flipped token
+changes the rest of the answer.
+
+A kernel bug often looks like this: wrong only at the edge of a tile, after a cache wraps, or
+in one row that overflows. A too coarse quantization of a few weights does the same.
+
+- KLD has no upper limit and no unit. TV runs from 0 to 1 and reads as a probability.
+- CVaR 1% tells whether there are broken positions. CVaR 10% tells whether the damage is local
+  or spread out.
+- A flip between two near-equal tokens is harmless. A flip where the reference led by 1 nat is not.
+- LDD tells how much room was left at the positions that did not flip.
+
+With fewer than 100 positions, CVaR 1% is just the worst position, and the report says so.
+
+### LDD
+
+LDD needs three more files: the hidden states after the final norm of both builds (`--h-ref`,
+`--h-cand`, each [T, D]) and the output embedding matrix of the reference (`--unembed`, [V, D]),
+as `.npy` or as raw float32 with `--hidden-dim D`. For every position it takes the top token `a`
+of the reference logits `U h_ref` and
+
+    rho = the smallest (z[a] - z[j]) / norm(u[a] - u[j]) over every other token j
+    LDD = norm(h_cand - h_ref) / rho
+
+`rho` is the distance from `h_ref` to the nearest point where another token ties the top one.
+So LDD below 1 proves that `U h_cand` has the same top token. This holds for the reference
+matrix `U` and a head without a bias. If the candidate also changes the output matrix, compare
+the logits as well. `--ldd-top-k K` looks only at the K rivals with the highest logits. That
+can only make `rho` larger, so the result is a lower bound of LDD and proves nothing. The
+report marks it. `--max-ldd X` fails the run when the largest LDD is above X. The engines have
+no option yet that writes these three files, so LDD has been run on made-up data only.
+
+### Files it reads
+
+| Format | Written by | Notes |
+|---|---|---|
+| `dump-ref` | `--dump-ref OUT.bin` of the `inkling2` engine, with `--prompt-ids` | Carries the tokens, so dNLL works. Also the row-selected form of `INK_KLD_TAIL` and `INK_KLD_STRIDE` |
+| `tf` | `--jobs JOBS.jsonl --out DIR` of the `q4lite` engine (`DIR/<id>.tf.bin`) | Whole rows only when the run had `--top` at least the vocabulary size. A top-K file is refused |
+| `raw` | `--dump-logits` of the `dsv41` and `hy4flash_gguf` engines, `--kld-eval N --dump-taps DIR` of the `nemochonk` engine (`kld_logits.bin`) | float32 rows with no header. Give `--vocab V` |
+| `npy` | numpy | A [T, V] array of float16, float32 or float64 |
+| `jsonl` | anything | One position per line: a list of logits, or `{"logits": [...], "target": id}` |
+
+The format is detected per file. `--targets FILE` gives the real next token of every row to
+dumps that carry none. A `dump-ref` file holds one more row than it has next tokens. The
+script scores that last row too; `--targets-only` leaves it out, as `--kld-eval` of the engine
+does. Both files must come from the same tokens, and the script refuses two `dump-ref` files
+that do not.
+
+The script uses numpy when it is installed and plain Python when it is not. Both give the same
+numbers: on 32 positions of 200,058 logits the largest difference was 4 parts in 10^13.
+On an Apple M5 Pro that run took 0.15 s with numpy 2.6 on Python 3.13 and 4.3 s with plain
+Python 3.9.
+The reader was checked against the layout in the engine source and against files written by the
+tests. It has not yet been run on a dump from a real model.
+
+The choice of TV, CVaR, LDD and confident flips follows the quality report that the
+[optiq](https://github.com/srose69/optiq) project describes in public. The script is written
+from the formulas above and shares no code with it.
+
 ## Honest use
 
 - A report describes one machine, one model, one set of weights and settings. Say which.
@@ -136,3 +230,4 @@ Compare a number with a published one only when the settings match.
     python3 -m unittest discover -s bench
 
 The tests start small local servers that imitate both APIs. They need no GPU and no network.
+The quality tests use hand-made logits and run their numpy half only when numpy is installed.

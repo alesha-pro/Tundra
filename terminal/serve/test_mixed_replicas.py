@@ -47,18 +47,24 @@ def test_groups(gpu, n, groups):
         assert not layer_split_of(child)
 
 
-def test_server_uses_one_replica_pool(monkeypatch):
+@pytest.mark.parametrize("enabled,masks", [(False, None), (True, [{3, 8}, {5, 10}]), (True, None)])
+def test_server_uses_one_replica_pool(monkeypatch, enabled, masks):
     from serve import server
 
     def spawn(exe, args, **kwargs):
         child = Child()
         child.cards = kwargs["env"]["CUDA_VISIBLE_DEVICES"]
+        child.cpus = kwargs["cpus"]
+        child.split = kwargs["env"]["STRATA_GPU_CPU_SPLIT"]
         child.args = args
         return child
 
+    monkeypatch.setenv("TUNDRA_GPU_CPU_SPLIT", "1")
+    monkeypatch.setenv("STRATA_GPU_CPU_SPLIT", "1")
+    monkeypatch.setattr("serve.replicas.cpu_sets", lambda n, use: masks if use else None)
     monkeypatch.setattr(server, "StrataEngine", spawn)
     cfg = dict(gpu=[0, 1, 2], arch="qwen4exp_q4_lite", backend="cuda",
-               args=["--native", "q.gguf"], drafting="off", replica_cpus=False, replica_shared_arena=False)
+               args=["--native", "q.gguf"], drafting="off", replica_cpus=enabled, replica_shared_arena=False)
     apply_serve_options(cfg, SimpleNamespace(split="mixed", replicas=2, kv_archive_gb=2))
     pool = server.start_replicas(cfg, gpu_groups(cfg), "tundra", [], False, offline=True)
     try:
@@ -66,11 +72,34 @@ def test_server_uses_one_replica_pool(monkeypatch):
         assert pool.mixed_widths == [2, 1]
         assert [e.cards for e in pool.engines] == ["0,1", "2"]
         for i, child in enumerate(pool.engines):
+            assert child.cpus == (masks[i] if masks else None)
+            assert child.split == ("0" if masks or not enabled else "1")
             assert ("--mixed-replica-pair" in child.args) == (i == 0)
             assert "--tp" not in child.args and "--layer-split" not in child.args
             assert child.args[child.args.index("--kv-archive-gb") + 1] == "2"
     finally:
         pool.close()
+
+
+@pytest.mark.parametrize("parent,expected", [({5, 7, 10}, [(0, {5, 10})]), ({7, 8}, [])])
+def test_replica_restart_keeps_narrower_parent_mask(monkeypatch, parent, expected):
+    from serve import server
+
+    applied = []
+
+    def spawn(*args, **kwargs):
+        kwargs["preexec_fn"]()
+        raise OSError("stop before exec")
+
+    monkeypatch.setattr(server.os, "sched_getaffinity", lambda pid: parent, raising=False)
+    monkeypatch.setattr(server.os, "sched_setaffinity", lambda pid, mask: applied.append((pid, mask)), raising=False)
+    monkeypatch.setattr(server, "engine_nice", lambda env: 0)
+    monkeypatch.setattr(server, "end_leftover_engines", lambda exe: None)
+    monkeypatch.setattr(server.oomd_pacer, "make_room", lambda args: None)
+    monkeypatch.setattr(server, "popen", spawn)
+    with pytest.raises(OSError, match="stop before exec"):
+        server.StrataEngine("tundra", [], cpus=[0, 3, 5, 10])
+    assert applied == expected
 
 
 @pytest.mark.parametrize("gpu", ["0,0,1", "0", "0,1,2,3,4", "-1,1,2"])

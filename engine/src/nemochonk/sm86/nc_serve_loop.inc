@@ -82,12 +82,17 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache = true)
         init_gate.apply_metadata_delimiters(*cv);
         init_gate.log_loaded("nemochonk", *cv);
     }
+    const std::string lora_info = eng.info_lora_adapters();
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d lora_count=%zu%s%s%s\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)pl.mtp_loaded, (int)eng.has_mmproj(),
+                eng.lora_loaded_count(),
+                lora_info.empty() ? "" : " lora_adapters=",
+                lora_info.c_str(),
+                eng.lora_loaded_count() > 0u ? " lora_dynamic_scales=1" : "");
     std::printf("READY %d stop hold\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -197,6 +202,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache = true)
             bool req_cvec_deadline_set = false;
             int req_cvec_deadline = opts.cvec_deadline;
             std::string req_cvec_err;
+            bool req_lora_scales_set = false;
+            std::vector<float> req_lora_scales;
+            std::string req_lora_err;
             std::vector<std::string> image_paths;
             std::string tok_csv;
             std::string tok;
@@ -265,6 +273,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache = true)
                             req_cvec_deadline = iv;
                             req_cvec_deadline_set = true;
                         }
+                    } else if (k == "lora_scales") {
+                        std::string lerr;
+                        if (!tundra::core::parse_lora_scales_delim(v, ',', req_lora_scales, lerr)) {
+                            req_lora_err = "invalid_lora_scales";
+                        } else {
+                            req_lora_scales_set = true;
+                        }
                     } else if (k == "image") {
                         image_paths.push_back(nc_decode_serve_path(v));
                     } else if (k == "hold") {
@@ -279,6 +294,26 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool prompt_cache = true)
                 std::printf("ERR %s\n", req_cvec_err.c_str());
                 std::fflush(stdout);
                 continue;
+            }
+            if (!req_lora_err.empty()) {
+                std::printf("ERR %s\n", req_lora_err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (req_lora_scales_set) {
+                std::string lerr;
+                if (!eng.set_lora_scales(req_lora_scales, lerr)) {
+                    std::printf("ERR invalid_lora_scales\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+            } else if (eng.lora_loaded_count() > 0u) {
+                std::string lerr;
+                if (!eng.set_lora_scales(eng.lora_default_scales(), lerr)) {
+                    std::printf("ERR invalid_lora_scales\n");
+                    std::fflush(stdout);
+                    continue;
+                }
             }
             if (prefill_only) max_new = 0;
 

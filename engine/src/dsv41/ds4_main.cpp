@@ -38,6 +38,7 @@
 #include "strata/platform/io_priority.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_slotmeta.hpp"
+#include "tundra/core/lora.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -122,7 +123,7 @@ void usage() {
                  "           [--kv-type F | --kv-type=F | --kv F] auto (FP8 + FP4), bf16, fp16, fp8, q8/int8, q4/int4\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
-                 "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--decode-graphs on|off] [--parallel N (--serve: N conversations at once)]\n"
+                 "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--decode-graphs on|off] [--parallel N (--serve: N conversations at once)] [--lora FILE[:SCALE]]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
                  "           | --pack-info)\n");
@@ -486,6 +487,7 @@ struct Req {
     int pen_n = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     bool cache_prompt = true;
+    std::string lora_scales;
     std::string file;   // GENI: the pictures
     std::vector<int> ids;
 };
@@ -634,6 +636,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "penalty_freq") r.pen_freq = std::strtof(v.c_str(), nullptr);
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
         else if (k == "cache_prompt") r.cache_prompt = std::atoi(v.c_str()) != 0;
+        else if (k == "lora_scales") r.lora_scales = v;
         else if (k == "rid") r.rid = std::atoll(v.c_str());
     }
     return !r.ids.empty() && (!geni || !r.file.empty());
@@ -702,11 +705,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::vector<int32_t> tokens;
         std::string path;                            // empty: the state is in data (RAM)
         uint64_t bytes = 0, used = 0;
+        uint64_t lora_digest = 0;
+        std::string identity;
         std::shared_ptr<std::vector<uint8_t>> data;   // the RAM slot's bytes (null: a file slot)
         std::vector<int64_t> cks;                     // the positions short of its end it can be taken back at
     };
     std::vector<Slot> slots;
     uint64_t slot_clock = 0, slot_seq = 0;
+    uint64_t live_lora_digest = m.lora_digest();
     const std::string slot_identity = m.slot_identity();
     const auto note = [&](const std::string& msg) {
         std::fprintf(stderr, "ds4 slots: %s\n", msg.c_str());
@@ -719,14 +725,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         return std::string(s);
     };
     const auto meta_of = [](const std::string& bin) { return bin.substr(0, bin.size() - 4) + ".meta"; };
-    const auto meta_write = [&](const std::string& path, const std::vector<int32_t>& toks, uint64_t bytes,
-                                const std::vector<int64_t>& cks) -> bool {
-        return strata::ds4::slotmeta::write(path, slot_identity, toks, bytes, cks);
+    const auto meta_write = [&](const std::string& path, const std::string& id, const std::vector<int32_t>& toks,
+                                uint64_t bytes, const std::vector<int64_t>& cks) -> bool {
+        return strata::ds4::slotmeta::write(path, id, toks, bytes, cks);
     };
     // a .meta of this model -> its tokens and the slot's size (false: foreign, damaged or not this model's)
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
                                std::vector<int64_t>& cks) -> bool {
-        return strata::ds4::slotmeta::read(path, slot_identity, m.max_context(), toks, bytes, cks);
+        return strata::ds4::slotmeta::read(path, m.slot_identity(), m.max_context(), toks, bytes, cks);
     };
     const auto slot_age_days = [](const std::string& p) {
         std::error_code ec;
@@ -807,7 +813,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
         }
         fs::rename(path + ".tmp", path, ec);
-        if (ec || !meta_write(meta_of(path), s.tokens, s.data->size(), s.cks)) {
+        if (ec || !meta_write(meta_of(path), s.identity, s.tokens, s.data->size(), s.cks)) {
             std::filesystem::remove(path + ".tmp", ec);
             std::filesystem::remove(path, ec);
             std::fprintf(stderr, "ds4 slots: writing %s failed\n", path.c_str());
@@ -827,6 +833,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const auto t0 = std::chrono::steady_clock::now();
         auto buf = std::make_shared<std::vector<uint8_t>>();
         std::string e;
+        const uint64_t cur_digest = m.lora_digest();
+        const std::string cur_id = m.slot_identity();
         const uint64_t bytes = m.slot_save(*buf, e);   // (a state unchanged since it was taken refuses here: nothing
         if (bytes == 0) {                             // changes, its slot stays)
             if (e != "it is already set aside")
@@ -835,9 +843,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             return;
         }
         for (size_t i = slots.size(); i-- > 0;)   // an earlier state of this conversation is superseded
-            if (slots[i].tokens.size() <= t.size() && std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()))
+            if (slots[i].lora_digest == cur_digest && slots[i].identity == cur_id &&
+                slots[i].tokens.size() <= t.size() && std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()))
                 slot_drop(i);
-        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions()});
+        slots.push_back({t, "", bytes, ++slot_clock, cur_digest, cur_id, nullptr, m.check_positions()});
         slots.back().data = buf;
         while (true) {   // past the cap: the least recently used conversation in RAM to the folder, or gone
             int ram = 0, disk = 0;
@@ -866,11 +875,18 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const auto slot_take = [&](const std::vector<int>& prompt, size_t floor, bool& whole) -> size_t {
         whole = false;
         if (slot_max <= 0 || prompt.size() < 2) return 0;
+        const uint64_t cur_lora = m.lora_digest();
+        std::vector<size_t> match_idx;
         std::vector<strata::ds4::slotmeta::Cand> cands;
-        for (const Slot& sl : slots) cands.push_back({&sl.tokens, &sl.cks});
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].lora_digest != cur_lora) continue;
+            match_idx.push_back(i);
+            cands.push_back({&slots[i].tokens, &slots[i].cks});
+        }
         size_t len = 0;
-        const size_t best = strata::ds4::slotmeta::pick(cands, prompt, floor, &len);
-        if (best == SIZE_MAX) return 0;
+        const size_t best_rel = strata::ds4::slotmeta::pick(cands, prompt, floor, &len);
+        if (best_rel == SIZE_MAX) return 0;
+        const size_t best = match_idx[best_rel];
         const size_t whole_len = slots[best].tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
         const bool ram = slots[best].data != nullptr;
@@ -929,6 +945,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::vector<int32_t> tokens;
         std::vector<uint8_t> data;
         uint64_t used = 0;
+        uint64_t lora_digest = 0;
     };
     std::vector<Prefix> prefixes;
     uint64_t prefix_clock = 0;
@@ -937,8 +954,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const size_t prefix_min = (size_t) std::max(1.0, env_num("STRATA_DS4_PREFIX_MIN", 1024));
     // the longest kept start the prompt begins with, past `floor` tokens and short of its last token (none: -1)
     const auto prefix_find = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor) -> int {
+        const uint64_t cur_lora = m.lora_digest();
         int best = -1;
         for (size_t i = 0; i < prefixes.size(); ++i) {
+            if (prefixes[i].lora_digest != cur_lora) continue;
             const auto& t = prefixes[i].tokens;
             if (t.size() <= floor || t.size() + 1 > prompt.size() ||
                 (best >= 0 && t.size() <= prefixes[(size_t) best].tokens.size()))
@@ -953,11 +972,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // the state as the read keeps it at a shared start: kept apart (a copy of it), unless it already is
     // (at > 0: the state as it stood at that restore point of the read, which went on past it - no stop at the start)
     const auto prefix_keep = [&](size_t at = 0) {
+        const uint64_t cur_lora = m.lora_digest();
         const std::vector<int32_t> t = at > 0 ? std::vector<int32_t>(m.tokens().begin(), m.tokens().begin() + (long) at)
                                               : m.tokens();
         if (prefix_max <= 0 || t.size() < prefix_min) return;
         for (Prefix& p : prefixes)
-            if (p.tokens == t) {
+            if (p.lora_digest == cur_lora && p.tokens == t) {
                 p.used = ++prefix_clock;
                 return;
             }
@@ -972,6 +992,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (bytes > prefix_budget) return;
         p.tokens = t;
         p.used = ++prefix_clock;
+        p.lora_digest = cur_lora;
         prefixes.push_back(std::move(p));
         uint64_t total = 0;
         for (const Prefix& x : prefixes) total += x.data.size();
@@ -1053,7 +1074,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             uint64_t total = 0;
             for (auto& fd : found) {
                 total += fd.bytes;
-                slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, nullptr, std::move(fd.cks)});
+                slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, live_lora_digest, slot_identity, nullptr, std::move(fd.cks)});
             }
             std::string msg = "folder " + slot_dir.string() + ": " + std::to_string(slots.size()) +
                               " conversation(s) kept from earlier runs (" + gb(total) + ")";
@@ -1507,6 +1528,49 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fflush(stdout);
             continue;
         }
+        const auto resolve_req_lora = [&](const Req& req, std::vector<float>& out_scales, std::string& lerr) -> bool {
+            if (!req.lora_scales.empty()) {
+                if (m.lora_loaded_count() == 0) {
+                    lerr = "lora_scales requested, but no LoRA adapters are loaded";
+                    return false;
+                }
+                if (!tundra::core::parse_lora_scales_delim(req.lora_scales, ',', out_scales, lerr)) return false;
+                if (out_scales.size() != m.lora_loaded_count()) {
+                    lerr = "lora_scales count mismatch";
+                    return false;
+                }
+                return true;
+            }
+            out_scales = m.lora_default_scales();
+            return true;
+        };
+        {
+            std::vector<float> req_scales;
+            std::string lerr;
+            uint64_t next_lora = live_lora_digest;
+            if (!resolve_req_lora(r, req_scales, lerr) ||
+                (!req_scales.empty() && !m.preview_lora_scales(req_scales, next_lora, lerr))) {
+                std::printf("ERR %s\n", lerr.c_str());
+                std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
+                std::fflush(stdout);
+                continue;
+            }
+            if (!req_scales.empty() && !m.lora_scales_match(req_scales)) {
+                if (next_lora != live_lora_digest) {
+                    // Persist/evict the previous KV state under its OWN LoRA identity before changing banks.
+                    if (held.empty()) slot_put("");
+                    m.reset();
+                    held.clear();
+                }
+                if (!m.set_lora_scales(req_scales, lerr)) {
+                    std::printf("ERR %s\n", lerr.c_str());
+                    std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.ids.size());
+                    std::fflush(stdout);
+                    continue;
+                }
+                live_lora_digest = m.lora_digest();
+            }
+        }
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
         Prompt P;
         if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
@@ -1938,19 +2002,68 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             read_line.insert(at, a);
         };
         // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
-        const auto admit = [&](const std::string& ln) {
+        // Returns true if consumed (admitted or rejected), false if deferred back onto `waiting` (caller must break).
+        const auto admit = [&](const std::string& ln) -> bool {
             const bool geni = ln.rfind("GENI ", 0) == 0;
             auto a = std::make_unique<Act>();
             Req& r = a->r;
             if (!parse_gen(ln, r, geni)) {
                 std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
                 std::fflush(stdout);
-                return;
+                return true;
             }
             if (r.rid < 0) {
                 std::printf("ERR this engine runs several conversations: GEN needs rid=<id>\n");
                 std::fflush(stdout);
-                return;
+                return true;
+            }
+            if (!r.lora_scales.empty() || m.lora_loaded_count() > 0) {
+                std::vector<float> req_scales;
+                std::string lerr;
+                bool l_ok = true;
+                uint64_t next_lora = m.lora_digest();
+                if (!r.lora_scales.empty()) {
+                    if (m.lora_loaded_count() == 0) {
+                        lerr = "lora_scales requested, but no LoRA adapters are loaded";
+                        l_ok = false;
+                    } else if (!tundra::core::parse_lora_scales_delim(r.lora_scales, ',', req_scales, lerr) ||
+                               req_scales.size() != m.lora_loaded_count()) {
+                        if (lerr.empty()) lerr = "lora_scales count mismatch";
+                        l_ok = false;
+                    }
+                } else {
+                    req_scales = m.lora_default_scales();
+                }
+                if (l_ok && !req_scales.empty() && !m.preview_lora_scales(req_scales, next_lora, lerr)) {
+                    l_ok = false;
+                }
+                if (!l_ok) {
+                    std::printf("ERR %lld %s\n", r.rid, lerr.c_str());
+                    std::printf("DONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.ids.size());
+                    std::fflush(stdout);
+                    return true;
+                }
+                if (!req_scales.empty() && !m.lora_scales_match(req_scales)) {
+                    if (!acts.empty()) {
+                        // Defer differing scale vector until in-flight parallel sequences drain;
+                        // return false so admit_waiting breaks instead of spinning.
+                        waiting.push_front(ln);
+                        return false;
+                    }
+                    const uint64_t prev_lora = m.lora_digest();
+                    if (!m.set_lora_scales(req_scales, lerr)) {
+                        std::printf("ERR %lld %s\n", r.rid, lerr.c_str());
+                        std::printf("DONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.ids.size());
+                        std::fflush(stdout);
+                        return true;
+                    }
+                    if (m.lora_digest() != prev_lora) {
+                        for (int s = 0; s < nseq; ++s) {
+                            bind(s);
+                            m.reset();
+                        }
+                    }
+                }
             }
             // the conversation: the idle one the prompt reuses the most of (its whole state continued, else a
             // checkpoint it can go back to), else an empty one, else the least recently used
@@ -1975,7 +2088,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             if (best < 0) {   // (the server gives each conversation one request: a request over that waits)
                 waiting.push_front(ln);
-                return;
+                return false;
             }
             bind(best);
             seq_used[(size_t) best] = ++use_clock;
@@ -1983,7 +2096,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const long long rid = r.rid;
             if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
                 in.forget(rid);
-                return;
+                return true;
             }
             a->seq = best;
             a->reading = true;
@@ -1991,7 +2104,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 read_turn(*a, r.ids.size(), false);
                 if (a->ended) {
                     in.forget(rid);
-                    return;
+                    return true;
                 }
             }
             seq_rid[(size_t) best] = rid;
@@ -2003,6 +2116,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             if (a->reading) join_read(a.get());
             acts.push_back(std::move(a));
+            return true;
         };
         // the loop's events (ds4_evt.hpp, Project Maya #587), run one at a time on this thread: the reader's lines, then the
         // turns - a token of every answer running (a round), or the next prompt's piece, in turn.  A line outranks a
@@ -2017,7 +2131,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             while (!quit && !waiting.empty() && std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
                 const std::string g = waiting.front();
                 waiting.pop_front();
-                admit(g);
+                if (!admit(g)) break;
             }
         };
         // the next prompt in line reads a piece (its first token picked once it is all read), then goes to the back.
@@ -2787,6 +2901,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--lora") o.lora_specs.push_back(val("--lora"));
+        else if (a.rfind("--lora=", 0) == 0) o.lora_specs.push_back(a.substr(7));
         else if (a == "--multi-check") multi_check = true;   // (tests: --parallel's rows against each alone)
         else if (a == "--pack-info") pack_info_mode = true;
         else if (a == "--help" || a == "-h") {
@@ -2835,6 +2951,56 @@ int main(int argc, char** argv) {
     if (o.profile == "none") o.profile.clear();
     o.vision_only = !enc_rgb.empty();
     o.vision_lazy = serve_mode && !vision_resident && !o.vision_only;   // (--vision-lazy is the same as the default; kept for configs that name it)
+    o.lora_serve_mode = serve_mode;
+    if (o.lora_specs.empty()) {
+        const char* env_lora = std::getenv("TUNDRA_LORA");
+        if (!env_lora || !*env_lora) env_lora = std::getenv("STRATA_LORA");
+        if (env_lora && *env_lora) {
+            std::string raw(env_lora);
+            std::size_t pos = 0;
+            while (pos < raw.size()) {
+                std::size_t end = raw.find(';', pos);
+                if (end == std::string::npos) end = raw.size();
+                std::string tok = raw.substr(pos, end - pos);
+                if (!tok.empty()) o.lora_specs.push_back(std::move(tok));
+                pos = end + 1;
+            }
+        }
+    }
+    if (!o.lora_specs.empty()) {
+        const char* env_scale = std::getenv("TUNDRA_LORA_SCALE");
+        if (!env_scale || !*env_scale) env_scale = std::getenv("STRATA_LORA_SCALE");
+        if (env_scale && *env_scale) {
+            std::vector<tundra::core::LoraArgSpec> parsed;
+            parsed.reserve(o.lora_specs.size());
+            std::string serr;
+            for (const std::string& sp : o.lora_specs) {
+                tundra::core::LoraArgSpec item;
+                if (!tundra::core::parse_lora_arg(sp, item, serr)) {
+                    std::fprintf(stderr, "maya-ds4: lora: %s\n", serr.c_str());
+                    return 2;
+                }
+                parsed.push_back(std::move(item));
+            }
+            if (!tundra::core::apply_lora_scale_env(env_scale, parsed, 0u, serr)) {
+                std::fprintf(stderr, "maya-ds4: %s\n", serr.c_str());
+                return 2;
+            }
+            o.lora_specs.clear();
+            for (const auto& item : parsed) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(item.scale));
+                o.lora_specs.push_back(item.path + ":" + buf);
+            }
+        }
+    } else {
+        const char* env_scale = std::getenv("TUNDRA_LORA_SCALE");
+        if (!env_scale || !*env_scale) env_scale = std::getenv("STRATA_LORA_SCALE");
+        if (env_scale && *env_scale) {
+            std::fprintf(stderr, "maya-ds4: TUNDRA_LORA_SCALE requires TUNDRA_LORA or --lora\n");
+            return 2;
+        }
+    }
     strata::ds4::Model m;
     std::string err;
     if (!m.load(o, err)) {

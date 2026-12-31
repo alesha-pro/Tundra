@@ -5,6 +5,7 @@ if sys.platform == "win32":
     # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
     sys.modules["_wmi"] = None
 
+import json
 import re
 from pathlib import Path
 
@@ -14,6 +15,21 @@ SCHEMA_VERSION = 1
 #: downstream/ci/test_product_version.py keeps them equal). `version()` below is the files' build number, which the engine-compatibility
 #: checks compare against the model tables, so it stays numeric and is not shown to people.
 PRODUCT_VERSION = "0.2.2"
+
+
+def installed_version() -> tuple[str, str | None]:
+    """Return (version, channel) from packaged install-meta.json when present, else (PRODUCT_VERSION, None)."""
+    meta_path = Path(__file__).resolve().parents[2] / "install-meta.json"
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return PRODUCT_VERSION, None
+    if isinstance(data, dict) and data.get("product") == "tundra":
+        ver = data.get("version")
+        if isinstance(ver, str) and ver.strip():
+            channel = data.get("channel")
+            return ver.strip(), (str(channel) if isinstance(channel, str) and channel.strip() else None)
+    return PRODUCT_VERSION, None
 
 def version() -> str:
     """The terminal's version: the VERSION file of an archive, else the source tree's CMake project version."""

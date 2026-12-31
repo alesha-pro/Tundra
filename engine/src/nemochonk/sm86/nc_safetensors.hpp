@@ -26,7 +26,9 @@ struct TensorLoc {
     std::vector<int64_t> shape;
     uint64_t abs_offset = 0;  // byte offset from start of shard file
     uint64_t nbytes = 0;
-    int col_rank = -1;  // read one quarter of each physical row
+    int col_rank = -1;        // >=0 when column-sliced across TP ranks
+    uint64_t full_nbytes = 0; // original un-sliced tensor byte size (when col_rank >= 0)
+    size_t col_byte_off = 0;  // byte offset inside each row (when col_rank >= 0)
 };
 
 struct SafetensorsDir {
@@ -112,49 +114,120 @@ struct SafetensorsDir {
         return it == tensors.end() ? nullptr : &it->second;
     }
 
-    // Apply exactly once, to a private Nano checkpoint index per rank. W1
-    // and head slices are contiguous. W2 columns include the scale columns.
-    bool select_rank(int rank,bool replicated,std::string& err){
-        for(auto& item:tensors){
-            auto& name=item.first;
+    // Exact aligned partition for TP2, TP3, TP4.
+    // Returns {offset, length} along an axis of `total` elements with unit granularity `align`.
+    static std::pair<int64_t, int64_t> tp_slice_range(int64_t total, int tp_size, int rank, int64_t align) {
+        if (total % tp_size == 0) {
+            int64_t len = total / tp_size;
+            return {static_cast<int64_t>(rank) * len, len};
+        }
+        int64_t units = total / align;
+        int64_t base = units / tp_size;
+        int64_t rem = units % tp_size;
+        int64_t u_off = static_cast<int64_t>(rank) * base + std::min<int64_t>(rank, rem);
+        int64_t u_len = base + (rank < rem ? 1 : 0);
+        return {u_off * align, u_len * align};
+    }
+
+    // Apply exactly once, to a private Nano checkpoint index per rank (tp_size in {2, 3, 4}).
+    // W1 and head slices are contiguous. W2 columns include the scale columns.
+    bool select_rank(int rank, bool replicated, std::string& err, int tp_size = 4) {
+        if (tp_size < 2 || tp_size > 4 || rank < 0 || rank >= tp_size) {
+            err = "invalid tp_size/rank";
+            return false;
+        }
+        for (auto& item : tensors) {
+            auto& name = item.first;
             // The root encodes a photograph once, then broadcasts the full
             // embedding rows. Do not slice Pixtral QKV with the text trunk.
             if (name.rfind("vision_encoder.", 0) == 0) continue;
-            auto& loc=item.second;
-            auto has=[&](const char* s){return name.find(s)!=std::string::npos;};
-            int axis=-1;
-            if(name=="output.weight")axis=0;
-            if(has(".attention.") && !has(".indexer.")){
-                if(has(".wo."))axis=1;
-                else if((has(".wk.")||has(".wv.")) && loc.shape.at(0)==256)continue;
-                else axis=0;
+            auto& loc = item.second;
+            auto has = [&](const char* s) { return name.find(s) != std::string::npos; };
+            int axis = -1;
+            int64_t align = 1;
+            if (name == "output.weight") {
+                axis = 0;
+                align = 64;
             }
-            if(has(".experts.") || has(".ffn.ffn.") || (!replicated && has(".shared_experts."))){
-                if(has(".w1."))axis=0;
-                if(has(".w2."))axis=1;
+            if (has(".attention.") && !has(".indexer.")) {
+                if (has(".wo.")) {
+                    axis = 1;
+                    // DSA wo has shape [3072, 4096] (16 heads x 256) or scale [3072, 128] (16 heads x 8).
+                    // GDP wo has shape [3072, 1536] (24 heads x 64) or scale [3072, 48] (divisible by 2,3,4).
+                    if (loc.shape.size() > 1 && loc.shape[1] == 4096) align = 256;
+                    else if (loc.shape.size() > 1 && loc.shape[1] == 128) align = 8;
+                } else if ((has(".wk.") || has(".wv.")) && loc.shape.at(0) == 256) {
+                    continue;
+                } else {
+                    axis = 0;
+                    // DSA wq has shape [4096, 3072] (16 heads x 256); GDP shapes are divisible by 2,3,4.
+                    if (!loc.shape.empty() && loc.shape[0] == 4096 && has(".wq.")) align = 256;
+                }
             }
-            if(axis<0)continue;
-            if(loc.shape.size()<=size_t(axis)||loc.shape[axis]%4||loc.nbytes%4){
-                err="invalid rank slice: "+name;return false;
+            if (has(".experts.") || has(".ffn.ffn.") || (!replicated && has(".shared_experts."))) {
+                const bool align_moe = has(".experts.") || (!replicated && has(".shared_experts."));
+                if (has(".w1.")) {
+                    axis = 0;
+                    if (align_moe) align = 64;
+                }
+                if (has(".w2.")) {
+                    axis = 1;
+                    if (align_moe) {
+                        // w2 packed [*, 2048] -> align 32 bytes (64 cols); w2 scale [*, 128] -> align 2 bytes (64 cols)
+                        if (loc.shape.size() > 1 && loc.shape[1] == 2048) align = 32;
+                        else if (loc.shape.size() > 1 && loc.shape[1] == 128) align = 2;
+                        else align = 64;
+                    }
+                }
             }
-            loc.shape[axis]/=4;
-            loc.nbytes/=4;
-            if(axis==0)loc.abs_offset+=rank*loc.nbytes;
-            else loc.col_rank=rank;
+            if (axis < 0) continue;
+            if (loc.shape.size() <= static_cast<size_t>(axis)) {
+                err = "invalid rank slice rank: " + name;
+                return false;
+            }
+            const int64_t total_dim = loc.shape[axis];
+            if (total_dim % tp_size != 0 && (align <= 0 || total_dim % align != 0)) {
+                err = "invalid rank slice align: " + name;
+                return false;
+            }
+            auto [off, len] = tp_slice_range(total_dim, tp_size, rank, align);
+            if (loc.nbytes % static_cast<uint64_t>(total_dim) != 0) {
+                err = "invalid rank slice bytes: " + name;
+                return false;
+            }
+            const uint64_t elem_stride_bytes = loc.nbytes / static_cast<uint64_t>(total_dim);
+            const uint64_t full_bytes = loc.nbytes;
+            loc.shape[axis] = len;
+            loc.nbytes = static_cast<uint64_t>(len) * elem_stride_bytes;
+            if (axis == 0) {
+                loc.abs_offset += static_cast<uint64_t>(off) * elem_stride_bytes;
+            } else {
+                loc.col_rank = rank;
+                loc.full_nbytes = full_bytes;
+                // elem_stride_bytes is across ALL rows; divide by rows for per-row byte offset
+                const uint64_t rows = static_cast<uint64_t>(loc.shape[0]);
+                const uint64_t row_bytes = full_bytes / rows;
+                loc.col_byte_off = static_cast<size_t>((static_cast<uint64_t>(off) * row_bytes) / static_cast<uint64_t>(total_dim));
+            }
         }
         return true;
     }
 
     bool read_into(const TensorLoc& loc, void* dst, size_t expected_bytes, std::string& err) const {
-        if(loc.col_rank>=0 && loc.nbytes==expected_bytes){
-            TensorLoc all=loc;
-            all.nbytes*=4;
-            all.col_rank=-1;
+        if (loc.col_rank >= 0 && loc.nbytes == expected_bytes) {
+            TensorLoc all = loc;
+            all.nbytes = loc.full_nbytes;
+            all.col_rank = -1;
             std::unique_ptr<uint8_t[]> tmp(new uint8_t[all.nbytes]);
-            if(!read_into(all,tmp.get(),all.nbytes,err))return false;
-            size_t pitch=loc.nbytes/loc.shape[0];
-            for(size_t row=0;row<size_t(loc.shape[0]);row++)
-                std::memcpy(static_cast<uint8_t*>(dst)+row*pitch,tmp.get()+(4*row+loc.col_rank)*pitch,pitch);
+            if (!read_into(all, tmp.get(), all.nbytes, err)) return false;
+            const size_t rows = static_cast<size_t>(loc.shape[0]);
+            const size_t full_pitch = static_cast<size_t>(all.nbytes / rows);
+            const size_t slice_pitch = static_cast<size_t>(loc.nbytes / rows);
+            const size_t byte_off = loc.col_byte_off;
+            for (size_t row = 0; row < rows; ++row) {
+                std::memcpy(static_cast<uint8_t*>(dst) + row * slice_pitch,
+                            tmp.get() + row * full_pitch + byte_off, slice_pitch);
+            }
             return true;
         }
         if (loc.nbytes != expected_bytes) {

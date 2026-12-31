@@ -58,6 +58,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import urllib.parse
 import urllib.request
 import uuid
 from http.client import HTTPException
@@ -348,6 +349,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     origin_allowed,
     origins_of,
     parse_config_text,
+    parse_lora_scale_value,
     read_config,
     mtp_greedy_default,
     request_asks_sampling,
@@ -356,6 +358,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     split_joined_args,
     tool_call_recovery_setting,
     undeclared_tool_calls_setting,
+    validate_lora_scales_shape,
     warn_budget_over_ram,
     warn_tight_ram,
     with_component_engine,
@@ -622,12 +625,302 @@ PEER_STALL_S = _timeout_env("STRATA_PEER_STALL_S", 120.0)
 # ------------------------------------------------------------------------------------------------ engines
 
 
+LORA_RESOLVED_KEY = "_resolved_lora_scales"
+LORA_EXPLICIT_KEY = "_lora_scales_explicit"
+LORA_FORCE_SEND_KEY = "_lora_scales_force_send"
+LORA_SIGNATURE_KEY = "_lora_adapter_signature"
+_LORA_ASCII_INT = re.compile(r"[+-]?[0-9]+")
+
+
+class LoraCompatibilityError(ValueError):
+    """Raised when a selected worker no longer matches a request's validated dynamic LoRA signature."""
+
+
+def lora_adapter_signature(adapters: list[dict] | None) -> tuple[tuple[str, float], ...]:
+    """Canonical ordered `(name, default_scale)` signature for dynamic LoRA compatibility checks."""
+    if not adapters:
+        return ()
+    return tuple((str(a["name"]), float(a["default_scale"]) + 0.0) for a in adapters)
+
+
+def format_lora_adapters_info(adapters: list[dict]) -> str:
+    """Serialize normalized LoRA adapter descriptors in `INFO lora_adapters=...` format."""
+    return ",".join(
+        f"{urllib.parse.quote(str(a['name']), safe='')}:{float(a['default_scale']) + 0.0!r}"
+        for a in adapters
+    )
+
+
+def canonical_lora_adapter_name(path: str) -> str:
+    """Canonical adapter name matching C++ tundra::core::lora_canonical_adapter_name()."""
+    base = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if base.lower().endswith(".gguf") and len(base) > 5:
+        base = base[:-5]
+    if base.lower().endswith(".lora") and len(base) > 5:
+        base = base[:-5]
+    return base or "adapter"
+
+
+def parse_lora_adapters_info(text: str) -> list[dict]:
+    """Parse `INFO lora_adapters=name0:scale0,name1:scale1` into normalized adapter descriptors."""
+    out: list[dict] = []
+    for raw in str(text or "").split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        name_enc, sep, scale_str = tok.rpartition(":")
+        if not sep:
+            name = urllib.parse.unquote(tok)
+            scale = 1.0
+        else:
+            name = urllib.parse.unquote(name_enc)
+            scale = parse_lora_scale_value(scale_str, "INFO lora_adapters")
+        if not name:
+            name = f"adapter_{len(out)}"
+        out.append({"name": name, "default_scale": scale, "aliases": (name,)})
+    return out
+
+
+def lora_adapters_from_args(args: list[str] | tuple[str, ...] | None) -> list[dict]:
+    """Extract loaded LoRA adapters from engine startup `--lora` arguments when INFO does not list them."""
+    if not args:
+        return []
+    shared = modular_env.flags()
+    specs: list[str] = []
+    words = [str(a) for a in args]
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == "--lora" and i + 1 < len(words):
+            specs.append(words[i + 1])
+            i += 2
+            continue
+        if w.startswith("--lora="):
+            specs.append(w[7:])
+        i += 1
+    out: list[dict] = []
+    for spec in specs:
+        path = spec
+        scale = 1.0
+        if shared is not None:
+            try:
+                parsed = shared.parse_lora(spec)
+                path, scale = parsed.path, float(parsed.scale) + 0.0
+            except ValueError:
+                pass
+        else:
+            head, sep, tail = spec.rpartition(":")
+            if sep and "/" not in tail and "\\" not in tail:
+                try:
+                    scale = parse_lora_scale_value(tail, "--lora")
+                    path = head
+                except ValueError:
+                    pass
+        canon = canonical_lora_adapter_name(path)
+        base = str(path).replace("\\", "/").rsplit("/", 1)[-1]
+        aliases = tuple(dict.fromkeys(x for x in (canon, base, path) if x))
+        out.append({"name": canon, "default_scale": scale, "aliases": aliases})
+    return out
+
+
+def _normalize_lora_adapter_entry(entry, index: int) -> dict:
+    if isinstance(entry, dict):
+        name = str(entry.get("name") or f"adapter_{index}")
+        scale = parse_lora_scale_value(
+            entry.get("default_scale", entry.get("scale", 1.0)),
+            f"lora_adapters[{index}]",
+        )
+        raw_aliases = entry.get("aliases")
+        aliases = tuple(dict.fromkeys([name, *(str(a) for a in (raw_aliases or ()) if a)]))
+        return {"name": name, "default_scale": scale, "aliases": aliases}
+    if isinstance(entry, (tuple, list)) and len(entry) >= 1:
+        name = str(entry[0])
+        scale = parse_lora_scale_value(entry[1] if len(entry) >= 2 else 1.0, f"lora_adapters[{index}]")
+        return {"name": name, "default_scale": scale, "aliases": (name,)}
+    if isinstance(entry, str):
+        parsed = parse_lora_adapters_info(entry)
+        if parsed:
+            return parsed[0]
+    raise ValueError(f"lora_adapters[{index}]: invalid adapter entry")
+
+
+def _single_engine_dynamic_lora_adapters(engine) -> tuple[list[dict], bool]:
+    """Return `(adapters, supports_dynamic_scales)` for a single worker engine.
+
+    Dynamic per-request `lora_scales` requires an explicit runtime capability
+    advertisement (`INFO ... lora_dynamic_scales=1`) from the worker handshake;
+    static launch `--lora` argv or metadata alone MUST NOT imply dynamic scale support.
+    """
+    info = getattr(engine, "info", None) or {}
+    dyn = info.get("lora_dynamic_scales")
+    if dyn not in (1, True, "1"):
+        return [], False
+    if isinstance(info.get("lora_adapters_list"), list):
+        adapters = [_normalize_lora_adapter_entry(e, i) for i, e in enumerate(info["lora_adapters_list"])]
+        return (adapters, bool(adapters))
+    raw_info = info.get("lora_adapters")
+    if isinstance(raw_info, str) and raw_info.strip():
+        adapters = parse_lora_adapters_info(raw_info)
+        return (adapters, bool(adapters))
+    if isinstance(raw_info, list):
+        adapters = [_normalize_lora_adapter_entry(e, i) for i, e in enumerate(raw_info)]
+        return (adapters, bool(adapters))
+    direct = getattr(engine, "lora_adapters", None)
+    if isinstance(direct, list):
+        adapters = [_normalize_lora_adapter_entry(e, i) for i, e in enumerate(direct)]
+        return (adapters, bool(adapters))
+    return [], False
+
+
+def has_lora_request_constraint(sampling: dict | None) -> bool:
+    """Return True if `sampling` carries validated dynamic LoRA scale state."""
+    if not isinstance(sampling, dict):
+        return False
+    return bool(
+        sampling.get(LORA_SIGNATURE_KEY)
+        or sampling.get(LORA_EXPLICIT_KEY)
+        or sampling.get(LORA_FORCE_SEND_KEY)
+        or effective_lora_key(sampling) is not None
+    )
+
+
+def worker_matches_lora_request(worker, sampling: dict | None) -> bool:
+    """Return True iff `worker` matches `sampling`'s validated dynamic LoRA capability and ordered adapters."""
+    if not has_lora_request_constraint(sampling):
+        return True
+    adapters, dyn_ok = engine_dynamic_lora_adapters(worker)
+    if not dyn_ok or not adapters:
+        return False
+    sig = (sampling or {}).get(LORA_SIGNATURE_KEY)
+    if sig is not None:
+        return lora_adapter_signature(adapters) == tuple(sig)
+    vals = effective_lora_key(sampling)
+    if vals is not None and len(vals) != len(adapters):
+        return False
+    return True
+
+
+def verify_worker_lora_request(worker, sampling: dict | None) -> None:
+    """Enforce validated dynamic LoRA compatibility on the actually selected worker before GEN."""
+    if not has_lora_request_constraint(sampling):
+        return
+    adapters, dyn_ok = engine_dynamic_lora_adapters(worker)
+    if not dyn_ok or not adapters:
+        raise LoraCompatibilityError(
+            "lora_scales: selected worker does not advertise dynamic LoRA scale support"
+        )
+    sig = (sampling or {}).get(LORA_SIGNATURE_KEY)
+    if sig is not None and lora_adapter_signature(adapters) != tuple(sig):
+        raise LoraCompatibilityError(
+            "lora_scales: selected worker adapter configuration no longer matches the validated request"
+        )
+    vals = effective_lora_key(sampling)
+    if vals is not None and len(vals) != len(adapters):
+        raise LoraCompatibilityError(
+            f"lora_scales: selected worker expects {len(adapters)} adapter scale(s), got {len(vals)}"
+        )
+
+
+def engine_dynamic_lora_adapters(engine) -> tuple[list[dict], bool]:
+    """Return `(adapters, supports_dynamic_scales)` for a single engine or replica pool.
+
+    For replica pools (including mixed replicas), EVERY living replica must
+    advertise dynamic `lora_scales` support with matching adapter metadata.
+    """
+    members = getattr(engine, "engines", None)
+    if isinstance(members, (list, tuple)) and members:
+        living = [e for e in members if getattr(e, "alive", lambda: True)()]
+        pool = living if living else list(members)
+        first_adapters: list[dict] | None = None
+        first_sig: list[tuple[str, float]] | None = None
+        for member in pool:
+            ad, ok = engine_dynamic_lora_adapters(member)
+            if not ok or not ad:
+                return [], False
+            sig = lora_adapter_signature(ad)
+            if first_adapters is None:
+                first_adapters = ad
+                first_sig = sig
+            elif sig != first_sig:
+                return [], False
+        return (first_adapters or [], bool(first_adapters))
+    return _single_engine_dynamic_lora_adapters(engine)
+
+
+def engine_lora_adapters(engine) -> list[dict]:
+    """Return ordered list of dynamically switchable LoRA adapters advertised by `engine`."""
+    adapters, ok = engine_dynamic_lora_adapters(engine)
+    return adapters if ok else []
+
+
+def effective_lora_key(sampling: dict | None) -> tuple[float, ...] | None:
+    """Canonical tuple of effective LoRA scales for cache isolation, or None when no adapters are loaded."""
+    vals = (sampling or {}).get(LORA_RESOLVED_KEY)
+    if isinstance(vals, (tuple, list)) and vals:
+        return tuple(float(v) + 0.0 for v in vals)
+    return None
+
+
+def resolve_lora_scales(raw, adapters: list[dict]) -> tuple[tuple[float, ...] | None, bool]:
+    """Validate per-request `lora_scales` against `adapters` and return `(effective_scales, explicit_override)`."""
+    if raw is None:
+        if not adapters:
+            return None, False
+        return tuple(float(a["default_scale"]) + 0.0 for a in adapters), False
+    norm = validate_lora_scales_shape(raw)
+    if not adapters:
+        raise ValueError("lora_scales: no LoRA adapters are loaded on this server")
+    if isinstance(norm, list):
+        if len(norm) != len(adapters):
+            raise ValueError(
+                f"lora_scales: expected {len(adapters)} scale(s) for loaded adapters, got {len(norm)}"
+            )
+        return tuple(float(v) + 0.0 for v in norm), True
+    # Object mapping adapter canonical name, alias, or strict ASCII positional index -> scale.
+    by_name: dict[str, list[int]] = {}
+    by_alias: dict[str, list[int]] = {}
+    for idx, ad in enumerate(adapters):
+        by_name.setdefault(ad["name"], []).append(idx)
+        for al in ad.get("aliases") or (ad["name"],):
+            if al not in by_alias or idx not in by_alias[al]:
+                by_alias.setdefault(al, []).append(idx)
+    resolved = [float(a["default_scale"]) + 0.0 for a in adapters]
+    assigned: dict[int, str] = {}
+    for key, val in norm.items():
+        matches = by_name.get(key)
+        if matches is None:
+            matches = by_alias.get(key)
+        if matches is not None:
+            if len(matches) > 1:
+                raise ValueError(
+                    f"lora_scales: adapter name {key!r} is ambiguous; use positional index "
+                    f"'0'..'{len(adapters) - 1}' or a list"
+                )
+            idx = matches[0]
+        elif key.isascii() and _LORA_ASCII_INT.fullmatch(key):
+            idx = int(key)
+            if idx < 0 or idx >= len(adapters):
+                raise ValueError(
+                    f"lora_scales: adapter index {key!r} is out of range (loaded: 0..{len(adapters) - 1})"
+                )
+        else:
+            loaded = ", ".join(a["name"] for a in adapters)
+            raise ValueError(f"lora_scales: unknown adapter {key!r} (loaded: {loaded})")
+        if idx in assigned:
+            raise ValueError(
+                f"lora_scales: duplicate override for adapter {adapters[idx]['name']!r} (index {idx})"
+            )
+        assigned[idx] = key
+        resolved[idx] = float(val) + 0.0
+    return tuple(resolved), True
+
+
 class MockEngine:
     """Replays a scripted completion (text) as token ids, one per step, then the end-of-turn token.  Given a list of
     scripts, each request gets the next one and the last one repeats (a tool call, then the answer after it)."""
 
     def __init__(self, tokenizer, script: str | list[str], max_context: int = 32768, delay_s: float = 0.0,
-                 cycle: bool = False):
+                 cycle: bool = False, lora_adapters: list | None = None):
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
         end = tokenizer.encode(IM_END, parse_special=True)
         self.scripts = [tokenizer.encode(x, parse_special=True) + end for x in ([script] if isinstance(script, str)
@@ -639,10 +932,35 @@ class MockEngine:
         # reply, so a run looks like a model that simply chose differently.
         self.cycle = bool(cycle)
         self.last_prompt: list[int] = []
+        self.info: dict = {}
+        if lora_adapters is not None:
+            norm = [_normalize_lora_adapter_entry(e, i) for i, e in enumerate(lora_adapters)]
+            self.info["lora_count"] = len(norm)
+            self.info["lora_adapters_list"] = norm
+            self.info["lora_adapters"] = ",".join(
+                f"{urllib.parse.quote(a['name'], safe='')}:{float(a['default_scale'])!r}" for a in norm
+            )
+            self.info["lora_dynamic_scales"] = 1
+        self.seen_sampling: list[dict] = []
+        self.prefix_cache: dict[tuple, int] = {}
+        self.prefix_hits: list[bool] = []
+        self.last_prefix_hit: bool = False
+        self.last_prefix_cache_key: tuple | None = None
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        verify_worker_lora_request(self, sampling)
         self.last_prompt = list(ids)
         self.last_embeddings = embeddings
+        self.seen_sampling.append(dict(sampling or {}))
+        lora_key = effective_lora_key(sampling)
+        cache_ok = (sampling or {}).get("cache_prompt", True) not in (False, 0)
+        cache_key = (lora_key, tuple(ids))
+        hit = cache_ok and cache_key in self.prefix_cache
+        self.last_prefix_hit = hit
+        self.last_prefix_cache_key = cache_key
+        self.prefix_hits.append(hit)
+        if cache_ok:
+            self.prefix_cache[cache_key] = self.prefix_cache.get(cache_key, 0) + 1
         if len(self.scripts) > 1:
             if self.cycle:
                 self.script = self.scripts[self.turns % len(self.scripts)]
@@ -1079,6 +1397,8 @@ class StrataEngine:
         self.can_hold_token = False      # ... and binds hold leases to one-shot owner tokens (READY ... holdtok)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        self._last_solo_lora_key = None
+        self._last_dsv41_lora_key = None
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
         self.terminal_stage_sample: dict | None = None
@@ -1119,7 +1439,13 @@ class StrataEngine:
         self.max_context = 0                             # before the new process is visible: never its predecessor's
         pin = {}
         if cpus and hasattr(os, "sched_setaffinity"):    # replicas: this engine's own physical cores (serve/replicas.py)
-            pin["preexec_fn"] = lambda: os.sched_setaffinity(0, cpus)
+            def pin_cpus():
+                # A restart can inherit a new cpuset disjoint from the original replica plan.
+                allowed = os.sched_getaffinity(0).intersection(cpus)
+                if allowed:
+                    os.sched_setaffinity(0, allowed)
+
+            pin["preexec_fn"] = pin_cpus
         nice = engine_nice(env)                          # Linux with built-in Radeon graphics: the desktop keeps its share of the CPU
         if nice:
             say_nice = pin.get("preexec_fn")
@@ -1340,6 +1666,7 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        self.slot_lora_key: list[tuple[float, ...] | None] = [None] * self.batch
         # Private one-shot hold lease token currently owned by each idle slot (0 = none or ordinary cache).
         self.slot_hold_token: list[int] = [0] * self.batch
         # Inkling-2-Mini: the prompt of the request a slot ran last (valid while slot_held[b] is not empty).  Its engine resumes the
@@ -1375,6 +1702,14 @@ class StrataEngine:
         for kv in line.split()[1:]:
             k, _, v = kv.partition("=")
             fields[k] = int(v) if v.lstrip("-").isdigit() else v
+        if isinstance(fields.get("lora_adapters"), str) and fields["lora_adapters"].strip():
+            try:
+                parsed = parse_lora_adapters_info(fields["lora_adapters"])
+                if parsed:
+                    fields["lora_adapters_list"] = parsed
+                    fields.setdefault("lora_count", len(parsed))
+            except ValueError:
+                pass
         self.info.update(fields)
 
     def _route_dsv41_multi(self, line, slot_q, slot_busy, rids) -> bool:
@@ -1677,6 +2012,8 @@ class StrataEngine:
             if "slot_cv" in self.__dict__:
                 with self.slot_cv:               # #1012: wake the requests that waited through it: they go on with the
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
+        for k in ("lora_dynamic_scales", "lora_adapters", "lora_adapters_list", "lora_count"):
+            info.pop(k, None)
         self.info = {**info, **self.info}
 
     def _parse_done(self, line):
@@ -1822,6 +2159,15 @@ class StrataEngine:
         return keys
 
     @staticmethod
+    def _lora_keys(sampling: dict) -> str:
+        if not (sampling.get(LORA_EXPLICIT_KEY) or sampling.get(LORA_FORCE_SEND_KEY)):
+            return ""
+        vals = sampling.get(LORA_RESOLVED_KEY)
+        if isinstance(vals, (tuple, list)) and vals:
+            return " lora_scales=" + ",".join(repr(float(v) + 0.0) for v in vals)
+        return ""
+
+    @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
         # Only emit the opt-out. Never override a process-wide disable with a
         # request default, or send unfamiliar keys to split and Ling engines.
@@ -1848,7 +2194,7 @@ class StrataEngine:
                 keys += " image=" + muse_kind.encode_path(p)
             if StrataEngine.prefix_cache_off or skip_cache:
                 keys += " cache_prompt=0"
-            keys += StrataEngine.projection_key(sampling) + StrataEngine._cvec_keys(sampling)
+            keys += StrataEngine.projection_key(sampling) + StrataEngine._cvec_keys(sampling) + StrataEngine._lora_keys(sampling)
             return keys
         if nemochonk:
             # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling
@@ -1882,7 +2228,7 @@ class StrataEngine:
                     and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                     and hold[0] > 0 and hold[1] >= 0):
                 keys += f" hold={hold[0]}:{hold[1]}"
-            keys += StrataEngine.projection_key(sampling) + StrataEngine._cvec_keys(sampling)
+            keys += StrataEngine.projection_key(sampling) + StrataEngine._cvec_keys(sampling) + StrataEngine._lora_keys(sampling)
             return keys
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
@@ -1945,6 +2291,8 @@ class StrataEngine:
                 if sampling.get(KEEP_CKPT_KEY) is True:     # (the server sets it, only for an engine that says ckpt_key=1)
                     keys += " ckpt=0"
                 keys += StrataEngine._cvec_keys(sampling)
+            if hy4:
+                keys += StrataEngine._lora_keys(sampling)
             return keys
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune = sampling.get("strata_tune")
@@ -1992,7 +2340,7 @@ class StrataEngine:
             keys += f" loop_cd_thinking={1 if lct else 0}"
         # Additive control vector per-request overrides (opt-in; omitted for split engines).
         if not split:
-            keys += StrataEngine._cvec_keys(sampling)
+            keys += StrataEngine._cvec_keys(sampling) + StrataEngine._lora_keys(sampling)
         # Hy4-Flash (serve/hy4_kind.py): its pictures are files the engine reads and encodes itself, one `image=<path>` key each, in prompt order (spaces and % in a path as %20 and %25)
         for p in sampling.get("strata_hy4_images") or []:
             keys += " image=" + hy4_kind.encode_path(p)
@@ -2405,7 +2753,7 @@ class StrataEngine:
             self._silent(what)
 
     def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None,
-                                hold_token: int = 0):
+                                hold_token: int = 0, lora_key=None):
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
         come before BDONE, all but the last are what the slot holds then (the next turn of its conversation)."""
@@ -2419,6 +2767,7 @@ class StrataEngine:
         except EngineDied:
             pass
         q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
+        slot_lkeys = getattr(self, "slot_lora_key", None)
         hold_tokens = getattr(self, "slot_hold_token", None)
         releasing, claims = self.slot_releasing, self.slot_claims
         if self.gen != born:     # #5657: a restart came in since the check above (its number moves before its objects
@@ -2476,6 +2825,8 @@ class StrataEngine:
                 # lines still to come - the engine is ended instead (a dead engine's slots are free by being gone)
                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
             held[slot] = tail[:-1] if stream and tail else []
+            if slot_lkeys is not None and slot < len(slot_lkeys):
+                slot_lkeys[slot] = lora_key if held[slot] else None
             if hold_tokens is not None and slot < len(hold_tokens):
                 hold_tokens[slot] = 0
             if (late_hold or not confirmed or parsed is None) and hold_token > 0:
@@ -2750,14 +3101,14 @@ class StrataEngine:
             return sum(1 for b in range(self.batch)
                        if self.slot_busy[b] or now - self.slot_used[b] <= self.PARALLEL_STICKY_S) >= 2
 
-    def _turn_in_slot(self, prompt: list[int], hold_use: int = 0) -> bool:
+    def _turn_in_slot(self, prompt: list[int], hold_use: int = 0, lora_key=None) -> bool:
         """This prompt is the next turn of a conversation a free slot holds, and several conversations are going on:
         it is read in that slot (slot_read) instead of on the solo path."""
         if not self.slot_read or not self._several_chats():
             return False
         with self.slot_cv:
             agreed = {}
-            return any(not self.slot_busy[b] and self._slot_prefix(b, prompt, agreed, hold_use=hold_use) >= self.SLOT_PREFIX_MIN
+            return any(not self.slot_busy[b] and self._slot_prefix(b, prompt, agreed, hold_use=hold_use, lora_key=lora_key) >= self.SLOT_PREFIX_MIN
                        for b in range(self.batch))
 
     INKLING_ROUTE_MIN = 32       # a held prefix shorter than this does not decide the slot
@@ -2790,7 +3141,7 @@ class StrataEngine:
 
     _side_note_said = False      # the "--parallel 2 keeps it" line is printed once per server run
 
-    def _inkling_route(self, prompt: list[int]) -> int:
+    def _inkling_route(self, prompt: list[int], lora_key=None) -> int:
         """Inkling-2-Mini with several slots, nothing else running: where this prompt goes.  0 is the solo path (GEN: slot 0, where
         the drafter works); another number is the slot BGEN reads it in (no drafts there).  The engine keeps one conversation per slot
         and a request that does not continue it wipes it, so (#6733, the reports of LobeHub / Hermes titles, mstrent's table):
@@ -2800,7 +3151,7 @@ class StrataEngine:
         - everything else takes slot 0 as before."""
         with self.slot_cv:
             agreed = {}
-            held = [0 if self.slot_busy[b] else self._slot_prefix(b, prompt, agreed) for b in range(self.batch)]
+            held = [0 if self.slot_busy[b] else self._slot_prefix(b, prompt, agreed, lora_key=lora_key) for b in range(self.batch)]
             best = max(range(self.batch), key=lambda b: (held[b], b == 0))
             if os.environ.get("STRATA_DEBUG"):
                 print(f"[strata] route: prompt {len(prompt)} tokens, slots held {[len(x) for x in self.slot_held]}, busy {self.slot_busy}, "
@@ -2847,12 +3198,24 @@ class StrataEngine:
             if hold_use > 0:
                 self.unhold(hold_use, expected_use_gen)
             raise EngineDied("the engine is unavailable; this request was not sent")
+        try:
+            verify_worker_lora_request(self, sampling)
+        except Exception:
+            if hold_use > 0:
+                self.unhold(hold_use, expected_use_gen)
+            raise
         born = init_born
         if hold_use > 0 and born != expected_use_gen:
             hold_use = 0
         hold_use_sent = False
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
-        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k not in INTERNAL_HOLD_KEYS},
+        lora_key = effective_lora_key(sampling)
+        batch_sampling = {k: v for k, v in (sampling or {}).items() if k not in INTERNAL_HOLD_KEYS}
+        if lora_key is not None and not batch_sampling.get(LORA_EXPLICIT_KEY):
+            prev_solo = getattr(self, "_last_solo_lora_key", None)
+            if prev_solo is not None and prev_solo != lora_key:
+                batch_sampling[LORA_FORCE_SEND_KEY] = True
+        keys0 = self.sampling_keys(batch_sampling,
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
                                    ling32=getattr(self, "ling32_engine", False),
@@ -2894,7 +3257,7 @@ class StrataEngine:
         arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
         # BCO carries only a slot and ids, never a private request's flags or continuation token.
         share_prefill = " ckpt=0" not in keys0 and " cache_prompt=0" not in keys0 and hold_use == 0
-        can_coalesce = COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and share_prefill
+        can_coalesce = COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and share_prefill and lora_key is None
         try:
             ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
                                                prompt=prompt if can_coalesce else None)
@@ -2958,9 +3321,9 @@ class StrataEngine:
                         yield None
                     solo = True
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
-                    solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
+                    solo = alone and left > 1 and not embeddings and self._inkling_route(prompt, lora_key=lora_key) == 0
                 else:
-                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt, hold_use=hold_use))
+                    solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt, hold_use=hold_use, lora_key=lora_key))
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
@@ -2970,6 +3333,9 @@ class StrataEngine:
                             print(f"[strata] a side request ({len(prompt)} tokens) replaced the cached chat ({len(self.slot_held[0])} tokens); "
                                   "--parallel 2 keeps it", flush=True)
                         self.slot_held[0] = []              # the solo path is slot 0 of this engine: the read overwrites what it held
+                        slot_lkeys = getattr(self, "slot_lora_key", None)
+                        if slot_lkeys is not None and len(slot_lkeys):
+                            slot_lkeys[0] = None
                         self.slot_used[0] = time.time()     # (#7226: the solo path used slot 0 now: the least-recently-used choice and the keep window read it)
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
                             self.slot_prompt[0] = list(prompt)   # (a later pass, ckpt=0, keeps the first pass's checkpoint: so does this record, #7226)
@@ -2978,6 +3344,12 @@ class StrataEngine:
                     if hold_use > 0 and self.gen != expected_use_gen:
                         hold_use = 0
                     lk = leg_keys()
+                    if lora_key is not None:
+                        if getattr(self, "_last_solo_lora_key", None) not in (None, lora_key) and " cache_prompt=0" not in lk:
+                            lk += " cache_prompt=0"
+                            if " lora_scales=" not in lk and not getattr(self, "split_engine", False) and not getattr(self, "ling32_engine", False):
+                                lk += " lora_scales=" + ",".join(repr(float(v) + 0.0) for v in lora_key)
+                        self._last_solo_lora_key = lora_key
                     solo_had_hold_use = hold_use > 0 and f" hold_use={hold_use}" in lk
                     head = f"GENI {left}{lk}{pf} {embeddings}" if embeddings else f"GEN {left}{lk}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -3080,7 +3452,7 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self._pick_slot_for(prompt, patience_until=patience, hold_use=hold_use)
+                                slot = self._pick_slot_for(prompt, patience_until=patience, hold_use=hold_use, lora_key=lora_key)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -3102,7 +3474,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self._pick_slot_for(prompt, patience_until=patience, hold_use=hold_use) is None:
+                                if self._pick_slot_for(prompt, patience_until=patience, hold_use=hold_use, lora_key=lora_key) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -3113,7 +3485,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self._pick_slot_for(prompt, patience_until=patience, hold_use=hold_use) is None:
+                                if self._pick_slot_for(prompt, patience_until=patience, hold_use=hold_use, lora_key=lora_key) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -3129,6 +3501,9 @@ class StrataEngine:
                         yielded_read = min(len(prompt), self._yielded[1])
                         slot_read_so_far = max(slot_read_so_far, yielded_read)
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
+                        slot_lkeys = getattr(self, "slot_lora_key", None)
+                        if slot_lkeys is not None and slot < len(slot_lkeys):
+                            slot_lkeys[slot] = lora_key
                         if self.slot_live[slot] is None:
                             self.slot_live[slot] = {
                                 "slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
@@ -3191,6 +3566,9 @@ class StrataEngine:
                     if started is not None:
                         started()
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
+                    slot_lkeys = getattr(self, "slot_lora_key", None)
+                    if slot_lkeys is not None and slot < len(slot_lkeys):
+                        slot_lkeys[slot] = None
                     hold_tokens = getattr(self, "slot_hold_token", None)
                     if hold_tokens is not None and slot < len(hold_tokens):
                         hold_tokens[slot] = 0
@@ -3247,6 +3625,9 @@ class StrataEngine:
                                       retry_after=5) from e
                         self.slot_live[slot] = None
                         self.slot_held[slot] = []
+                        slot_lkeys = getattr(self, "slot_lora_key", None)
+                        if slot_lkeys is not None and slot < len(slot_lkeys):
+                            slot_lkeys[slot] = None
                         phase = "none"
                         self._ctl_erred = False
                         self._park_slot(slot)
@@ -3322,6 +3703,9 @@ class StrataEngine:
                                               (not hold_allowed or len(out) != hold[0] or len(out) >= int(max_new))):
                             self._invalidate_bdone_last()
                             self.slot_held[slot] = []
+                            slot_lkeys = getattr(self, "slot_lora_key", None)
+                            if slot_lkeys is not None and slot < len(slot_lkeys):
+                                slot_lkeys[slot] = None
                             if hold_tokens is not None and slot < len(hold_tokens):
                                 hold_tokens[slot] = 0
                             if hold_token > 0:
@@ -3329,12 +3713,17 @@ class StrataEngine:
                             return
                         bd_fin = self._apply_bdone(parsed)
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
+                        slot_lkeys = getattr(self, "slot_lora_key", None)
                         if bd_fin != "nonfinite" and not (bd_fin == "cancel" and not going_solo):
                             self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                            if slot_lkeys is not None and slot < len(slot_lkeys):
+                                slot_lkeys[slot] = lora_key if self.slot_held[slot] else None
                             if hold_tokens is not None and slot < len(hold_tokens):
                                 hold_tokens[slot] = hold_token if (bd_fin == "hold" and hold_token > 0 and len(out) > gen0) else 0
                         else:
                             self.slot_held[slot] = []
+                            if slot_lkeys is not None and slot < len(slot_lkeys):
+                                slot_lkeys[slot] = None
                             if hold_tokens is not None and slot < len(hold_tokens):
                                 hold_tokens[slot] = 0
                         if bd_fin == "nonfinite":                # #879: the engine dropped the slot's state
@@ -3468,6 +3857,9 @@ class StrataEngine:
                 # sent elsewhere (_inkling_route).  Written here, not after the leg: a client that stops at the stop token closes
                 # this generator at its last yield.
                 held[0] = (solo_leg[0] + out[solo_leg[1]:-1]) if len(out) > solo_leg[1] else []
+                slot_lkeys = getattr(self, "slot_lora_key", None)
+                if slot_lkeys is not None and len(slot_lkeys):
+                    slot_lkeys[0] = lora_key if held[0] else None
                 used[0] = time.time()
             if reserved is not None and same and reserved < len(busy):
                 with self.slot_cv:
@@ -3477,14 +3869,19 @@ class StrataEngine:
             if slot is not None and same and not handed and slot < len(busy):
                 live_slots[slot] = None
                 used[slot] = time.time()
+                slot_lkeys = getattr(self, "slot_lora_key", None)
                 if phase == "slot" and bdone_in:
                     stream = (list(prompt) + out[gen0:] + bdone_extra_bt) if (gen0 is not None and (len(out) > gen0 or bdone_extra_bt)) else None
                     if bdone_ok and stream:
                         held[slot] = stream[:-1]     # as the BDONE wait leaves it
+                        if slot_lkeys is not None and slot < len(slot_lkeys):
+                            slot_lkeys[slot] = lora_key if held[slot] else None
                         if hold_tokens is not None and slot < len(hold_tokens):
                             hold_tokens[slot] = hold_token if (bdone_finish == "hold" and hold_token > 0 and hold_allowed) else 0
                     else:
                         held[slot] = []
+                        if slot_lkeys is not None and slot < len(slot_lkeys):
+                            slot_lkeys[slot] = None
                         if hold_tokens is not None and slot < len(hold_tokens):
                             hold_tokens[slot] = 0
                         if bdone_invalid and hold_token > 0:
@@ -3495,10 +3892,12 @@ class StrataEngine:
                         self.slot_cv.notify_all()
                 elif phase == "slot":
                     held[slot] = []
+                    if slot_lkeys is not None and slot < len(slot_lkeys):
+                        slot_lkeys[slot] = None
                     if hold_tokens is not None and slot < len(hold_tokens):
                         hold_tokens[slot] = 0
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    self._release_slot_when_done(slot, stream, born, hold_token=hold_token)    # freed at its BDONE
+                    self._release_slot_when_done(slot, stream, born, hold_token=hold_token, lora_key=lora_key)    # freed at its BDONE
                 else:
                     with self.slot_cv:
                         busy[slot] = False
@@ -3530,13 +3929,16 @@ class StrataEngine:
             agreed[b] = lo
         return agreed[b]
 
-    def _slot_prefix(self, b: int, prompt: list[int], agreed: dict, hold_use: int = 0) -> int:
+    def _slot_prefix(self, b: int, prompt: list[int], agreed: dict, hold_use: int = 0, lora_key=None) -> int:
         """What of `prompt` slot b's cache serves (the caller holds slot_cv): the slot's whole held stream (the prompt
         and what it decoded) when this prompt continues it, else its turn checkpoint - the engine takes one at the
         last <|im_start|> of a prompt (the next request of the chat renders the history again, but not the reply it
         decoded or the assistant header), so a prompt that agrees with the held tokens up to there is that chat's
         next turn too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to
         another slot and the request in that slot had overwritten the chat whose cache the next one needed)."""
+        slot_lkeys = getattr(self, "slot_lora_key", None)
+        if slot_lkeys is not None and b < len(slot_lkeys) and slot_lkeys[b] != lora_key:
+            return 0
         hold_tokens = getattr(self, "slot_hold_token", None)
         slot_tok = hold_tokens[b] if hold_tokens is not None and b < len(hold_tokens) else 0
         if slot_tok and slot_tok != hold_use:
@@ -3588,13 +3990,13 @@ class StrataEngine:
         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, lora_key=None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
-        return self._pick_slot_for(prompt, patience_until=patience_until, hold_use=0)
+        return self._pick_slot_for(prompt, patience_until=patience_until, hold_use=0, lora_key=lora_key)
 
-    def _pick_slot_for(self, prompt: list[int], patience_until: float | None = None, hold_use: int = 0) -> int | None:
+    def _pick_slot_for(self, prompt: list[int], patience_until: float | None = None, hold_use: int = 0, lora_key=None) -> int | None:
         if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
             # a second pass of a request (the thinking budget's wrap-up: the prompt plus what the first pass wrote plus the wrap-up) arrives while
             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
@@ -3611,7 +4013,7 @@ class StrataEngine:
         agreed = {}
         if hold_use > 0 and hold_tokens is not None:
             for b in free:
-                if b < len(hold_tokens) and hold_tokens[b] == hold_use and self._slot_prefix(b, prompt, agreed, hold_use=hold_use) > 0:
+                if b < len(hold_tokens) and hold_tokens[b] == hold_use and self._slot_prefix(b, prompt, agreed, hold_use=hold_use, lora_key=lora_key) > 0:
                     return b
         gs = getattr(self, "slot_gs", 0)
         if gs > 1:
@@ -3624,7 +4026,7 @@ class StrataEngine:
                 g0 = b - b % gs
                 return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
             return min(free, key=lambda b: (slot_has_hold(b), not fills_hole(b), self.slot_order.index(b)))
-        held_prefix = lambda b: self._slot_prefix(b, prompt, agreed, hold_use=hold_use)
+        held_prefix = lambda b: self._slot_prefix(b, prompt, agreed, hold_use=hold_use, lora_key=lora_key)
         best = max(free, key=held_prefix)
         # #7226: slot 0 holds a long chat and another slot is free: the drafter's preference gives way (the chat keeps its slot; the request takes an empty or the
         # least recently used slot below).  STRATA_INKLING_KEEP_CHATS=0 brings back the 0.2.22 rule.
@@ -3672,6 +4074,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
+        verify_worker_lora_request(self, sampling)
         born = self.gen
         slot = rid = q = rid_map = None
         busy = claims = live_slots = used = held_slots = None
@@ -3708,6 +4111,7 @@ class StrataEngine:
         try:
             if self.gen != born:
                 raise EngineDied("the engine restarted while this request waited for it; it was not completed")
+            verify_worker_lora_request(self, sampling)
             sq = self.slot_q[slot]
             q = sq
             while not sq.empty():
@@ -3717,7 +4121,14 @@ class StrataEngine:
                 self._dsv41_next_rid = rid
             rid_map = self._dsv41_rids
             rid_map[rid] = slot
-            line = f"{int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} rid={rid}"
+            dsv_sampling = sampling or {}
+            dsv_lora_key = effective_lora_key(dsv_sampling)
+            if dsv_lora_key is not None:
+                prev_dsv = getattr(self, "_last_dsv41_lora_key", None)
+                if prev_dsv is not None and prev_dsv != dsv_lora_key and not dsv_sampling.get(LORA_EXPLICIT_KEY):
+                    dsv_sampling = {**dsv_sampling, LORA_FORCE_SEND_KEY: True}
+                self._last_dsv41_lora_key = dsv_lora_key
+            line = f"{int(max_new)}{self.sampling_keys(dsv_sampling, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} rid={rid}"
             if embeddings:
                 head = f"GENI {line} {embeddings}"
             else:
@@ -3904,6 +4315,7 @@ class StrataEngine:
         try:
             bias_api.validate_request(sampling or {}, self, None)
             refuse_for_split(self, sampling or {})
+            verify_worker_lora_request(self, sampling)
         except Exception:
             if hold_use > 0:
                 self.unhold(hold_use, expected_use_gen)
@@ -3918,6 +4330,14 @@ class StrataEngine:
         if hold_use > 0 and born != expected_use_gen:
             solo_sampling = {k: v for k, v in solo_sampling.items() if k != HOLD_USE_KEY}
             hold_use = 0
+        solo_lora_key = effective_lora_key(solo_sampling)
+        if solo_lora_key is not None:
+            prev_solo = getattr(self, "_last_solo_lora_key", None)
+            if prev_solo is not None and prev_solo != solo_lora_key:
+                solo_sampling = {**solo_sampling, "cache_prompt": False}
+                if not solo_sampling.get(LORA_EXPLICIT_KEY):
+                    solo_sampling[LORA_FORCE_SEND_KEY] = True
+            self._last_solo_lora_key = solo_lora_key
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         self.stat = {}                   # Ling-3.2-Air: this request's STAT line (before its DONE)
@@ -5721,6 +6141,14 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    if sys.platform.startswith("linux") and cfg.get("backend") in (None, "cuda"):
+        try:
+            from serve.loader_diag import with_linux_cuda12_env
+            exe_parent = Path(str(cfg.get("exe") or "")).parent if cfg.get("exe") else None
+            extra = [exe_parent / "lib"] if exe_parent is not None else []
+            env = with_linux_cuda12_env(env, extra_dirs=extra)
+        except Exception:
+            pass
     if cfg.get("backend") == "hip":
         hip_env_guard(env, cfg)
         rocblas_generic_libpath(env, cfg)
@@ -8355,6 +8783,31 @@ class Service:
             if lp != 1:
                 raise ValueError(
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
+
+    def validate_lora_request(self, req: dict) -> None:
+        """Validate optional per-request ``lora_scales`` against advertised dynamic adapters and record effective scales."""
+        if not isinstance(req, dict):
+            return
+        req.pop(LORA_FORCE_SEND_KEY, None)
+        req.pop(LORA_SIGNATURE_KEY, None)
+        adapters, dynamic_ok = engine_dynamic_lora_adapters(self.engine)
+        raw = req.get("lora_scales")
+        if raw is not None and not dynamic_ok:
+            req.pop(LORA_RESOLVED_KEY, None)
+            req.pop(LORA_EXPLICIT_KEY, None)
+            raise ValueError(
+                "lora_scales: this engine does not advertise per-request dynamic LoRA scale support"
+            )
+        resolved, explicit = resolve_lora_scales(raw, adapters)
+        if resolved is not None:
+            req[LORA_RESOLVED_KEY] = resolved
+            req[LORA_SIGNATURE_KEY] = lora_adapter_signature(adapters)
+        else:
+            req.pop(LORA_RESOLVED_KEY, None)
+        if explicit:
+            req[LORA_EXPLICIT_KEY] = True
+        else:
+            req.pop(LORA_EXPLICIT_KEY, None)
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
              declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
@@ -11147,8 +11600,9 @@ def make_handler(svc: Service):
             check_request_sampling(req)
             cancel = threading.Event()
             self._watch_client(cancel)
-            svc.validate_loop_request(req)
             svc.load()
+            svc.validate_loop_request(req)
+            svc.validate_lora_request(req)
             model = svc.model_for(req)
             cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
             max_new = max_new if max_new > 0 else None
@@ -11306,6 +11760,7 @@ def make_handler(svc: Service):
                 if predict:
                     req = {**req, "strata_predict": predict}
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+            svc.validate_lora_request(req)                    # ... and per-request lora_scales validation
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             if agent:
@@ -11465,6 +11920,8 @@ def make_handler(svc: Service):
                                                                 code="server_error"))
                 except EngineNonFinite as e:                 # #879, twice: not the request's fault
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+                except LoraCompatibilityError as e:
+                    return self._json(400, responses_error_body(str(e), param="lora_scales"))
                 except ValueError as e:                      # the engine's ERR line
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
                 return self._json(200, result)
@@ -11565,6 +12022,7 @@ def make_handler(svc: Service):
             svc.load()
             try:
                 svc.validate_loop_request(req)
+                svc.validate_lora_request(req)
             except ValueError as e:
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
@@ -11706,6 +12164,7 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+            svc.validate_lora_request(req)                    # ... and per-request lora_scales validation
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             if agent:                                         # (the deferred tools count: the model can load and call them)
@@ -12072,8 +12531,12 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         if arena:
             rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
         try:
+            env = child_env(rc, offline=offline)
+            if cpus or cfg.get("replica_cpus") is False:
+                # The launcher allocated the cores (or the user declined). Never divide them a second time.
+                env["STRATA_GPU_CPU_SPLIT"] = "0"
             engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                      env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
+                                      env=env, lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
                                       inkling=inkling_kind.is_inkling(rc), muse=muse_kind.is_muse(rc))
         except BaseException as e:        # noqa: BLE001
@@ -12683,6 +13146,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("\n".join(getattr(exc, "errors", None) or [str(exc)]))
         for prefix in ("TUNDRA_", "STRATA_"):
             os.environ.pop(prefix + "LORA", None)
+            os.environ.pop(prefix + "LORA_SCALE", None)
             os.environ.pop(prefix + "LORA_SCALE_FLAG", None)
         os.environ.update(lcfg.to_env(legacy=True))
     elif modular_env.flags() is None and any(str(os.environ.get(p + "LORA") or "").strip() for p in ("TUNDRA_", "STRATA_")):
@@ -12769,6 +13233,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("--parallel must be in 1..1024; the engine may reduce it to the supported count")
         if parallel_flag_conflicts(cfg):
             ap.error("--parallel conflicts with an explicit --batch/--slots in the saved engine args")
+        if muse_kind.is_muse(cfg):
+            muse_kind.strip_parallel_flags(cfg)
         cfg["parallel"] = a.parallel
     if a.batch_groups is not None:
         if a.batch_groups != "auto" and (not a.batch_groups.isdecimal() or int(a.batch_groups) < 1):

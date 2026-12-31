@@ -51,13 +51,24 @@ __device__ __forceinline__ void load8(const void* cache, int row, int lane, floa
 template <int G, int W, class D, NcKvType Format = NcKvType::BF16>
 static __global__ void split(const B *q, const D *k, const D *v, const int *idx, int top, float *o, float2 *ml,
                              int pos, int H, const int *live, B *dst = nullptr, float *fp = nullptr) {
-    int l = threadIdx.x % 32, w = threadIdx.x / 32, b = blockIdx.x * G, S = gridDim.y;
-    int t = b / H, start = (live ? *live : pos) + 1;
-    int n = idx ? top : start + (b + G - 1) / H;
+    int l = threadIdx.x % 32, w = threadIdx.x / 32, S = gridDim.y;
+    // Keep all G queries in a CTA inside the same token even when H % G != 0 (e.g. TP3 H=5,6).
+    int hpb = (H + G - 1) / G;
+    int t = (H % G == 0) ? ((blockIdx.x * G) / H) : (blockIdx.x / hpb);
+    int h0 = (H % G == 0) ? ((blockIdx.x * G) % H) : ((blockIdx.x % hpb) * G);
+    int b = t * H + h0;
+    int start = (live ? *live : pos) + 1;
+    int n = idx ? top : start + ((H % G == 0) ? ((b + G - 1) / H) : t);
     float Q[G == 4 ? G : 1][8], a[G][8] = {}, m[G], s[G] = {};
 #pragma unroll
     for (int j = 0; j < G; j++) {
-        if constexpr (G == 4) load8(q + (b + j) * 256 + l * 8, Q[j]);
+        if constexpr (G == 4) {
+            if (h0 + j < H) load8(q + (b + j) * 256 + l * 8, Q[j]);
+            else {
+#pragma unroll
+                for (int d = 0; d < 8; d++) Q[j][d] = 0.f;
+            }
+        }
         m[j] = -FLT_MAX;
     }
     for (int i = blockIdx.y * W + w; i < n; i += S * W) {
@@ -73,6 +84,7 @@ static __global__ void split(const B *q, const D *k, const D *v, const int *idx,
         }
 #pragma unroll
         for (int j = 0; j < G; j++) {
+            if (H % G != 0 && h0 + j >= H) continue;
             float x = 0, qr[8];
             if constexpr (G > 4) {
                 uint4 p;
@@ -108,6 +120,7 @@ static __global__ void split(const B *q, const D *k, const D *v, const int *idx,
     }
     __syncthreads();
     for (int j = w; j < G; j += W) {
+        if (H % G != 0 && h0 + j >= H) continue;
         float mx = -FLT_MAX, z = 0, val[8] = {};
 #pragma unroll
         for (int u = 0; u < W; u++)
@@ -155,20 +168,6 @@ static __global__ void merge(const float *a, const float2 *ml, B *out, int S, fl
     if (fp) fp[h * 256 + d] = x;
 }
 
-// Quantized prefill must not use the BF16 cp.async tile or index a
-// decode-sized split workspace with T > 6. One CTA produces four heads
-// directly on that path, without ever materializing a BF16 cache.
-template<NcKvType Format>
-inline void packed(const B* q, const B* k, const B* v, const int* idx, int top, B* out,
-                   float* a, float* ml, int pos, int T, int H, cudaStream_t stream,
-                   const int* live, int splits) {
-    const int S = T > 6 ? 1 : splits;
-    auto* stats = reinterpret_cast<float2*>(ml);
-    split<4, 4, B, Format><<<dim3(T * H / 4, S), 128, 0, stream>>>(
-        q, k, v, idx, top, a, stats, pos, H, live, S == 1 ? out : nullptr);
-    if (S != 1) merge<<<T * H, 256, 0, stream>>>(a, stats, out, S, nullptr);
-}
-
 // A row pair per lane, four lanes per row. Keep the probability residual
 // for the second PV MMA to avoid BF16 softmax truncation.
 __device__ __forceinline__ void mma(float *x, const unsigned *a, unsigned b0, unsigned b1) {
@@ -183,6 +182,149 @@ __device__ __forceinline__ void mma(float *x, const unsigned *a, unsigned b0, un
 }
 __device__ __forceinline__ unsigned pair(float x, float y) {
     return unsigned(__bfloat16_as_ushort(B(x))) | (unsigned(__bfloat16_as_ushort(B(y))) << 16);
+}
+
+// BF16 Tensor-Core tiled prefill for FP8-E4M3 KV cache (both VRAM and mapped host RAM).
+// Shares each 16-token FP8 K/V load across 64 (token, head) queries (!Sparse) or all H<=16
+// heads of a token (Sparse), cutting PCIe/VRAM K/V reads 4x-16x over scalar split<4,4>.
+template <int W, bool Sparse>
+static __global__ void tiled_fp8(const B *q, const void *k, const void *v, const int *idx, int top,
+                                 B *o, int pos, int H, int T, const int *live, float *fp) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    __trap();
+#else
+    constexpr int stride = 264;
+    __shared__ B sm[2][16][stride];
+    const int id = threadIdx.x, w = id / 32, l = id % 32, r = l / 4, c = l % 4;
+    const int base = Sparse ? blockIdx.x * H : blockIdx.x * W * 16;
+    const int end = Sparse ? base + H : min(T * H, base + W * 16);
+    const int first = base + w * 16, start = (live ? *live : pos) + 1;
+    const int n = Sparse ? top : start + (end - 1) / H;
+
+    float acc[32][4] = {}, m[2] = {-FLT_MAX, -FLT_MAX}, s[2] = {};
+    for (int tile = 0; tile < n; tile += 16) {
+        for (int j = id; j < 512; j += W * 32) {
+            const int row16 = j >> 5;
+            const int col32 = j & 31;
+            const int i = tile + row16;
+            const int p = i < n ? (Sparse ? idx[blockIdx.x * top + i] : i) : -1;
+            B *dk = &sm[0][row16][col32 * 8];
+            B *dv = &sm[1][row16][col32 * 8];
+            if (p >= 0) {
+                const uint2 kb = static_cast<const uint2 *>(k)[size_t(p) * 32 + col32];
+                const uint2 vb = static_cast<const uint2 *>(v)[size_t(p) * 32 + col32];
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    dk[u] = B(nc_kv::decode_fp8(uint8_t((u < 4 ? kb.x : kb.y) >> (8 * (u & 3)))));
+                    dv[u] = B(nc_kv::decode_fp8(uint8_t((u < 4 ? vb.x : vb.y) >> (8 * (u & 3)))));
+                }
+            } else {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) { dk[u] = B(0.f); dv[u] = B(0.f); }
+            }
+        }
+        __syncthreads();
+        float z[2][4] = {};
+#pragma unroll 2
+        for (int d = 0; d < 256; d += 16) {
+            unsigned a[4];
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                a[j] = *reinterpret_cast<const unsigned *>(q + min(first + r + j % 2 * 8, end - 1) * 256 + d +
+                                                           2 * c + j / 2 * 8);
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                const unsigned *p = reinterpret_cast<const unsigned *>(&sm[0][r + j * 8][d + 2 * c]);
+                mma(z[j], a, p[0], p[4]);
+            }
+        }
+        unsigned hi[4], lo[4];
+        float scale[2];
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int th = first + r + u * 8;
+            float mx = m[u];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const int p = tile + j / 2 * 8 + 2 * c + j % 2;
+                float &x = z[j / 2][u * 2 + j % 2];
+                const bool ok = Sparse ? (p < top && idx[blockIdx.x * top + p] >= 0) : p < start + th / H;
+                x = ok ? x * .0625f : -FLT_MAX;
+                mx = fmaxf(mx, x);
+            }
+            for (int i = 1; i <= 2; i *= 2)
+                mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, i));
+            scale[u] = __expf(m[u] - mx);
+            m[u] = mx;
+            float den = 0;
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                float x = z[j][u * 2], y = z[j][u * 2 + 1];
+                x = x == -FLT_MAX ? 0 : __expf(x - mx);
+                y = y == -FLT_MAX ? 0 : __expf(y - mx);
+                den += x + y;
+                hi[j * 2 + u] = pair(x, y);
+                lo[j * 2 + u] = pair(x - float(B(x)), y - float(B(y)));
+            }
+            for (int i = 1; i <= 2; i *= 2)
+                den += __shfl_xor_sync(~0u, den, i);
+            s[u] = s[u] * scale[u] + den;
+        }
+#pragma unroll
+        for (int j = 0; j < 32; j++) {
+            unsigned v0, v1;
+            unsigned addr = __cvta_generic_to_shared(&sm[1][l % 16][j * 8]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                         : "=r"(v0), "=r"(v1)
+                         : "r"(addr));
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                acc[j][i] *= scale[i / 2];
+            mma(acc[j], hi, v0, v1);
+            mma(acc[j], lo, v0, v1);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 32; j++) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int th = first + r + i / 2 * 8, d = th * 256 + j * 8 + c * 2 + i % 2;
+            if (th < end) {
+                const float y = s[i / 2] ? acc[j][i] / s[i / 2] : 0;
+                o[d] = B(y);
+                if (fp) fp[d] = y;
+            }
+        }
+    }
+#endif
+}
+
+// Quantized prefill must not use the BF16 cp.async tile or index a
+// decode-sized split workspace with T > 6. For FP8 prefill, tiled_fp8
+// decodes FP8 directly into shared memory and uses BF16 Tensor Cores.
+template<NcKvType Format>
+inline void packed(const B* q, const B* k, const B* v, const int* idx, int top, B* out,
+                   float* a, float* ml, int pos, int T, int H, cudaStream_t stream,
+                   const int* live, int splits) {
+    if constexpr (Format == NcKvType::FP8) {
+        if (T > 6) {
+            if (idx && H <= 16) {
+                tiled_fp8<1, true><<<T, 32, 0, stream>>>(q, k, v, idx, top, out, pos, H, T, live, nullptr);
+                return;
+            }
+            if (!idx && T * H >= 64) {
+                tiled_fp8<4, false><<<(T * H + 63) / 64, 128, 0, stream>>>(q, k, v, idx, top, out, pos, H, T, live, nullptr);
+                return;
+            }
+        }
+    }
+    const int S = T > 6 ? 1 : splits;
+    auto* stats = reinterpret_cast<float2*>(ml);
+    const int gx = (H % 4 == 0) ? (T * H / 4) : (T * ((H + 3) / 4));
+    split<4, 4, B, Format><<<dim3(gx, S), 128, 0, stream>>>(
+        q, k, v, idx, top, a, stats, pos, H, live, S == 1 ? out : nullptr);
+    if (S != 1) merge<<<T * H, 256, 0, stream>>>(a, stats, out, S, nullptr);
 }
 template <int W, bool Sparse>
 static __global__ void tiled(const B *q, const B *k, const B *v, const int *idx, int top, B *o, int pos, int H,
@@ -306,9 +448,10 @@ inline void nc_mqa_fast_sm86(const __nv_bfloat16 *q, const KV *k, const KV *v, c
     using namespace mqa;
     if constexpr (sizeof(KV) == 2) {
         if (T > 6) {
-            if ((idx && (H == 4 || pos + T < 1024)) || T * H < 1024)
+            const int gx = (H % 4 == 0) ? (T * H / 4) : (T * ((H + 3) / 4));
+            if ((idx && (H <= 6 || pos + T < 1024)) || T * H < 1024)
                 split<4, 4>
-                    <<<T * H / 4, 128, 0, stream>>>(q, k, v, idx, top, nullptr, nullptr, pos, H, live, out, fp);
+                    <<<gx, 128, 0, stream>>>(q, k, v, idx, top, nullptr, nullptr, pos, H, live, out, fp);
             else if (idx)
                 tiled<1, true><<<T, 32, 0, stream>>>(q, k, v, idx, top, out, pos, H, T, live, fp);
             else
@@ -318,10 +461,12 @@ inline void nc_mqa_fast_sm86(const __nv_bfloat16 *q, const KV *k, const KV *v, c
         }
     }
     auto stats = reinterpret_cast<float2 *>(ml);
-    if (wide && (H == 16 || (!idx && T == 4)))
+    if (wide && (H == 16 || (!idx && T == 4 && H == 4)))
         split<16, 2><<<dim3(T * H / 16, S), 64, 0, stream>>>(q, k, v, idx, top, a, stats, pos, H, live);
-    else
-        split<4, 4><<<dim3(T * H / 4, S), 128, 0, stream>>>(q, k, v, idx, top, a, stats, pos, H, live);
+    else {
+        const int gx = (H % 4 == 0) ? (T * H / 4) : (T * ((H + 3) / 4));
+        split<4, 4><<<dim3(gx, S), 128, 0, stream>>>(q, k, v, idx, top, a, stats, pos, H, live);
+    }
     merge<<<T * H, 256, 0, stream>>>(a, stats, out, S, fp);
 }
 } // namespace strata::nemochonk::sm86
