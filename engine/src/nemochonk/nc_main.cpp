@@ -122,7 +122,7 @@ void print_usage() {
         "                         primary when both cards are alike (default 0: the order given is used)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --tp auto|1|2          FITQ 2.0 2-GPU placement: auto (TP2 when P2P passes, else split), 1 (split), 2 (TP2)\n"
-        "  --tp-replicate-shared 0|1  TP2 MoE shared expert: 0=sharded (default on direct P2P), 1=replicated\n"
+        "  --tp-replicate-shared 0|1  TP2 MoE shared expert: 1=replicated (default, 44 collectives), 0=sharded (saves ~240 MiB/GPU)\n"
         "  --ctx N                Max KV context length (default: 262144)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
@@ -150,6 +150,7 @@ void print_usage() {
         "                         captured runs as before\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
+        "  --vision-mode MODE     Vision encoder device: auto (default), gpu, or cpu (0 VRAM)\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
@@ -1032,6 +1033,7 @@ int main(int argc, char** argv) {
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();
+        else if (a == "--vision-mode") opts.vision_mode = nx();
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());

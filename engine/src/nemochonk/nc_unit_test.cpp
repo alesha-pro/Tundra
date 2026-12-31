@@ -3353,6 +3353,77 @@ static bool test_fitq2_tp2_shard_layout() {
     return ok;
 }
 
+static bool test_cpu_vision_gemm_and_attn() {
+    bool ok = true;
+    NcVisionMode vm = NcVisionMode::Gpu;
+    if (!nc_parse_vision_mode("auto", vm) || vm != NcVisionMode::Auto) ok = false;
+    if (!nc_parse_vision_mode("cpu", vm) || vm != NcVisionMode::Cpu) ok = false;
+    if (!nc_parse_vision_mode("gpu", vm) || vm != NcVisionMode::Gpu) ok = false;
+    if (nc_parse_vision_mode("tpu", vm)) ok = false;
+
+    std::mt19937 rng(20261230u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    // Test both aligned and odd-tail (M, N, K) shapes across the 3x4 AVX2 microkernel boundaries.
+    const int shapes[][3] = {{1, 1, 7}, {5, 19, 35}, {37, 73, 131}, {16, 64, 128}};
+    double max_gemm_err = 0.0;
+    for (const auto& s : shapes) {
+        const int M = s[0], N = s[1], K = s[2];
+        std::vector<float> A((size_t)M * K), B((size_t)N * K), C((size_t)M * N, -999.0f);
+        for (float& v : A) v = dist(rng);
+        for (float& v : B) v = dist(rng);
+        nc_cpu_gemm_nt_f32(A.data(), B.data(), C.data(), M, N, K, 4);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < K; ++k) ref += (double)A[(size_t)m * K + k] * (double)B[(size_t)n * K + k];
+                max_gemm_err = std::max(max_gemm_err, std::abs((double)C[(size_t)m * N + n] - ref));
+            }
+        }
+    }
+    if (max_gemm_err > 1e-4) ok = false;
+
+    // Test multithreaded row-tiled MHA against exact FP64 reference.
+    const int N = 41, n_heads = 4, hd = 37;
+    const float scale = 1.0f / std::sqrt((float)hd);
+    std::vector<float> Q((size_t)N * n_heads * hd), K((size_t)N * n_heads * hd), V((size_t)N * n_heads * hd);
+    std::vector<float> O((size_t)N * n_heads * hd, -999.0f);
+    for (float& v : Q) v = dist(rng);
+    for (float& v : K) v = dist(rng);
+    for (float& v : V) v = dist(rng);
+    nc_cpu_attn_mha_f32(Q.data(), K.data(), V.data(), O.data(), N, n_heads, hd, scale, 4);
+    double max_attn_err = 0.0;
+    for (int h = 0; h < n_heads; ++h) {
+        for (int qi = 0; qi < N; ++qi) {
+            std::vector<double> sc((size_t)N);
+            double mx = -1e30;
+            for (int j = 0; j < N; ++j) {
+                double s = 0.0;
+                for (int d = 0; d < hd; ++d) {
+                    s += (double)Q[((size_t)qi * n_heads + h) * hd + d] *
+                         (double)K[((size_t)j * n_heads + h) * hd + d];
+                }
+                s *= (double)scale;
+                sc[(size_t)j] = s;
+                mx = std::max(mx, s);
+            }
+            double se = 0.0;
+            for (int j = 0; j < N; ++j) { sc[(size_t)j] = std::exp(sc[(size_t)j] - mx); se += sc[(size_t)j]; }
+            for (int d = 0; d < hd; ++d) {
+                double ref = 0.0;
+                for (int j = 0; j < N; ++j) {
+                    ref += (sc[(size_t)j] / se) * (double)V[((size_t)j * n_heads + h) * hd + d];
+                }
+                const double got = (double)O[((size_t)qi * n_heads + h) * hd + d];
+                max_attn_err = std::max(max_attn_err, std::abs(got - ref));
+            }
+        }
+    }
+    if (max_attn_err > 1e-4) ok = false;
+    std::printf("[%s] CPU vision GEMM + MHA parity (isa=%s, gemm_err=%.2e, attn_err=%.2e)\n",
+                ok ? "PASS" : "FAIL", active_mxfp4_cpu_isa(), max_gemm_err, max_attn_err);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3406,6 +3477,7 @@ int main() {
     ok &= test_iq1s_codec_parity();
     ok &= test_hf_fitq_config_parser();
     ok &= test_fitq2_tp2_shard_layout();
+    ok &= test_cpu_vision_gemm_and_attn();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

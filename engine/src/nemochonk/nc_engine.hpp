@@ -53,6 +53,7 @@ struct NcEngineOpts {
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
+    std::string vision_mode = "auto";   // --vision-mode auto|gpu|cpu (default auto; cpu uses 0 bytes VRAM)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // --cvec PATH: tundra.controlvector.add GGUF
     float cvec_scale = tundra::core::kDefaultCvecScale;

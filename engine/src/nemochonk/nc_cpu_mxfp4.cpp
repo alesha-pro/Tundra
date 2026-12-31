@@ -1118,4 +1118,157 @@ void CpuMxfp4Pool::run_tasks(const CpuExpertTask* tasks, int n_tasks,
     run_groups(grps.data(), n_tasks, lat.data(), out_accum, n_tokens, latent_dim, inter_dim, clamp_scale);
 }
 
+#if defined(NC_HAVE_AVX2_TU)
+void nc_cpu_gemm_nt_f32_avx2_panel(const float* A, const float* B, float* C,
+                                   int M, int N, int K, int n0, int n1) noexcept;
+void nc_cpu_attn_head_rows_f32_avx2(const float* Qh, const float* Kh, const float* Vh, float* Oh,
+                                    int N, int hd, int q0, int q1, float scale, float* scores) noexcept;
+#endif
+
+static void nc_cpu_gemm_nt_f32_scalar_panel(const float* A, const float* B, float* C,
+                                            int M, int N, int K, int n0, int n1) noexcept {
+    for (int m = 0; m < M; ++m) {
+        const float* am = A + static_cast<size_t>(m) * K;
+        float* cm = C + static_cast<size_t>(m) * N;
+        for (int n = n0; n < n1; ++n) {
+            const float* bn = B + static_cast<size_t>(n) * K;
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) acc += am[k] * bn[k];
+            cm[n] = acc;
+        }
+    }
+}
+
+static void nc_cpu_attn_head_rows_f32_scalar(const float* Qh, const float* Kh, const float* Vh, float* Oh,
+                                             int N, int hd, int q0, int q1, float scale, float* scores) noexcept {
+    for (int qi = q0; qi < q1; ++qi) {
+        const float* qr = Qh + static_cast<size_t>(qi) * hd;
+        float mx = -1e30f;
+        for (int j = 0; j < N; ++j) {
+            const float* kj = Kh + static_cast<size_t>(j) * hd;
+            float s = 0.0f;
+            for (int d = 0; d < hd; ++d) s += qr[d] * kj[d];
+            s *= scale;
+            scores[j] = s;
+            if (s > mx) mx = s;
+        }
+        float sum_e = 0.0f;
+        for (int j = 0; j < N; ++j) {
+            const float e = std::exp(scores[j] - mx);
+            scores[j] = e;
+            sum_e += e;
+        }
+        const float inv_sum = 1.0f / std::max(sum_e, 1e-12f);
+        float* orow = Oh + static_cast<size_t>(qi) * hd;
+        std::memset(orow, 0, static_cast<size_t>(hd) * sizeof(float));
+        for (int j = 0; j < N; ++j) {
+            const float p = scores[j] * inv_sum;
+            const float* vr = Vh + static_cast<size_t>(j) * hd;
+            for (int d = 0; d < hd; ++d) orow[d] += p * vr[d];
+        }
+    }
+}
+
+void nc_cpu_gemm_nt_f32(const float* A, const float* B, float* C,
+                        int M, int N, int K, int num_threads) noexcept {
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    const bool use_avx2 = nc_cpu_has_avx2();
+    const int avail = nc_usable_cpu_count();
+    const int req = (num_threads > 0) ? num_threads : avail;
+    constexpr int kTileN = 32;
+    const int n_tiles = (N + kTileN - 1) / kTileN;
+    const int n_thr = std::max(1, std::min({req, avail, n_tiles}));
+    std::atomic<int> next_tile{0};
+
+    auto run_worker = [&]() {
+        for (;;) {
+            const int t = next_tile.fetch_add(1, std::memory_order_relaxed);
+            if (t >= n_tiles) break;
+            const int n0 = t * kTileN;
+            const int n1 = std::min(N, n0 + kTileN);
+#if defined(NC_HAVE_AVX2_TU)
+            if (use_avx2) {
+                nc_cpu_gemm_nt_f32_avx2_panel(A, B, C, M, N, K, n0, n1);
+                continue;
+            }
+#endif
+            nc_cpu_gemm_nt_f32_scalar_panel(A, B, C, M, N, K, n0, n1);
+        }
+    };
+
+    if (n_thr == 1) {
+        run_worker();
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(n_thr - 1));
+    for (int i = 1; i < n_thr; ++i) threads.emplace_back(run_worker);
+    run_worker();
+    for (auto& th : threads) th.join();
+}
+
+void nc_cpu_attn_mha_f32(const float* Q, const float* K, const float* V, float* O,
+                         int N, int n_heads, int hd, float scale, int num_threads) noexcept {
+    if (N <= 0 || n_heads <= 0 || hd <= 0) return;
+    const int H = n_heads * hd;
+    std::vector<float> qh(static_cast<size_t>(n_heads) * N * hd);
+    std::vector<float> kh(static_cast<size_t>(n_heads) * N * hd);
+    std::vector<float> vh(static_cast<size_t>(n_heads) * N * hd);
+    std::vector<float> oh(static_cast<size_t>(n_heads) * N * hd);
+    for (int h = 0; h < n_heads; ++h) {
+        for (int i = 0; i < N; ++i) {
+            std::memcpy(&qh[(static_cast<size_t>(h) * N + i) * hd], &Q[(static_cast<size_t>(i) * n_heads + h) * hd], static_cast<size_t>(hd) * sizeof(float));
+            std::memcpy(&kh[(static_cast<size_t>(h) * N + i) * hd], &K[(static_cast<size_t>(i) * n_heads + h) * hd], static_cast<size_t>(hd) * sizeof(float));
+            std::memcpy(&vh[(static_cast<size_t>(h) * N + i) * hd], &V[(static_cast<size_t>(i) * n_heads + h) * hd], static_cast<size_t>(hd) * sizeof(float));
+        }
+    }
+
+    const bool use_avx2 = nc_cpu_has_avx2();
+    const int avail = nc_usable_cpu_count();
+    const int req = (num_threads > 0) ? num_threads : avail;
+    constexpr int kRowTile = 32;
+    const int tiles_per_head = (N + kRowTile - 1) / kRowTile;
+    const int total_tasks = n_heads * tiles_per_head;
+    const int n_thr = std::max(1, std::min({req, avail, total_tasks}));
+    std::atomic<int> next_task{0};
+
+    auto run_worker = [&]() {
+        std::vector<float> scores(static_cast<size_t>(N));
+        for (;;) {
+            const int task = next_task.fetch_add(1, std::memory_order_relaxed);
+            if (task >= total_tasks) break;
+            const int h = task / tiles_per_head;
+            const int q0 = (task % tiles_per_head) * kRowTile;
+            const int q1 = std::min(N, q0 + kRowTile);
+            const size_t hoff = static_cast<size_t>(h) * N * hd;
+#if defined(NC_HAVE_AVX2_TU)
+            if (use_avx2) {
+                nc_cpu_attn_head_rows_f32_avx2(qh.data() + hoff, kh.data() + hoff, vh.data() + hoff,
+                                               oh.data() + hoff, N, hd, q0, q1, scale, scores.data());
+                continue;
+            }
+#endif
+            nc_cpu_attn_head_rows_f32_scalar(qh.data() + hoff, kh.data() + hoff, vh.data() + hoff,
+                                             oh.data() + hoff, N, hd, q0, q1, scale, scores.data());
+        }
+    };
+
+    if (n_thr == 1) {
+        run_worker();
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<size_t>(n_thr - 1));
+        for (int i = 1; i < n_thr; ++i) threads.emplace_back(run_worker);
+        run_worker();
+        for (auto& th : threads) th.join();
+    }
+
+    for (int h = 0; h < n_heads; ++h) {
+        for (int i = 0; i < N; ++i) {
+            std::memcpy(&O[(static_cast<size_t>(i) * n_heads + h) * hd], &oh[(static_cast<size_t>(h) * N + i) * hd], static_cast<size_t>(hd) * sizeof(float));
+        }
+    }
+    (void)H;
+}
+
 }  // namespace strata::nemochonk

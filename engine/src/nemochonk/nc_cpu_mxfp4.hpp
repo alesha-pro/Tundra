@@ -71,6 +71,13 @@ float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
 
+// Runtime-dispatched multithreaded dense FP32 GEMM C[M, N] = A[M, K] @ B[N, K]^T
+// and row-tiled bidirectional multi-head attention (used by 0-VRAM CPU vision encoder).
+void nc_cpu_gemm_nt_f32(const float* A, const float* B, float* C,
+                        int M, int N, int K, int num_threads = 0) noexcept;
+void nc_cpu_attn_mha_f32(const float* Q, const float* K, const float* V, float* O,
+                         int N, int n_heads, int hd, float scale, int num_threads = 0) noexcept;
+
 class CpuMxfp4Pool {
 public:
     explicit CpuMxfp4Pool(int num_threads = 0);

@@ -201,6 +201,7 @@ void translate(Options& o, ExecutionConfig& c, bool spec, [[maybe_unused]] bool 
     }
 #elif defined(SM_RUN_nano)
     const bool gguf = fs::path(c.model_path).extension() == ".gguf";
+#ifdef SM_RUN_SM86
     require(c.ep_degree <= 2 && c.tp_degree != 2, "Nano supports --tp 4 or --ep 2, not TP2 or EP4");
     if (c.tp_degree > 1 || c.ep_degree > 1)
         require(!gguf && !nvme && !ram && c.expert_profile_path.empty() && !o.has("--fixed-slots"),
@@ -210,7 +211,6 @@ void translate(Options& o, ExecutionConfig& c, bool spec, [[maybe_unused]] bool 
                 "peer EP uses a single trunk GPU and --peer-device");
         if (!o.has("--peer-device")) o.set("--peer-device","1");
     }
-#ifdef SM_RUN_SM86
     require(c.drafter_path.empty(), "SM86 Nano uses embedded MTP, not --drafter");
     require(k != Kind::MTP || !gguf, "SM86 MTP requires safetensors");
     if (c.tp_degree == 4) {
@@ -233,7 +233,23 @@ void translate(Options& o, ExecutionConfig& c, bool spec, [[maybe_unused]] bool 
         throw std::invalid_argument("embedded Pixtral cannot be disabled in this native server");
     if (!c.defaults.prompt_cache) o.args.push_back("--no-prompt-cache");
 #else
-    require(c.tp_degree == 1, "Nano TP4 requires tundra-nemochonk-sm86");
+    require(c.ep_degree <= 2, "Nano supports --ep 2, not EP4");
+    require(c.tp_degree != 4, "Nano TP4 requires tundra-nemochonk-sm86");
+    require(c.tp_degree <= 2, "strata-nemochonk supports --tp 1 or --tp 2");
+    require(!(c.tp_degree > 1 && c.ep_degree > 1), "Nano does not support hybrid TP+EP");
+    if (c.ep_degree == 2) {
+        require(!gguf && !nvme && !ram && c.expert_profile_path.empty() && !o.has("--fixed-slots"),
+                "Nano parallelism requires resident weights");
+        require(!o.has("--gpu-ids") && (!o.has("--gpus") || o.get("--gpus") == "1"),
+                "peer EP uses a single trunk GPU and --peer-device");
+        if (!o.has("--peer-device")) o.set("--peer-device","1");
+    }
+    if (c.tp_degree == 2) {
+        require(!gguf && !nvme && !ram && c.expert_profile_path.empty() && !o.has("--fixed-slots"),
+                "strata-nemochonk --tp 2 requires a FITQ 2.0 checkpoint");
+        o.ranks(2);
+    }
+    if (tp) o.set("--tp", std::to_string(c.tp_degree));
     require(!nvme, "NVMe requires tundra-nemochonk-sm86");
     if (!c.drafter_path.empty()) o.set("--mtp-dir", c.drafter_path);
     if (ram && !o.has("--vram-reserve-gb")) o.set("--vram-reserve-gb", "0.5");
@@ -357,6 +373,9 @@ int TUNDRA_NATIVE_ENTRY_MAIN(int argc, char** argv) try {
 #ifdef SM_RUN_dsv41
     bool tp3 = false, cli_tp = false;
 #endif
+#if defined(SM_RUN_nano) && !defined(SM_RUN_SM86)
+    bool nano_tp_auto = false;
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string_view token(argv[i]);
         const auto flag = token.substr(0, token.find('='));
@@ -369,6 +388,18 @@ int TUNDRA_NATIVE_ENTRY_MAIN(int argc, char** argv) try {
             if (token == "--tp=3" || (token == flag && i + 1 < argc && std::string_view(argv[i+1]) == "3")) {
                 if (token == flag) ++i;
                 tp3 = tp = true;
+                continue;
+            }
+        }
+#endif
+#if defined(SM_RUN_nano) && !defined(SM_RUN_SM86)
+        // Native strata-nemochonk accepts --tp auto (select FITQ 2.0 TP2 when P2P passes, else split).
+        if (flag == "--tp") {
+            if (token == "--tp=auto" || token == "--tp=0" ||
+                (token == flag && i + 1 < argc &&
+                 (std::string_view(argv[i+1]) == "auto" || std::string_view(argv[i+1]) == "0"))) {
+                if (token == flag) ++i;
+                nano_tp_auto = true;
                 continue;
             }
         }
@@ -402,6 +433,9 @@ int TUNDRA_NATIVE_ENTRY_MAIN(int argc, char** argv) try {
     c.drafter_path = std::move(drafter);
     Options o{std::move(parsed.passthrough)};
     translate(o, c, spec, offload, tp);
+#if defined(SM_RUN_nano) && !defined(SM_RUN_SM86)
+    if (nano_tp_auto && !tp) o.set("--tp", "auto");
+#endif
     std::vector<char*> av{argv[0]};
     for (auto& s : o.args) av.push_back(s.data());
     av.push_back(nullptr);

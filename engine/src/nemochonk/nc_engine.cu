@@ -3395,9 +3395,14 @@ NcHostLink nc_probe_host_link(int dev) {
 
 bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     unload();
+    NcVisionMode vmode = NcVisionMode::Auto;
+    if (!nc_parse_vision_mode(opts.vision_mode, vmode)) {
+        err = "--vision-mode must be auto, gpu, or cpu (got '" + opts.vision_mode + "')";
+        return false;
+    }
 #if defined(STRATA_FITQ_HAVE_CUDA)
     if (opts.tp_size != 1 && opts.gpu_ids.size() == 2u &&
-        opts.peer_device < 0 && opts.split_block < 0 && opts.mmproj_path.empty()) {
+        opts.peer_device < 0 && opts.split_block < 0) {
         strata::artifact::fitq::FitqProbeResult fprobe;
         if (strata::artifact::fitq::probe_fitq_path(opts.model_dir, fprobe) &&
             fprobe.is_fitq && fprobe.version == 2u) {
@@ -3428,7 +3433,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                         if (want_tp2) {
                             const bool rep_shared = (opts.tp_replicate_shared >= 0)
                                 ? (opts.tp_replicate_shared != 0)
-                                : !direct_p2p;
+                                : true;
                             auto tp = std::make_unique<Tp2>();
                             std::string tp_err;
                             if (tp->init(*this, opts, full_cfg, direct_p2p, rep_shared, tp_err)) {
@@ -3459,7 +3464,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             return false;
         }
     } else if (opts.tp_size == 2) {
-        err = "--tp 2 requires --gpus 2 (without --peer-device, --split, or --mmproj)";
+        err = "--tp 2 requires --gpus 2 (without --peer-device or --split)";
         return false;
     }
 #else
@@ -3710,7 +3715,7 @@ bool NcEngine::load_impl(const NcEngineOpts& opts, int tp_rank, int tp_world, bo
         impl_->fitq->estimate_layout_bytes(n_blocks, blk_b, head_b, mtp_b);
         const size_t tail_b = head_b + ((opts.load_mtp && cfg_.has_mtp) ? mtp_b : 0u);
         size_t mmproj_b = 0;
-        if (!opts.mmproj_path.empty()) {
+        if (!opts.mmproj_path.empty() && opts.vision_mode != "cpu") {
             std::error_code ec;
             const auto fsz = std::filesystem::file_size(opts.mmproj_path, ec);
             mmproj_b = ec ? (3400ULL << 20) : (size_t)fsz;
@@ -4883,11 +4888,24 @@ bool NcEngine::load_impl(const NcEngineOpts& opts, int tp_rank, int tp_world, bo
         impl_->suffix_synced_len = 0;
     }
     if (!opts.mmproj_path.empty()) {
-        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
+        NcVisionMode vm = NcVisionMode::Auto;
+        if (!nc_parse_vision_mode(opts.vision_mode, vm)) {
+            err = "--vision-mode must be auto, gpu, or cpu (got '" + opts.vision_mode + "')";
+            return false;
+        }
+        impl_->mmproj.set_cpu_kernels(&nc_cpu_gemm_nt_f32, &nc_cpu_attn_mha_f32);
+        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err, vm, opts.cpu_threads)) return false;
         if (impl_->mmproj.config().projection_dim != cfg_.dim) {
             err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
                   ") != model dim (" + std::to_string(cfg_.dim) + ")";
             return false;
+        }
+        // Supply learned [IMG_BREAK] (token ID 12) when mmproj GGUF omits v.token_embd.img_break.
+        if (cfg_.vocab_size > 12) {
+            std::vector<uint16_t> brk((size_t)cfg_.dim);
+            const int brk_id = 12;
+            impl_->stage_token_embeddings(&brk_id, 1, cfg_.dim, cfg_.vocab_size, brk.data());
+            impl_->mmproj.set_img_break_bf16_if_missing(brk.data(), cfg_.dim);
         }
     }
     reset_state();

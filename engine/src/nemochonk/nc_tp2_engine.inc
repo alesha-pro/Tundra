@@ -233,13 +233,16 @@ struct NcEngine::Tp2 {
                 }
                 const size_t full_model_b = tmp_fq.total_gpu_bytes(full_cfg.num_blocks(), opts.load_mtp && full_cfg.has_mtp);
                 const size_t kv_row_b = nc_kv_row_bytes(full_cfg.head_dim, opts.kv_type);
-                const size_t kv_est = static_cast<size_t>(opts.max_ctx) * static_cast<size_t>(full_cfg.num_dsa_layers + (opts.load_mtp && full_cfg.has_mtp ? 1 : 0)) *
+                const int est_kv_toks = opts.elastic
+                    ? std::min(opts.max_ctx, std::max(opts.kv_init_tokens, 16384))
+                    : opts.max_ctx;
+                const size_t kv_est = static_cast<size_t>(est_kv_toks) * static_cast<size_t>(full_cfg.num_dsa_layers + (opts.load_mtp && full_cfg.has_mtp ? 1 : 0)) *
                                       (2u * kv_row_b + static_cast<size_t>(full_cfg.dsa_head_dim) * 2u);
                 const size_t per_rank_est = (full_model_b / 2u) + (1200ULL << 20) + kv_est;
                 const size_t headroom = (min_free > per_rank_est) ? (min_free - per_rank_est) : 0u;
-                if (headroom >= (4ULL << 30))      Tmax = 2048;
-                else if (headroom >= (1536ULL << 20)) Tmax = 1024;
-                else                               Tmax = 512;
+                if (headroom >= (2ULL << 30))         Tmax = 2048;
+                else if (headroom >= (1024ULL << 20)) Tmax = 1024;
+                else                                  Tmax = 512;
             }
             root.opts_ = opts;
             root.opts_.max_chunk = Tmax;
@@ -258,13 +261,34 @@ struct NcEngine::Tp2 {
         }
 
         // Load both ranks in parallel (halves wall-clock load time on 2x RTX 3090).
+        // Vision mmproj is loaded once on root (never duplicated per rank).
         bool ok = run_both([&](int r, std::string& lerr) -> bool {
             NcEngineOpts ropts = root.opts_;
             ropts.gpu_ids = {dev_ids[r]};
+            ropts.mmproj_path.clear();
             ropts.quiet = true;
             return ranks[r].load_impl(ropts, r, kWorld, replicate_shared, shared_tok_emb.get(), lerr);
         }, err);
         if (!ok) return false;
+
+        if (!opts.mmproj_path.empty()) {
+            NcVisionMode vm = NcVisionMode::Auto;
+            if (!nc_parse_vision_mode(opts.vision_mode, vm)) {
+                err = "--vision-mode must be auto, gpu, or cpu (got '" + opts.vision_mode + "')";
+                return false;
+            }
+            root.impl_->mmproj.set_cpu_kernels(&nc_cpu_gemm_nt_f32, &nc_cpu_attn_mha_f32);
+            if (!root.impl_->mmproj.load(opts.mmproj_path, dev_ids[0], err, vm, opts.cpu_threads)) return false;
+            if (root.impl_->mmproj.config().projection_dim != full_cfg.dim) {
+                err = "mmproj projection_dim (" + std::to_string(root.impl_->mmproj.config().projection_dim) +
+                      ") != model dim (" + std::to_string(full_cfg.dim) + ")";
+                return false;
+            }
+            if (shared_tok_emb && full_cfg.vocab_size > 12) {
+                const uint16_t* row12 = reinterpret_cast<const uint16_t*>(shared_tok_emb.get()) + static_cast<size_t>(12) * full_cfg.dim;
+                root.impl_->mmproj.set_img_break_bf16_if_missing(row12, full_cfg.dim);
+            }
+        }
 
         // Mirror root configuration, placement summary, and optional suffix drafter.
         root.cfg_ = full_cfg;
@@ -302,10 +326,11 @@ struct NcEngine::Tp2 {
             const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             const int collectives = 4 * 2 + 8 + (replicate_shared ? 28 : 28 * 2);
             std::fprintf(stderr,
-                         "[nc] Loaded FITQ 2.0 TP2 in %.2fs | transport=%s | shared=%s | collectives=%d/tok | MTP=%d | kv=%s | chunk=%d | graphs=%d\n",
+                         "[nc] Loaded FITQ 2.0 TP2 in %.2fs | transport=%s | shared=%s | collectives=%d/tok | MTP=%d | mmproj=%s | kv=%s | chunk=%d | graphs=%d\n",
                          load_s, direct_p2p ? "direct-p2p" : "mapped-host",
                          replicate_shared ? "replicated" : "sharded",
                          collectives, static_cast<int>(pl.mtp_loaded),
+                         root.impl_->mmproj.is_loaded() ? nc_vision_mode_name(root.impl_->mmproj.vision_mode()) : "off",
                          nc_kv_type_name(opts.kv_type), root.opts_.max_chunk,
                          static_cast<int>(root.impl_->seg_graphs_on));
             for (int r = 0; r < kWorld; ++r) {

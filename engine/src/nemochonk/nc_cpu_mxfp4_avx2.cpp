@@ -497,4 +497,196 @@ void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcep
     }
 }
 
+// 3x4 register-blocked AVX2+FMA microkernel for C[m0:m1, n0:n1] = A[m0:m1, K] @ B[n0:n1, K]^T.
+// Uses 12 accumulator YMMs + 3 A YMMs + 1 B YMM = 16 YMMs (zero stack spills).
+void nc_cpu_gemm_nt_f32_avx2_panel(const float* A, const float* B, float* C,
+                                   int M, int N, int K, int n0, int n1) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int K8 = K & ~7;
+    int m = 0;
+    for (; m + 3 <= M; m += 3) {
+        const float* a0 = A + static_cast<size_t>(m + 0) * K;
+        const float* a1 = A + static_cast<size_t>(m + 1) * K;
+        const float* a2 = A + static_cast<size_t>(m + 2) * K;
+        float* c0 = C + static_cast<size_t>(m + 0) * N;
+        float* c1 = C + static_cast<size_t>(m + 1) * N;
+        float* c2 = C + static_cast<size_t>(m + 2) * N;
+
+        int n = n0;
+        for (; n + 4 <= n1; n += 4) {
+            const float* b0 = B + static_cast<size_t>(n + 0) * K;
+            const float* b1 = B + static_cast<size_t>(n + 1) * K;
+            const float* b2 = B + static_cast<size_t>(n + 2) * K;
+            const float* b3 = B + static_cast<size_t>(n + 3) * K;
+
+            __m256 v00 = _mm256_setzero_ps(), v01 = _mm256_setzero_ps(), v02 = _mm256_setzero_ps(), v03 = _mm256_setzero_ps();
+            __m256 v10 = _mm256_setzero_ps(), v11 = _mm256_setzero_ps(), v12 = _mm256_setzero_ps(), v13 = _mm256_setzero_ps();
+            __m256 v20 = _mm256_setzero_ps(), v21 = _mm256_setzero_ps(), v22 = _mm256_setzero_ps(), v23 = _mm256_setzero_ps();
+
+            for (int k = 0; k < K8; k += 8) {
+                const __m256 va0 = _mm256_loadu_ps(a0 + k);
+                const __m256 va1 = _mm256_loadu_ps(a1 + k);
+                const __m256 va2 = _mm256_loadu_ps(a2 + k);
+
+                __m256 vb = _mm256_loadu_ps(b0 + k);
+                v00 = _mm256_fmadd_ps(va0, vb, v00);
+                v10 = _mm256_fmadd_ps(va1, vb, v10);
+                v20 = _mm256_fmadd_ps(va2, vb, v20);
+
+                vb = _mm256_loadu_ps(b1 + k);
+                v01 = _mm256_fmadd_ps(va0, vb, v01);
+                v11 = _mm256_fmadd_ps(va1, vb, v11);
+                v21 = _mm256_fmadd_ps(va2, vb, v21);
+
+                vb = _mm256_loadu_ps(b2 + k);
+                v02 = _mm256_fmadd_ps(va0, vb, v02);
+                v12 = _mm256_fmadd_ps(va1, vb, v12);
+                v22 = _mm256_fmadd_ps(va2, vb, v22);
+
+                vb = _mm256_loadu_ps(b3 + k);
+                v03 = _mm256_fmadd_ps(va0, vb, v03);
+                v13 = _mm256_fmadd_ps(va1, vb, v13);
+                v23 = _mm256_fmadd_ps(va2, vb, v23);
+            }
+            float s00 = hsum256_ps_avx2(v00), s01 = hsum256_ps_avx2(v01), s02 = hsum256_ps_avx2(v02), s03 = hsum256_ps_avx2(v03);
+            float s10 = hsum256_ps_avx2(v10), s11 = hsum256_ps_avx2(v11), s12 = hsum256_ps_avx2(v12), s13 = hsum256_ps_avx2(v13);
+            float s20 = hsum256_ps_avx2(v20), s21 = hsum256_ps_avx2(v21), s22 = hsum256_ps_avx2(v22), s23 = hsum256_ps_avx2(v23);
+            for (int k = K8; k < K; ++k) {
+                const float x0 = a0[k], x1 = a1[k], x2 = a2[k];
+                const float y0 = b0[k], y1 = b1[k], y2 = b2[k], y3 = b3[k];
+                s00 += x0 * y0; s01 += x0 * y1; s02 += x0 * y2; s03 += x0 * y3;
+                s10 += x1 * y0; s11 += x1 * y1; s12 += x1 * y2; s13 += x1 * y3;
+                s20 += x2 * y0; s21 += x2 * y1; s22 += x2 * y2; s23 += x2 * y3;
+            }
+            c0[n + 0] = s00; c0[n + 1] = s01; c0[n + 2] = s02; c0[n + 3] = s03;
+            c1[n + 0] = s10; c1[n + 1] = s11; c1[n + 2] = s12; c1[n + 3] = s13;
+            c2[n + 0] = s20; c2[n + 1] = s21; c2[n + 2] = s22; c2[n + 3] = s23;
+        }
+        for (; n < n1; ++n) {
+            const float* bn = B + static_cast<size_t>(n) * K;
+            __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps(), v2 = _mm256_setzero_ps();
+            for (int k = 0; k < K8; k += 8) {
+                const __m256 vb = _mm256_loadu_ps(bn + k);
+                v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + k), vb, v0);
+                v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + k), vb, v1);
+                v2 = _mm256_fmadd_ps(_mm256_loadu_ps(a2 + k), vb, v2);
+            }
+            float s0 = hsum256_ps_avx2(v0), s1 = hsum256_ps_avx2(v1), s2 = hsum256_ps_avx2(v2);
+            for (int k = K8; k < K; ++k) {
+                const float y = bn[k];
+                s0 += a0[k] * y; s1 += a1[k] * y; s2 += a2[k] * y;
+            }
+            c0[n] = s0; c1[n] = s1; c2[n] = s2;
+        }
+    }
+    for (; m < M; ++m) {
+        const float* am = A + static_cast<size_t>(m) * K;
+        float* cm = C + static_cast<size_t>(m) * N;
+        int n = n0;
+        for (; n + 4 <= n1; n += 4) {
+            const float* b0 = B + static_cast<size_t>(n + 0) * K;
+            const float* b1 = B + static_cast<size_t>(n + 1) * K;
+            const float* b2 = B + static_cast<size_t>(n + 2) * K;
+            const float* b3 = B + static_cast<size_t>(n + 3) * K;
+            __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps(), v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
+            for (int k = 0; k < K8; k += 8) {
+                const __m256 va = _mm256_loadu_ps(am + k);
+                v0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b0 + k), v0);
+                v1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b1 + k), v1);
+                v2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b2 + k), v2);
+                v3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b3 + k), v3);
+            }
+            float s0 = hsum256_ps_avx2(v0), s1 = hsum256_ps_avx2(v1), s2 = hsum256_ps_avx2(v2), s3 = hsum256_ps_avx2(v3);
+            for (int k = K8; k < K; ++k) {
+                const float x = am[k];
+                s0 += x * b0[k]; s1 += x * b1[k]; s2 += x * b2[k]; s3 += x * b3[k];
+            }
+            cm[n + 0] = s0; cm[n + 1] = s1; cm[n + 2] = s2; cm[n + 3] = s3;
+        }
+        for (; n < n1; ++n) {
+            const float* bn = B + static_cast<size_t>(n) * K;
+            __m256 v0 = _mm256_setzero_ps();
+            for (int k = 0; k < K8; k += 8) {
+                v0 = _mm256_fmadd_ps(_mm256_loadu_ps(am + k), _mm256_loadu_ps(bn + k), v0);
+            }
+            float s0 = hsum256_ps_avx2(v0);
+            for (int k = K8; k < K; ++k) s0 += am[k] * bn[k];
+            cm[n] = s0;
+        }
+    }
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)n0; (void)n1;
+#endif
+}
+
+// AVX2+FMA row-tiled bidirectional attention for one head h, query rows [q0, q1).
+// Q/K/V/O layout: [N, n_heads * hd] interleaved by token; scores scratch has size >= N.
+void nc_cpu_attn_head_rows_f32_avx2(const float* Qh, const float* Kh, const float* Vh, float* Oh,
+                                    int N, int hd, int q0, int q1, float scale, float* scores) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int hd8 = hd & ~7;
+    for (int qi = q0; qi < q1; ++qi) {
+        const float* qr = Qh + static_cast<size_t>(qi) * hd;
+        float mx = -1e30f;
+        int j = 0;
+        for (; j + 4 <= N; j += 4) {
+            const float* k0 = Kh + static_cast<size_t>(j + 0) * hd;
+            const float* k1 = Kh + static_cast<size_t>(j + 1) * hd;
+            const float* k2 = Kh + static_cast<size_t>(j + 2) * hd;
+            const float* k3 = Kh + static_cast<size_t>(j + 3) * hd;
+            __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps(), d2 = _mm256_setzero_ps(), d3 = _mm256_setzero_ps();
+            for (int d = 0; d < hd8; d += 8) {
+                const __m256 vq = _mm256_loadu_ps(qr + d);
+                d0 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(k0 + d), d0);
+                d1 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(k1 + d), d1);
+                d2 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(k2 + d), d2);
+                d3 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(k3 + d), d3);
+            }
+            float s0 = hsum256_ps_avx2(d0), s1 = hsum256_ps_avx2(d1), s2 = hsum256_ps_avx2(d2), s3 = hsum256_ps_avx2(d3);
+            for (int d = hd8; d < hd; ++d) {
+                const float qv = qr[d];
+                s0 += qv * k0[d]; s1 += qv * k1[d]; s2 += qv * k2[d]; s3 += qv * k3[d];
+            }
+            s0 *= scale; s1 *= scale; s2 *= scale; s3 *= scale;
+            scores[j + 0] = s0; scores[j + 1] = s1; scores[j + 2] = s2; scores[j + 3] = s3;
+            mx = (s0 > mx) ? s0 : mx;
+            mx = (s1 > mx) ? s1 : mx;
+            mx = (s2 > mx) ? s2 : mx;
+            mx = (s3 > mx) ? s3 : mx;
+        }
+        for (; j < N; ++j) {
+            const float* kj = Kh + static_cast<size_t>(j) * hd;
+            __m256 d0 = _mm256_setzero_ps();
+            for (int d = 0; d < hd8; d += 8) d0 = _mm256_fmadd_ps(_mm256_loadu_ps(qr + d), _mm256_loadu_ps(kj + d), d0);
+            float s0 = hsum256_ps_avx2(d0);
+            for (int d = hd8; d < hd; ++d) s0 += qr[d] * kj[d];
+            s0 *= scale;
+            scores[j] = s0;
+            if (s0 > mx) mx = s0;
+        }
+        float sum_e = 0.0f;
+        for (int i = 0; i < N; ++i) {
+            const float e = std::exp(scores[i] - mx);
+            scores[i] = e;
+            sum_e += e;
+        }
+        const float inv_sum = 1.0f / (sum_e > 1e-12f ? sum_e : 1e-12f);
+        float* orow = Oh + static_cast<size_t>(qi) * hd;
+        std::memset(orow, 0, static_cast<size_t>(hd) * sizeof(float));
+        for (int i = 0; i < N; ++i) {
+            const float p = scores[i] * inv_sum;
+            const __m256 vp = _mm256_set1_ps(p);
+            const float* vr = Vh + static_cast<size_t>(i) * hd;
+            for (int d = 0; d < hd8; d += 8) {
+                const __m256 cur = _mm256_loadu_ps(orow + d);
+                _mm256_storeu_ps(orow + d, _mm256_fmadd_ps(vp, _mm256_loadu_ps(vr + d), cur));
+            }
+            for (int d = hd8; d < hd; ++d) orow[d] += p * vr[d];
+        }
+    }
+#else
+    (void)Qh; (void)Kh; (void)Vh; (void)Oh; (void)N; (void)hd; (void)q0; (void)q1; (void)scale; (void)scores;
+#endif
+}
+
 }  // namespace strata::nemochonk
