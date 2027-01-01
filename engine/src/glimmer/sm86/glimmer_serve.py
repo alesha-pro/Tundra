@@ -535,6 +535,16 @@ class Handler(BaseHTTPRequestHandler):
             "capacity": capacity,
         }
 
+    def _vision_available(self):
+        runner = getattr(self.server, "runner", None)
+        model_dir = getattr(getattr(runner, "args", None), "model_dir", None)
+        if not model_dir:
+            return False
+        root = Path(model_dir) / "packed-int4"
+        return ((root / "config.json").is_file() and
+                (root / "processor_config.json").is_file() and
+                (root / "model-00004-of-00004.safetensors").is_file())
+
     def _wants_html(self):
         accept = self.headers.get("Accept") or ""
         if not accept:
@@ -610,6 +620,33 @@ class Handler(BaseHTTPRequestHandler):
             ok, info = self._status_info()
             data = json.dumps(info, ensure_ascii=False).encode()
             return (200 if ok else 503), [("Content-Type", "application/json")], data
+        if path == "/props":
+            ok, _ = self._status_info()
+            if not ok:
+                data = json.dumps({"error": {"message": "model offline", "code": 503}}).encode()
+                return 503, [("Content-Type", "application/json")], data
+            runner = getattr(self.server, "runner", None)
+            args = getattr(runner, "args", None)
+            body = {
+                "product": "Tundra",
+                "model_alias": MODEL,
+                "default_generation_settings": {
+                    "n_ctx": int(getattr(args, "capacity", 0) or 0),
+                    "params": {
+                        "temperature": 0.0,
+                        "top_p": 1.0,
+                        "top_k": 0,
+                        "min_p": 0.0,
+                        "n_predict": int(getattr(args, "max_tokens", -1)),
+                    },
+                },
+                "total_slots": int(getattr(args, "parallel", 1) or 1),
+                "modalities": {"vision": self._vision_available()},
+                "models_autoload": False,
+                "is_sleeping": False,
+            }
+            data = json.dumps(body, ensure_ascii=False).encode()
+            return 200, [("Content-Type", "application/json")], data
         if path == "/v1":
             _, info = self._status_info()
             body = {
