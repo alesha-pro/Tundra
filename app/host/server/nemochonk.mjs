@@ -180,7 +180,7 @@ export function nemochonkNormalized(config) {
  * The Computer use choice (owner rule 12-19 03:40: keep the whole card's memory and the RAM busy; only "Leave room for my work" holds RAM back): the same numbers as Qwen4 (qwen4.mjs RAM_RESERVE_*),
  * mirrored from strata_control/nemochonk_family.py (RAM_RESERVE_SYSTEM_MIB, RAM_RESERVE_WORK_FRACTION, VRAM_RESERVE_WORK_MIB; tests/nemochonk-reserve.test.mjs parses the Python).
  *  - Full performance (the default): all the card's memory for experts (no video-memory flag), the rest of the experts pinned in RAM, 2 GiB of RAM kept free;
- *  - Leave room for my work: 20 % of the RAM free (never under 5 or over 8 GiB, native-resources.mjs ramKeepGib), still no video-memory flag;
+ *  - Leave room for my work: 5 GiB free at 32 GB of RAM and under, 20 % above (never under 5 or over 8 GiB, native-resources.mjs ramKeepGib), still no video-memory flag;
  *  - video memory is held back ONLY by the person's "GPU memory for other apps" number (the run config's vram_reserve_mib; the engine takes the card total less it as --vram-gib: the launcher computes it);
  *  - the person's own RAM reserve (Settings) wins over both.
  * The RAM goes to the engine start as STRATA_RAM_KEEP_GIB (native-resources.mjs withRamReserve), the key Qwen4 and the Flash-Next engine already use.
@@ -193,13 +193,14 @@ export const NEMOCHONK_VRAM_RESERVE_WORK_MIB = 1536;
 export const NEMOCHONK_VRAM_RESERVE_WORK_LARGE_MIB = 1024;
 /** The profile the Models page opens on for this family: Full performance. */
 export const NEMOCHONK_DEFAULT_PROFILE = 'performance';
-/** The GiB of RAM the system keeps while NemoChonk runs: the person's own number first, else 2 GiB (Full performance, also when no choice was made) or 20 % of the RAM (Leave room for my work). */
+/** The GiB of RAM the system keeps while NemoChonk runs: the person's own number first, else 2 GiB (Full performance, also when no choice was made) or 5 GiB at 32 GB and under / 20 % above (Leave room for my work). */
 export function nemochonkRamKeepGib(profile, ramGib, userGib = null) {
   const user = Number(userGib);
   if (userGib !== null && userGib !== undefined && Number.isSafeInteger(user) && user > 0) return user;
   if (String(profile ?? NEMOCHONK_DEFAULT_PROFILE).toLowerCase() !== 'work') return Math.ceil(NEMOCHONK_RAM_RESERVE_SYSTEM_MIB / 1024);
-  const ram = Number(ramGib);
-  return Math.min(NEMOCHONK_RAM_RESERVE_WORK_MAX_GIB, Math.max(NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB, Math.ceil((Number.isFinite(ram) ? ram : 0) * NEMOCHONK_RAM_RESERVE_WORK_FRACTION)));
+  const ram = Number.isFinite(Number(ramGib)) ? Number(ramGib) : 0;
+  if (ram <= 32) return NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB;
+  return Math.min(NEMOCHONK_RAM_RESERVE_WORK_MAX_GIB, Math.max(NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB, Math.ceil(ram * NEMOCHONK_RAM_RESERVE_WORK_FRACTION)));
 }
 /** Display-aware MiB of video memory held back (#10666): explicit user number wins; "Leave room for my work" holds 1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB; 0 on headless, UMA, or Metal); Full performance holds 0. */
 export const nemochonkVramReserveMib = (profile, userMib = null, hardware = null, config = null) => {

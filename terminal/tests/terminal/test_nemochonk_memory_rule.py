@@ -1,7 +1,7 @@
 """NemoChonk follows the app's "Computer use" rule exactly as Qwen4 does (owner rule 2026-12-19 03:40: "always keep full VRAM loaded and CPU RAM busy, only if the 20% option is checked you don't"):
 
 * "Full performance" (the default): ALL video memory for experts (the engine's small driver margin only), the rest of the experts pinned in RAM, the system keeps 2 GiB.
-* "Leave room for my work": a fifth of the RAM stays free (5 to 8 GiB, as the app's ramKeepGib), NO video memory held back.
+* "Leave room for my work": 5 GiB stays free at 32 GB of RAM and under, a fifth above (5 to 8 GiB, as the app's ramKeepGib), NO video memory held back.
 * Video memory is held back ONLY by the person's own "GPU memory for other apps"; the person's own RAM reserve wins over both profiles.
 ncx's own default for the pinned RAM (the free RAM less 20 GiB) is the conservative rule: a pack start always gets an explicit `--ram-gib`."""
 
@@ -86,7 +86,7 @@ class Numbers(unittest.TestCase):
             self.assertEqual(F.ram_reserve_gib("performance", ram), 2.0)
             from strata_control import qwen4_family as Q
             self.assertEqual(F.ram_reserve_gib("work", ram), float(Q.ram_keep_gib(ram)))          # the same 5..8 GiB the app's ramKeepGib gives
-        self.assertEqual([F.ram_reserve_gib("work", r) for r in (16, 24, 32, 64, 128)], [5.0, 5.0, 7.0, 8.0, 8.0])
+        self.assertEqual([F.ram_reserve_gib("work", r) for r in (16, 24, 32, 64, 128)], [5.0, 5.0, 5.0, 8.0, 8.0])
         self.assertEqual(F.ram_reserve_gib(None, 64), 2.0)                                       # no choice written: Full performance
         self.assertEqual(F.ram_reserve_gib("nonsense", 64), 2.0)
         self.assertEqual(F.ram_reserve_gib("work", None), 0.0)                                   # a fifth of an unknown RAM cannot be made
@@ -149,7 +149,7 @@ class Pack(unittest.TestCase):
         self.assertEqual(float(value(a, "--vram-gib")), 23.0)                                     # > 16 GB card: 1024 MiB (1 GiB) display reserve
         self.assertNotIn("--vram-reserve-mib", a)
         a = Start(32, 28, (12.0,)).args(cfg("work"))
-        self.assertEqual(float(value(a, "--ram-gib")), 21.0)                                      # 28 free less 7 (a fifth of 32, rounded up)
+        self.assertEqual(float(value(a, "--ram-gib")), 23.0)                                      # 28 free less 5 (32 GB and under)
         self.assertEqual(float(value(a, "--vram-gib")), 10.5)                                     # <= 16 GB card: 1536 MiB (1.5 GiB) display reserve
         a = Start(24, 20, (8.0,)).args(cfg("work"))
         self.assertEqual(float(value(a, "--ram-gib")), 15.0)                                      # 20 - 5
@@ -300,9 +300,9 @@ class Plan(unittest.TestCase):
         work = N.plan("Ultra", [12.0], 32.0, profile="work", ram_available_gib=28.0)
         self.assertGreater(perf["experts_ram_gib"], work["experts_ram_gib"])
         self.assertEqual(perf["experts_vram_gib"], work["experts_vram_gib"])                    # the card is the same: the work profile holds no video memory back
-        self.assertEqual((perf["ram_reserve_gib"], work["ram_reserve_gib"]), (2.0, 7.0))
+        self.assertEqual((perf["ram_reserve_gib"], work["ram_reserve_gib"]), (2.0, 5.0))
         self.assertEqual(perf["ram_budget_gib"], 24.38)                                       # 28 free less 2, less the picture reader (a 12 GB card reads pictures on the processor: 1.62 GiB)
-        self.assertEqual(work["ram_budget_gib"], 19.38)
+        self.assertEqual(work["ram_budget_gib"], 21.38)
 
     def test_more_memory_is_a_better_tier(self):
         order = {"nvme": 0, "hybrid": 1, "vram": 2}

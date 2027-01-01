@@ -129,6 +129,26 @@ class PrepareQwen4ProfileTests(unittest.TestCase):
             self.assertEqual(mod._ensure_qwen4_profile(root), str(prof))
             self.assertEqual(prof.read_bytes(), raw)
 
+    def test_ple_io_uses_ram_only_with_room_for_model_table_and_headroom(self):
+        mod = _load_prepare()
+        model_bytes, table_bytes = 17_214_963_808, 11_520_226_288       # UD-IQ3_XXS shard 1 + IQ4_NL n-gram table
+        self.assertEqual(mod.ple_io_for(32, model_bytes, table_bytes), "direct")
+        self.assertEqual(mod.ple_io_for(64, model_bytes, table_bytes), "ram")
+        self.assertEqual(mod.ple_io_for(32, model_bytes, table_bytes, lite=False), "direct")
+        self.assertEqual(mod.ple_io_for(0, 0, 0), "direct")
+        self.assertEqual(mod.ple_io_for(32, 0, 0), "ram")
+
+    def test_prepare_writes_ple_io_from_host_ram(self):
+        mod = _load_prepare()
+        for host_ram, want in ((15.0, "direct"), (20.0, "ram")):
+            with self.subTest(host_ram=host_ram), tempfile.TemporaryDirectory() as td_str:
+                td = Path(td_str).resolve()
+                self._make_tree(td, "qwen4")
+                with mock.patch.object(mod, "ROOT", td), mock.patch.object(mod.subprocess, "run"), \
+                        mock.patch.object(mod, "_host_ram_gb", lambda: host_ram):
+                    cfg = mod.prepare("qwen4")
+                self.assertEqual(cfg["args"][cfg["args"].index("--ple-io") + 1], want)
+
     def test_flash_next_and_coder_do_not_get_qwen4_args_or_files(self):
         mod = _load_prepare()
         for name in ("flash", "coder"):

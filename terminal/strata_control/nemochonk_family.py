@@ -514,7 +514,7 @@ def drafting_hold_gib(vision_on_gpu: bool = False) -> float:
 
 # ---- the memory the person's "Computer use" choice keeps free (owner rule 2026-12-19 03:40, the same rule as Qwen4: qwen4_family.RAM_RESERVE_* / VRAM_RESERVE_WORK_MIB) ----
 #: "Full performance" (the default): ALL video memory goes to experts (the engine keeps its own small driver margin, ENGINE_VRAM_MARGIN_GIB), the rest of the experts are pinned in RAM and the system keeps
-#: RAM_RESERVE_SYSTEM_MIB.  "Leave room for my work": a fifth of the RAM stays free (RAM_KEEP_MIN_GIB to RAM_KEEP_MAX_GIB, as the app's ramKeepGib in native-resources.mjs) and NO video memory is held back
+#: RAM_RESERVE_SYSTEM_MIB.  "Leave room for my work": 5 GiB stays free at 32 GB of RAM and under, a fifth above (RAM_KEEP_MIN_GIB to RAM_KEEP_MAX_GIB, as the app's ramKeepGib in native-resources.mjs), and NO video memory is held back
 #: (VRAM_RESERVE_WORK_MIB = 0).  Video memory is held back ONLY by the person's own "GPU memory for other apps" number (`vram_reserve_mib`).  The person's own RAM reserve (STRATA_RAM_KEEP_GIB) wins over
 #: both profiles.  app/host/server/nemochonk.mjs mirrors the numbers (the host test parses this file and pins them).
 RAM_RESERVE_SYSTEM_MIB = 2048
@@ -557,8 +557,8 @@ def vram_reserve_mib(profile=None, vram_gib: float | None = None, user_mib: floa
 
 
 def ram_reserve_gib(profile=None, ram_gib=None, user_gib=None) -> float:
-    """The RAM (GiB) the system keeps while NemoChonk runs: the person's own reserve (`user_gib`, STRATA_RAM_KEEP_GIB, a number above 0) when set; else 2 GiB for "performance"; else a fifth of the
-    physical RAM (`ram_gib`) rounded up, never under RAM_KEEP_MIN_GIB or over RAM_KEEP_MAX_GIB for "work" (the app's ramKeepGib).  0.0 when "work" is asked and the RAM is not known."""
+    """The RAM (GiB) the system keeps while NemoChonk runs: the person's own reserve (`user_gib`, STRATA_RAM_KEEP_GIB, a number above 0) when set; else 2 GiB for "performance"; else 5 GiB at
+    32 GB of physical RAM (`ram_gib`) and under, a fifth rounded up above that, never under RAM_KEEP_MIN_GIB or over RAM_KEEP_MAX_GIB for "work" (the app's ramKeepGib).  0.0 when "work" is asked and the RAM is not known."""
     try:
         if user_gib is not None and float(user_gib) > 0:
             return float(user_gib)
@@ -572,6 +572,8 @@ def ram_reserve_gib(profile=None, ram_gib=None, user_gib=None) -> float:
         ram = 0.0
     if ram <= 0:
         return 0.0
+    if ram <= 32:
+        return float(RAM_KEEP_MIN_GIB)
     return float(min(RAM_KEEP_MAX_GIB, max(RAM_KEEP_MIN_GIB, -(-ram * RAM_RESERVE_WORK_FRACTION // 1))))
 
 

@@ -89,7 +89,7 @@ export function resourceSettings(config,hardware,profile,model={},values={}){
  /* A reserve the person set is theirs, 0 included: no floor and no share of the card (#3215 #3270). Without one the card gets the safety default (defaultReserves). */
  const reserve=asked!==null?asked:defaults[profile];
  remove('--vram-reserve-mib');args.push('--vram-reserve-mib',String(reserve));
- // RAM: "leave 20% for my work". An engine that knows the setting (RAM_KEEP_MIN_ENGINE and newer) is asked to keep W GiB of the RAM free, W = ramKeepGib(RAM), as the env STRATA_RAM_KEEP_GIB: it decides from
+ // RAM: "leave 20% for my work" (5 GiB at 32 GB and under). An engine that knows the setting (RAM_KEEP_MIN_ENGINE and newer) is asked to keep W GiB of the RAM free, W = ramKeepGib(RAM), as the env STRATA_RAM_KEEP_GIB: it decides from
  // the RAM that is free at its start, not from the PC's total, using the full RAM copy of the experts (the arena) only if W GiB stay free after it and otherwise keeping the hottest experts in a RAM copy
  // that leaves max(W, its own safety headroom) free. An env variable and not the flag --ram-keep-gib, so that an engine without the setting never meets an argument it does not know. The engine in use
  // is the one the Engine tab selected (its version, model.engineVersion, or the folder named in the run config's exe); an older engine, or one whose version cannot be read, gets the rule of 0.2.9
@@ -130,9 +130,10 @@ export function launchBudgetArgs(cfg,profile){
  const next=[...args];next[at+1]=String(work);return next;
 }
 
-/** The RAM, in GiB, "Leave 20% for my work" asks the engine to keep free: a fifth of the PC's RAM rounded up, never under 5 or over 8
- *  (5 at 24 GB, 7 at 32 GB, 8 at 64 GB and above). The engine adds it to the arena's need and, when the arena does not fit, leaves it free beside the RAM copy. It is sent as the env variable STRATA_RAM_KEEP_GIB. */
-export const ramKeepGib=ram=>Math.min(8,Math.max(5,Math.ceil((Number(ram)||0)*.2)));
+/** The RAM, in GiB, "Leave 20% for my work" asks the engine to keep free: 5 at 32 GB of RAM and under (7 left too little for FROST on a 32 GB Windows PC, #36);
+ *  above 32 GB a fifth of the PC's RAM rounded up, never under 5 or over 8 (8 at 36 GB and above). The engine adds it to the arena's need and, when the arena does not fit,
+ *  leaves it free beside the RAM copy. It is sent as the env variable STRATA_RAM_KEEP_GIB. */
+export const ramKeepGib=ram=>{const r=Number(ram)||0;return r<=32?5:Math.min(8,Math.max(5,Math.ceil(r*.2)));};
 
 export function validRamReserve(value) {
  return Number.isSafeInteger(value)&&value>0;

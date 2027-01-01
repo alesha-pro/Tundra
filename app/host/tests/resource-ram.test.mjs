@@ -92,7 +92,7 @@ test('an older engine (0.1.52, 0.1.54, 0.1.55 in the Engine tab) gets the 0.2.9 
 });
 
 test('24, 32, 64 and 128 GB: a newer engine gets W in the env, an older one gets the 0.2.9 budget and 20% headroom; "Leave 20%" off gives neither', () => {
-  const cases = [[24, '5', 9, '5'], [32, '7', 15, '7'], [64, '8', 41, '13'], [128, '8', null, null], [16, '5', 8, '4'], [26, '6', 10, '6'], [36, '8', 18, '8'], [63, '8', old279(63), '13']];
+  const cases = [[24, '5', 9, '5'], [32, '5', 15, '7'], [64, '8', 41, '13'], [128, '8', null, null], [16, '5', 8, '4'], [26, '5', 10, '6'], [36, '8', 18, '8'], [63, '8', old279(63), '13']];
   for (const [ram, w, budget, headroom] of cases) {
     const pc = { ...pc64, ram_gb: ram };
     const on = resourceSettings(config, pc, 'work', iq3sNew);
@@ -117,7 +117,7 @@ test('24, 32, 64 and 128 GB: a newer engine gets W in the env, an older one gets
       assert.equal(off.env, undefined, `${ram} GB, off: no env`);
     }
   }
-  assert.equal(ramKeepGib(24), 5); assert.equal(ramKeepGib(32), 7); assert.equal(ramKeepGib(64), 8); assert.equal(ramKeepGib(128), 8);
+  assert.equal(ramKeepGib(24), 5); assert.equal(ramKeepGib(26), 5); assert.equal(ramKeepGib(32), 5); assert.equal(ramKeepGib(36), 8); assert.equal(ramKeepGib(64), 8); assert.equal(ramKeepGib(128), 8);
   assert.equal(ramKeepGib(0), 5, 'unknown RAM: the floor'); assert.equal(ramKeepGib(undefined), 5);
 });
 
