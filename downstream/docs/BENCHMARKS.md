@@ -130,9 +130,28 @@ prefill figure came from just 24 tokens in 309.35 ms.
 The October 2026 test of revision 1017 predates Tundra.
 Build `v1.1.26-opt1` used the XS pack, a four-card layer
 split, 16 CPU threads, NVMe Engram and a 256K window with vision enabled.
-Three warm runs with 32,768 uncached input and 512 greedy output tokens
-gave medians of 2642.2 prefill and 57.2 decode. The 1214 IQ2_XXS profile
-remains unmeasured. Its GGUF weights were unavailable.
+gave medians of 2642.2 prefill and 57.2 decode.
+
+The 1214 IQ2_XXS profile was measured in January 2027 on one RTX A6000
+(48 GB) with `--offload nvme`. The pack is GSQ-RCO IQ2_XXS in five
+shards (content-hash prefixes `821a0a6fed78`, `c2fcfac94232`,
+`0c1e61ec7a45`, `0f1246750998`, `be2d0b431c78`), the IQ4_NL Engram
+(`c6714eb8895c`) and the Q8_0 mmproj (`56150486a6f4`), 232.75 GiB in
+total, from `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` at
+commit `02631ea947c2548e52b520d72a8fe63d43804bf5`. Each rate is the
+median of three salted runs with 128,044 prompt and 512 greedy output
+tokens; the prompt was read in 32,011-token chunks.
+
+| Engine | Prefill | Decode |
+| --- | ---: | ---: |
+| v0.2.2 | 944.4 | 34.6 |
+| v0.3.1 | 946.3 | 36.0 |
+
+The host is an AMD sample CPU (100-000000894-04), 184 GB RAM, CUDA 12.8
+and driver 620.85.02, vision enabled, weights on a Samsung 9100 PRO
+2 TB NVMe. The page cache was warm from the preceding serve; the first
+decode run after an engine restart measured 20.0 before the expert
+caches settled. See issue #78 for the full configuration exchange.
 
 ## Run a model
 
