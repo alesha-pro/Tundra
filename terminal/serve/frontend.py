@@ -1224,6 +1224,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
+    from serve.server_parts.anthropic_api import call_id_of, tool_error_content
     declared = _tool_list(req.get("tools"), None)
     # #4663: a `defer_loading` tool stays out of the prompt's tool list until a tool_reference loads it
     deferred = {t["name"]: _anthropic_tool(t) for t in declared if t.get("defer_loading")}
@@ -1279,14 +1280,16 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "tool_use":
                 calls.append({"function": {"name": block.get("name"),
                                            "arguments": tool_arguments(block.get("input"), declared_parameters(req.get("tools"), block.get("name")))},
-                              "_call_id": block.get("id")})
+                              "_call_id": call_id_of(block.get("id"))})
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    _tool_references(block.get("content"), deferred),
-                    f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
-                                 "_call_id": block.get("tool_use_id")})
+                result = _check_parts(_tool_references(block.get("content"), deferred),
+                                      f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)
+                if block.get("is_error") is True:         # a failed call: the model reads that it failed
+                    result = tool_error_content(result)
+                messages.append({"role": "tool", "content": _parts_of(result),
+                                 "_call_id": call_id_of(block.get("tool_use_id"))})
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -1411,6 +1414,7 @@ class Event:
     kind: str                     # "reasoning" | "content" | "tool_call"
     text: str = ""
     call: ToolCall | None = None
+    given: bool = False           # text the server put in the prompt (--clock-inject), not a token the model wrote: it has no logprobs
 
 
 THINK_END = "</think>"

@@ -9,7 +9,14 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 
 using namespace tundra;
@@ -269,6 +276,196 @@ void host() {
     c.specdec_kind = Kind::DFlash2;
     c.drafter_path.clear();
     rejects([&]{ qwen4_plan(c); });
+
+    // P1-A & P1-B: qwen4_translate_entry_args preserves base argv 1:1 with/without --lora and rejects qwen35moe.
+    {
+        namespace fs = std::filesystem;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path root = fs::temp_directory_path() / ("tundra_q4_entry_test_" + std::to_string(stamp));
+        struct Cleanup {
+            fs::path p;
+            ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+        } cleanup{root};
+
+        auto write_minimal_gguf = [](const fs::path& path, std::string_view arch, uint64_t embd = 2048) {
+            fs::create_directories(path.parent_path());
+            std::vector<uint8_t> buf;
+            auto u32 = [&](uint32_t v) {
+                for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+            };
+            auto u64 = [&](uint64_t v) {
+                for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+            };
+            auto str = [&](std::string_view s) {
+                u64(s.size());
+                buf.insert(buf.end(), s.begin(), s.end());
+            };
+            buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+            u32(3u);
+            u64(0ULL);
+            const uint64_t n_kv = arch.empty() ? 0ULL : 2ULL;
+            u64(n_kv);
+            if (!arch.empty()) {
+                str("general.architecture");
+                u32(8u);
+                str(arch);
+                str(std::string(arch) + ".embedding_length");
+                u32(4u);
+                u32(static_cast<uint32_t>(embd));
+            }
+            while (buf.size() % 32u != 0u) buf.push_back(0u);
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        };
+
+        auto write_df2p = [](const fs::path& path, int hidden) {
+            fs::create_directories(path.parent_path());
+            const std::string idx = "cfg hidden " + std::to_string(hidden) + "\n";
+            std::array<uint32_t, 3> hdr{};
+            std::memcpy(&hdr[0], "DF2P", 4);
+            hdr[1] = 1u;
+            hdr[2] = static_cast<uint32_t>(idx.size());
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(hdr.data()), 12);
+            out.write(idx.data(), static_cast<std::streamsize>(idx.size()));
+        };
+
+        // Tree 1: bare Qwen4 GGUF (no sidecars)
+        const fs::path m_bare = root / "bare" / "Qwen4-35B-A3B.gguf";
+        write_minimal_gguf(m_bare, "qwen4exp", 2048);
+
+        // Tree 2: Qwen4 GGUF + MTP sidecar
+        const fs::path m_mtp = root / "with_mtp" / "Qwen4-35B-A3B.gguf";
+        write_minimal_gguf(m_mtp, "qwen4exp", 2048);
+        fs::create_directories(root / "with_mtp" / "MTP" / "rt-q4_0");
+        { std::ofstream(root / "with_mtp" / "MTP" / "rt-q4_0" / "dense.bin") << "x"; }
+
+        // Tree 3: Qwen4 GGUF + DFlash2 sidecar
+        const fs::path m_df2 = root / "with_df2" / "Qwen4-35B-A3B.gguf";
+        const fs::path df2_pack = root / "with_df2" / "DFlash2" / "dflash2-q4_0.pack";
+        write_minimal_gguf(m_df2, "qwen4exp", 2048);
+        write_df2p(df2_pack, 2048);
+
+        // Tree 4: Qwen3.6 (qwen35moe) GGUF
+        const fs::path m_q36 = root / "q36" / "Qwen3.6-35B-A3B.gguf";
+        write_minimal_gguf(m_q36, "qwen35moe", 2048);
+
+        // Tree 5: Hy4.1-Flash (hy_v4_flash) GGUF
+        const fs::path m_hy41 = root / "hy41" / "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf";
+        write_minimal_gguf(m_hy41, "hy_v4_flash", 3072);
+
+        // Stub .gguf files on disk so ParseOptions::check_files=true passes for valid test paths.
+        const fs::path f_lora1 = root / "fix.lora.gguf";
+        const fs::path f_lora2 = root / "second.lora.gguf";
+        const fs::path f_lora_env = root / "env.lora.gguf";
+        const fs::path f_steer = root / "steer.gguf";
+        for (const auto& p : {f_lora1, f_lora2, f_lora_env, f_steer}) {
+            std::ofstream(p, std::ios::binary) << "GGUF";
+        }
+
+        auto translate = [](const std::vector<std::string>& in,
+                            const std::map<std::string, std::string>& env_map,
+                            std::vector<std::string>& out) -> bool {
+            std::vector<std::string_view> views(in.begin(), in.end());
+            std::vector<std::string> errs;
+            const core::EnvLookup env = [&](std::string_view k) -> std::optional<std::string> {
+                auto it = env_map.find(std::string(k));
+                return it == env_map.end() ? std::nullopt : std::optional<std::string>(it->second);
+            };
+            return qwen4_translate_entry_args(views, env, out, errs);
+        };
+
+        const std::vector<std::vector<std::string>> cases = {
+            // Non-serve raw native call
+            {"--native", m_bare.string(), "--pack", "/p/pack", "--spec", "8", "--max-new", "32"},
+            // Serve with --spec 8 (passthrough non-modular)
+            {"--serve", "--spec", "8", "--native", m_bare.string()},
+            // Serve bare (modular auto-plan without sidecars)
+            {"--serve", "--native", m_bare.string()},
+            // Serve with MTP sidecar + --spec 8 + --no-vision (must keep MTP discovery AND --spec 8!)
+            {"--serve", "--native", m_mtp.string(), "--spec", "8", "--no-vision"},
+            // Serve with MTP sidecar bare
+            {"--serve", "--native", m_mtp.string()},
+            // Serve with DFlash2 sidecar + explicit --draft dflash2 + --no-vision (must keep --spec 8, NOT --spec 2!)
+            {"--serve", "--native", m_df2.string(), "--draft", "dflash2", "--draft-model", df2_pack.string(), "--no-vision"},
+            // Serve with DFlash2 sidecar + --cvec
+            {"--serve", "--native", m_df2.string(), "--cvec", f_steer.string() + ":0.5"},
+        };
+
+        for (std::size_t idx = 0; idx < cases.size(); ++idx) {
+            std::vector<std::string> base_out;
+            check(translate(cases[idx], {}, base_out), "base translate ok");
+
+            // Specific P1-A checks on cases 3 and 5:
+            if (idx == 3) {
+                check(std::find(base_out.begin(), base_out.end(), "--mtp") != base_out.end(), "MTP sidecar kept");
+                auto sp = std::find(base_out.begin(), base_out.end(), "--spec");
+                check(sp != base_out.end() && (sp + 1) != base_out.end() && *(sp + 1) == "8", "MTP --spec 8 kept");
+            }
+            if (idx == 5) {
+                auto sp = std::find(base_out.begin(), base_out.end(), "--spec");
+                check(sp != base_out.end() && (sp + 1) != base_out.end() && *(sp + 1) == "8", "DFlash2 --spec 8 kept");
+            }
+
+            // Adding --lora FILE:0, active --lora FILE:0.75, or TUNDRA_LORA / STRATA_LORA must keep base_out 100% identical!
+            std::vector<std::string> with_zero = cases[idx];
+            with_zero.insert(with_zero.end(), {"--lora", f_lora1.string() + ":0"});
+            std::vector<std::string> zero_out;
+            check(translate(with_zero, {}, zero_out), "zero lora translate ok");
+            std::vector<std::string> expected_zero = base_out;
+            expected_zero.insert(expected_zero.end(), {"--lora", f_lora1.string() + ":0"});
+            check(zero_out == expected_zero, "P1-A :0 argv parity");
+
+            std::vector<std::string> with_active = cases[idx];
+            with_active.insert(with_active.end(),
+                               {"--lora=" + f_lora1.string() + ":0.75", "--lora", f_lora2.string()});
+            std::vector<std::string> active_out;
+            check(translate(with_active, {}, active_out), "active lora translate ok");
+            std::vector<std::string> expected_active = base_out;
+            expected_active.insert(expected_active.end(),
+                                   {"--lora", f_lora1.string() + ":0.75", "--lora", f_lora2.string()});
+            check(active_out == expected_active, "P1-A active argv parity");
+
+            std::vector<std::string> env_out;
+            check(translate(cases[idx], {{"TUNDRA_LORA", f_lora_env.string() + ":0.5"}}, env_out), "env lora translate ok");
+            std::vector<std::string> expected_env = base_out;
+            expected_env.insert(expected_env.end(), {"--lora", f_lora_env.string() + ":0.5"});
+            check(env_out == expected_env, "P1-A env argv parity");
+        }
+
+        // P1-B: qwen35moe passes through untouched without --lora, but fails closed (returns false -> exit 2) with --lora or TUNDRA_LORA!
+        std::vector<std::string> q36_out;
+        check(translate({"--serve", "--native", m_q36.string()}, {}, q36_out), "q36 without lora passes through");
+        check(!translate({"--serve", "--native", m_q36.string(), "--lora", f_lora1.string()}, {}, q36_out),
+              "P1-B q36 CLI --lora rejected");
+        check(!translate({"--native", m_q36.string(), "--lora", f_lora1.string() + ":0"}, {}, q36_out),
+              "P1-B q36 non-serve --lora:0 rejected");
+        check(!translate({"--serve", "--native", m_q36.string()}, {{"TUNDRA_LORA", f_lora1.string()}}, q36_out),
+              "P1-B q36 TUNDRA_LORA rejected");
+        check(!translate({"--serve", "--native", m_q36.string()}, {{"STRATA_LORA", f_lora1.string()}}, q36_out),
+              "P1-B q36 STRATA_LORA rejected");
+        check(!translate({"--native", m_bare.string(), "--hy41-direct", "--lora", f_lora1.string()}, {}, q36_out),
+              "P1-B non-hy41 --hy41-direct --lora rejected");
+        std::vector<std::string> hy41_out;
+        check(translate({"--native", m_hy41.string(), "--hy41-direct", "--lora", f_lora1.string() + ":0.5"}, {}, hy41_out),
+              "Phase 2A hy41-direct --lora passes through");
+        check(std::find(hy41_out.begin(), hy41_out.end(), "--lora") != hy41_out.end(), "hy41-direct --lora preserved");
+        hy41_out.clear();
+        check(translate({"--serve", "--native", m_hy41.string(), "--lora", f_lora1.string()}, {}, hy41_out),
+              "Phase 2A direct hy_v4_flash GGUF --lora passes through");
+        check(!translate({"--native", m_hy41.string(), "--pack", "/p/pack", "--lora", f_lora1.string()}, {}, hy41_out),
+              "Phase 2A legacy --pack hy4 --lora rejected");
+        check(translate({"--serve", "--native", m_bare.string(), "--lora", f_lora1.string() + ":0e-400"}, {}, hy41_out),
+              "P2-G zero significand :0e-400 accepted");
+        check(!translate({"--serve", "--native", m_bare.string(), "--lora", f_lora1.string() + ":1e-50"}, {}, q36_out),
+              "P2-G scale underflow :1e-50 rejected");
+        check(!translate({"--serve", "--native", m_bare.string(), "--lora", f_lora1.string() + ":1e-400"}, {}, q36_out),
+              "P2-G scale underflow :1e-400 rejected");
+        check(!translate({"--serve", "--native", m_bare.string(), "--lora", f_lora1.string() + ":-1e-400"}, {}, q36_out),
+              "P2-G scale underflow :-1e-400 rejected");
+        check(!translate({"--serve", "--native", m_bare.string(), "--lora", (root / "missing.lora.gguf").string()}, {}, q36_out),
+              "missing lora file rejected");
+    }
 }
 } // namespace
 

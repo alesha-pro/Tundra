@@ -6,14 +6,17 @@
 // checked against the bytes that remain before it is used.
 
 #include "tundra/plugins/gguf_module_manifest.hpp"
+#include "tundra/core/lora.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -555,12 +558,54 @@ private:
             return false;
 
         const std::string& arch = out_.architecture;
+        std::string general_type;
+        if (const ManifestValue* v = out_.find("general.type"); v != nullptr && v->is_string())
+            general_type = v->str;
+        std::string adapter_type;
+        if (const ManifestValue* v = out_.find("adapter.type"); v != nullptr && v->is_string())
+            adapter_type = v->str;
+        const bool is_lora_file = general_type == "adapter" && adapter_type == "lora";
         const bool is_cvec_file = arch == "controlvector" || arch == "tundra.controlvector.add";
         const bool is_model_file = !arch.empty() && out_.find(arch + ".block_count") != nullptr;
 
         if (!out_.kind_tagged) {
-            if (is_cvec_file) out_.kind = ModuleKind::ControlVector;
+            if (is_lora_file) out_.kind = ModuleKind::LoraAdapter;
+            else if (is_cvec_file) out_.kind = ModuleKind::ControlVector;
             else if (is_model_file) out_.kind = ModuleKind::BaseModel;
+        }
+
+        if (out_.kind == ModuleKind::LoraAdapter || is_lora_file) {
+            if (const ManifestValue* arch_kv = out_.find("general.architecture"); arch_kv != nullptr) {
+                if (!arch_kv->is_string() || arch_kv->str.empty() || !printable_key(arch_kv->str))
+                    return fail(ManifestError::Malformed, "general.architecture must be a non-empty string");
+            }
+            if (const ManifestValue* base_arch_kv = out_.find("tundra.base.architecture"); base_arch_kv != nullptr) {
+                if (!base_arch_kv->is_string() || base_arch_kv->str.empty() || !printable_key(base_arch_kv->str))
+                    return fail(ManifestError::Malformed, "tundra.base.architecture must be a non-empty string");
+            }
+            if (out_.base_architecture.empty() && !arch.empty()) out_.base_architecture = arch;
+            if (const ManifestValue* alpha = out_.find("adapter.lora.alpha"); alpha != nullptr) {
+                double val = 0.0;
+                std::int64_t ival = 0;
+                if (alpha->type == GgufValueType::Float32 || alpha->type == GgufValueType::Float64) {
+                    val = alpha->f64;
+                } else if (alpha->to_int64(ival)) {
+                    val = static_cast<double>(ival);
+                } else {
+                    return fail(ManifestError::Malformed, "adapter.lora.alpha must be a numeric scalar");
+                }
+                if (!std::isfinite(val) || !(val > 0.0))
+                    return fail(ManifestError::Malformed, "adapter.lora.alpha must be finite and positive");
+                out_.lora_alpha = val;
+            }
+            for (const ManifestTensor& tensor : out_.tensors) {
+                if (tensor.name.size() > 7 &&
+                    tensor.name.compare(tensor.name.size() - 7, 7, ".lora_a") == 0 &&
+                    (tensor.n_dims == 2 || tensor.n_dims == 3) && tensor.dims[1] <= static_cast<std::uint64_t>(kIntFieldMax)) {
+                    const auto r = static_cast<std::int32_t>(tensor.dims[1]);
+                    if (r > out_.lora_max_rank) out_.lora_max_rank = r;
+                }
+            }
         }
 
         if (out_.kind == ModuleKind::ControlVector || is_cvec_file) {
@@ -642,6 +687,7 @@ const char* module_kind_name(ModuleKind kind) noexcept {
         case ModuleKind::LoopedAdapter: return "looped_adapter";
         case ModuleKind::SpecDrafter: return "spec_drafter";
         case ModuleKind::Router: return "router";
+        case ModuleKind::LoraAdapter: return "lora_adapter";
         case ModuleKind::Unknown: break;
     }
     return "unknown";
@@ -649,7 +695,8 @@ const char* module_kind_name(ModuleKind kind) noexcept {
 
 ModuleKind module_kind_from_string(std::string_view text) noexcept {
     for (ModuleKind kind : {ModuleKind::BaseModel, ModuleKind::ExpertPredictor, ModuleKind::ControlVector,
-                            ModuleKind::LoopedAdapter, ModuleKind::SpecDrafter, ModuleKind::Router}) {
+                            ModuleKind::LoopedAdapter, ModuleKind::SpecDrafter, ModuleKind::Router,
+                            ModuleKind::LoraAdapter}) {
         if (text == module_kind_name(kind)) return kind;
     }
     return ModuleKind::Unknown;
@@ -790,6 +837,14 @@ ModelGeometry geometry_from_manifest(const ModuleManifest& base) {
     geometry.expert_count = clamp_to_int(base.expert_count);
     geometry.expert_used_count = clamp_to_int(base.expert_used_count);
     geometry.vocab_size = clamp_to_int(base.vocab_size);
+    if (const auto* width = base.find(base.architecture + ".expert_feed_forward_length")) {
+        std::int64_t value = 0;
+        if (width->to_int64(value)) geometry.expert_ff = clamp_to_int(value);
+    }
+    if (const auto* latent = base.find(base.architecture + ".expert_latent_dim")) {
+        std::int64_t value = 0;
+        if (latent->to_int64(value)) geometry.expert_latent_dim = clamp_to_int(value);
+    }
     return geometry;
 }
 
@@ -823,7 +878,9 @@ private:
         // An ordinary model file is a valid external drafter.
         if (expected_ == ModuleKind::SpecDrafter && module_.kind == ModuleKind::BaseModel) return true;
         if (!module_.kind_tagged) {
-            const char* what = module_.kind == ModuleKind::BaseModel ? "is a model file" : "has no tundra.module_kind tag";
+            const char* what = module_.kind == ModuleKind::BaseModel     ? "is a model file"
+                               : module_.kind == ModuleKind::LoraAdapter ? "is a LoRA adapter"
+                                                                         : "has no tundra.module_kind tag";
             return fail(CompatCode::KindMismatch,
                         "the file " + std::string(what) + ", not a " + label_ + " module");
         }
@@ -831,9 +888,26 @@ private:
                                                   " module, expected " + module_kind_name(expected_));
     }
 
+    static bool is_container_module_arch(std::string_view arch) noexcept {
+        return arch == "tundra-module" || arch == "controlvector" || arch == "tundra.controlvector.add";
+    }
+
     bool check_architecture() {
         if (module_.kind == ModuleKind::BaseModel) return true;  // a drafter model has its own architecture
-        if (module_.base_architecture.empty()) {
+
+        const int eff_hidden = base_.hidden_dim > 0 ? base_.hidden_dim : clamp_to_int(module_.hidden_dim);
+        const bool check_general_arch =
+            !module_.architecture.empty() &&
+            (module_.kind == ModuleKind::LoraAdapter || !is_container_module_arch(module_.architecture));
+
+        if (check_general_arch && !module_.base_architecture.empty() &&
+            !tundra::core::lora_architectures_compatible(module_.architecture, module_.base_architecture, eff_hidden)) {
+            return fail(CompatCode::ArchitectureMismatch,
+                        "the " + label_ + " states conflicting architectures '" + module_.architecture +
+                            "' and '" + module_.base_architecture + "'");
+        }
+
+        if (module_.base_architecture.empty() && !check_general_arch) {
             // Community control vectors carry a model hint instead; it is
             // compared with the vector's width and layers further down.
             if (module_.kind != ModuleKind::ControlVector) note("the module does not name its base architecture");
@@ -843,10 +917,18 @@ private:
             note("the base model architecture is unknown; the module's base architecture was not checked");
             return true;
         }
-        if (module_.base_architecture != base_.architecture)
+        if (check_general_arch &&
+            !tundra::core::lora_architectures_compatible(module_.architecture, base_.architecture, eff_hidden)) {
+            return fail(CompatCode::ArchitectureMismatch,
+                        "the " + label_ + " was made for '" + module_.architecture + "', the base model is '" +
+                            base_.architecture + "'");
+        }
+        if (!module_.base_architecture.empty() &&
+            !tundra::core::lora_architectures_compatible(module_.base_architecture, base_.architecture, eff_hidden)) {
             return fail(CompatCode::ArchitectureMismatch, "the " + label_ + " was made for '" +
                                                               module_.base_architecture + "', the base model is '" +
                                                               base_.architecture + "'");
+        }
         return true;
     }
 
@@ -900,6 +982,7 @@ private:
             case ModuleKind::LoopedAdapter: check_looped(); break;
             case ModuleKind::SpecDrafter: check_drafter(); break;
             case ModuleKind::Router: check_router(); break;
+            case ModuleKind::LoraAdapter: check_lora_adapter(); break;
             case ModuleKind::BaseModel:
             case ModuleKind::Unknown: break;
         }
@@ -1003,6 +1086,164 @@ private:
 
     void check_router() {
         (void)(require_experts() && require_layers() && require_hidden());
+    }
+
+    void check_lora_adapter() {
+        if (!(module_.lora_alpha > 0.0) || !std::isfinite(module_.lora_alpha)) {
+            fail(CompatCode::MissingField, "the lora adapter does not state a positive adapter.lora.alpha");
+            return;
+        }
+        if (module_.tensors.empty()) {
+            fail(CompatCode::MissingField, "the lora adapter has no tensors");
+            return;
+        }
+        if (!equal_if_stated(module_.layer_count, base_.layer_count, "layers", CompatCode::LayerCountMismatch) ||
+            !equal_if_stated(module_.hidden_dim, base_.hidden_dim, "hidden dimensions", CompatCode::HiddenDimMismatch))
+            return;
+
+        struct PairInfo {
+            const ManifestTensor* a = nullptr;
+            const ManifestTensor* b = nullptr;
+        };
+        std::unordered_map<std::string, PairInfo> pairs;
+        std::uint64_t expert_ff = base_.expert_ff > 0 ? static_cast<std::uint64_t>(base_.expert_ff) : 0;
+        for (const ManifestTensor& tensor : module_.tensors) {
+            const bool ok_type = tensor.type == kTensorF32 || tensor.type == kTensorF16 || tensor.type == kTensorBF16;
+            if (!ok_type) {
+                fail(CompatCode::InvalidTensor,
+                     "tensor '" + tensor.name + "' must be F32, F16 or BF16");
+                return;
+            }
+            bool is_a = false;
+            std::string base_name;
+            if (tensor.name.size() > 7 && tensor.name.compare(tensor.name.size() - 7, 7, ".lora_a") == 0) {
+                is_a = true;
+                base_name = tensor.name.substr(0, tensor.name.size() - 7);
+            } else if (tensor.name.size() > 7 && tensor.name.compare(tensor.name.size() - 7, 7, ".lora_b") == 0) {
+                is_a = false;
+                base_name = tensor.name.substr(0, tensor.name.size() - 7);
+            } else {
+                fail(CompatCode::InvalidTensor,
+                     "tensor '" + tensor.name + "' must end with .lora_a or .lora_b");
+                return;
+            }
+            int32_t layer = -1;
+            const auto suffix = core::lora_detail::parse_blk_layer_prefix(base_name, layer)
+                ? base_name.substr(base_name.find('.', 4) + 1) : std::string{};
+            const bool down = suffix == "ffn_down_exps.weight" || suffix == "ffn_down_exps";
+            const bool expert = down || suffix == "ffn_gate_exps.weight" || suffix == "ffn_up_exps.weight" ||
+                                suffix == "ffn_gate_exps" || suffix == "ffn_up_exps";
+            if (expert) {
+                for (const std::string_view arch :
+                     {std::string_view(base_.architecture),
+                      std::string_view(module_.architecture),
+                      std::string_view(module_.base_architecture)}) {
+                    if (!arch.empty() && !core::lora_architecture_supports_routed_moe(arch)) {
+                        fail(CompatCode::InvalidTensor,
+                             "3D MoE expert LoRA tensor '" + tensor.name +
+                                 "' is not supported for architecture '" + std::string(arch) + "'");
+                        return;
+                    }
+                }
+            }
+            const int64_t expert_io_dim = base_.expert_latent_dim > 0
+                ? static_cast<int64_t>(base_.expert_latent_dim)
+                : (core::classify_lora_architecture(base_.architecture) == core::LoraArchGroup::Nemochonk
+                       ? 0LL
+                       : static_cast<int64_t>(base_.hidden_dim));
+            if (expert != core::lora_detail::is_moe_expert_tensor_name(base_name) ||
+                (expert ? (tensor.n_dims != 3 || base_.expert_count <= 0 ||
+                           tensor.dims[2] != static_cast<uint64_t>(base_.expert_count) ||
+                           (is_a != down && expert_io_dim > 0 &&
+                            tensor.dims[is_a ? 0 : 1] != static_cast<uint64_t>(expert_io_dim)))
+                        : (tensor.n_dims != 2 && (is_a || tensor.n_dims != 1)))) {
+                fail(CompatCode::InvalidTensor, "invalid LoRA shape for '" + tensor.name + "'");
+                return;
+            }
+            if (expert && is_a == down) {
+                const auto ff = tensor.dims[is_a ? 0 : 1];
+                if (expert_ff && ff != expert_ff) {
+                    fail(CompatCode::InvalidTensor, "wrong expert feed-forward width for '" + tensor.name + "'");
+                    return;
+                }
+                expert_ff = ff;
+            }
+            if (base_.layer_count > 0 && base_name.rfind("blk.", 0) == 0) {
+                const std::size_t dot = base_name.find('.', 4);
+                if (dot != std::string::npos && dot > 4) {
+                    int blk = -1;
+                    const auto res = std::from_chars(base_name.data() + 4, base_name.data() + dot, blk);
+                    if (res.ec == std::errc{} && res.ptr == base_name.data() + dot && blk >= base_.layer_count) {
+                        fail(CompatCode::LayerCountMismatch,
+                             "tensor '" + tensor.name + "' targets layer " + number(blk) +
+                                 ", the base model has " + number(base_.layer_count) + " layers");
+                        return;
+                    }
+                }
+            }
+            if (expert && !base_name.ends_with(".weight")) base_name += ".weight";
+            PairInfo& info = pairs[base_name];
+            if ((is_a && info.a != nullptr) || (!is_a && info.b != nullptr)) {
+                fail(CompatCode::InvalidTensor,
+                     "duplicate LoRA tensor for target '" + base_name + "'");
+                return;
+            }
+            if (is_a) info.a = &tensor;
+            else info.b = &tensor;
+        }
+        std::unordered_set<std::string> overrides;
+        for (const auto& value : module_.values) {
+            std::string name;
+            if (value.key.starts_with("adapter.lora.alpha.")) name = value.key.substr(19);
+            else if (value.key.ends_with(".lora_alpha")) name = value.key.substr(0, value.key.size() - 11);
+            else continue;
+            if (!pairs.count(name) && !name.ends_with(".weight")) name += ".weight";
+            std::int64_t ival = 0;
+            double alpha = 0;
+            if (value.type == GgufValueType::Float32 || value.type == GgufValueType::Float64) alpha = value.f64;
+            else if ((value.type == GgufValueType::UInt32 || value.type == GgufValueType::Int32) &&
+                     value.to_int64(ival)) alpha = static_cast<double>(ival);
+            if (!pairs.count(name) || !overrides.insert(name).second || !(alpha > 0) ||
+                alpha > (std::numeric_limits<float>::max)() || !(static_cast<float>(alpha) > 0)) {
+                fail(CompatCode::InvalidTensor, "invalid LoRA alpha override for '" + name + "'");
+                return;
+            }
+        }
+        for (const auto& entry : pairs) {
+            if (entry.second.a == nullptr || entry.second.b == nullptr) {
+                fail(CompatCode::InvalidTensor,
+                     "LoRA target '" + entry.first + "' is missing its companion .lora_a or .lora_b tensor");
+                return;
+            }
+            const ManifestTensor& a = *entry.second.a;
+            const ManifestTensor& b = *entry.second.b;
+            if (a.dims[1] == 0 || a.dims[1] > core::kMaxLoraRank || b.dims[0] != a.dims[1]) {
+                fail(CompatCode::InvalidTensor,
+                     "LoRA pair '" + entry.first + "' has incompatible rank dimensions");
+                return;
+            }
+        }
+        struct Span {
+            std::uint64_t begin;
+            std::uint64_t end;
+            const std::string* name;
+        };
+        std::vector<Span> spans;
+        spans.reserve(module_.tensors.size());
+        for (const ManifestTensor& tensor : module_.tensors) {
+            spans.push_back(Span{tensor.offset, tensor.offset + tensor.byte_size, &tensor.name});
+        }
+        std::sort(spans.begin(), spans.end(), [](const Span& lhs, const Span& rhs) {
+            if (lhs.begin != rhs.begin) return lhs.begin < rhs.begin;
+            return lhs.end < rhs.end;
+        });
+        for (std::size_t i = 1; i < spans.size(); ++i) {
+            if (spans[i].begin < spans[i - 1].end) {
+                fail(CompatCode::InvalidTensor,
+                     "tensor '" + *spans[i].name + "' overlaps with tensor '" + *spans[i - 1].name + "'");
+                return;
+            }
+        }
     }
 
     const ModuleManifest& module_;

@@ -12,9 +12,10 @@ namespace strata::hy41_flash {
 // single-file callers' offset arithmetic; they are never passed to file I/O.
 // GgufModel owns the mappings and validates shard membership and duplicate names.
 inline std::vector<std::string> hy4_shards(const std::string& path) {
-    // Maya publishes a shared second shard in Engram/ with a different
-    // filename. Keep the same split counters and tensor membership checks.
+    // Maya and standalone GSQ-RCO builds ship a shared Engram file with a
+    // distinct filename. Keep the split/companion tensor membership checks.
     const char* second = std::getenv("STRATA_HY41_ENGRAM_SHARD");
+    if (!second || !*second) second = std::getenv("TUNDRA_HY41_ENGRAM_SHARD");
     if (second && *second) return {path, second};
     return gguf_split_paths(path);
 }

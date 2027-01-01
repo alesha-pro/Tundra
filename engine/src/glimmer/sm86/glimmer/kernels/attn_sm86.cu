@@ -156,21 +156,34 @@ template<bool Global>
 __global__ void ordered_attention(Cache c,int chunk,const B* query,Partial* p){
     extern __shared__ float a[];
     __shared__ float q[128],mass,peak;
-    int r=blockIdx.z,h=blockIdx.y,d=threadIdx.x,pos=*c.pos+r;
+    const bool is_tree=c.tree!=nullptr;
+    int r=blockIdx.z,h=blockIdx.y,d=threadIdx.x;
+    int base_pos=*c.pos;
+    int pos=base_pos+(is_tree?int(c.tree->depth[r]):r);
     int first=(Global?0:max(0,pos-2047))+(c.first+int(blockIdx.x))*chunk;
     int n=min(pos+1-first,chunk);
     int stride=c.stride?c.stride:int(gridDim.x);
     auto& dst=p[(r*c.heads+h)*stride+blockIdx.x];
     if(n<=0||chunk>kMaxAttentionChunk||(c.error&&*c.error)){if(!d)dst.mass=0;return;}
+    auto find_tree_node=[&](int t_pos)->int{
+        uint32_t mask=c.tree->anc_mask[r];
+        int cnt=c.tree->count;
+        for(int u=0;u<cnt;++u)
+            if(((mask>>u)&1u)&&base_pos+int(c.tree->depth[u])==t_pos)return u;
+        return -1;
+    };
     q[d]=float(query[(r*c.heads+h)*128+d]);
     __syncthreads();
     for(int j=d;j<n;j+=128){
-        int slot=c.index(first+j,h/16);
+        int t_pos=first+j;
+        bool use_shad=is_tree&&t_pos>=base_pos;
+        const void* src_k=use_shad?c.shadow_k:c.k;
+        int slot=use_shad?(find_tree_node(t_pos)*c.kv()+h/16):c.index(t_pos,h/16);
         int off=slot*128;
         float v=0;
         const KvFormat fmt=c.resolved_fmt();
         for(int k=0;k<128;k++){
-            float key=Global?float(dequant_elem(c.k,slot,k,fmt)):float(((B*)c.k)[off+k]);
+            float key=Global?float(dequant_elem(src_k,slot,k,fmt)):float(((const B*)src_k)[off+k]);
             v=__fmaf_rn(q[k],key,v);
         }
         a[j]=v*0.08838834764831845f;
@@ -195,9 +208,12 @@ __global__ void ordered_attention(Cache c,int chunk,const B* query,Partial* p){
     __syncthreads();
     float inv=1.f/mass,y=0;
     for(int j=0;j<n;j++){
-        int slot=c.index(first+j,h/16);
+        int t_pos=first+j;
+        bool use_shad=is_tree&&t_pos>=base_pos;
+        const void* src_v=use_shad?c.shadow_v:c.v;
+        int slot=use_shad?(find_tree_node(t_pos)*c.kv()+h/16):c.index(t_pos,h/16);
         int off=slot*128+d;
-        float val=Global?float(dequant_elem(c.v,slot,d,c.resolved_fmt())):float(((B*)c.v)[off]);
+        float val=Global?float(dequant_elem(src_v,slot,d,c.resolved_fmt())):float(((const B*)src_v)[off]);
         y=__fmaf_rn(a[j]*inv,val,y);
     }
     dst.y[d]=y;
@@ -315,10 +331,26 @@ template<int G,bool S> auto pick(const Cache& c){
         default:             return flash<true,G,S,false,KvFormat::Q4>;
     }
 }
+template<int G> auto pick_tree(const Cache& c){
+    if(!c.global)return flash_tree<false,G,KvFormat::Q4>;
+    switch(c.resolved_fmt()){
+        case KvFormat::Int8: return flash_tree<true,G,KvFormat::Int8>;
+        case KvFormat::Fp8:  return flash_tree<true,G,KvFormat::Fp8>;
+        case KvFormat::Bf16: return flash_tree<true,G,KvFormat::Bf16>;
+        case KvFormat::Fp16: return flash_tree<true,G,KvFormat::Fp16>;
+        case KvFormat::Q4:
+        default:             return flash_tree<true,G,KvFormat::Q4>;
+    }
+}
 template<int G,bool S>
 void launch(Cache c,int m,int chunk,const B *q,Partial *p,cudaStream_t stream){
     dim3 grid(splits(c,chunk),c.heads/G,(m+15)/16);
     pick<G,S>(c)<<<grid,S?32:G*32,0,stream>>>(c,m,chunk,q,p,nullptr,nullptr);
+}
+template<int G>
+void launch_tree(Cache c,int m,int chunk,const B *q,Partial *p,cudaStream_t stream){
+    dim3 grid(splits(c,chunk),c.heads/G,1);
+    pick_tree<G>(c)<<<grid,G*32,0,stream>>>(c,m,chunk,q,p);
 }
 constexpr int smem=(16*16+16)*128*2;
 void init_attention() {
@@ -363,6 +395,9 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
                 const size_t smem_bytes=size_t(chunk)*sizeof(float);
                 if(c.global)ordered_attention<true><<<grid,128,smem_bytes,stream>>>(v,chunk,q,dst);
                 else ordered_attention<false><<<grid,128,smem_bytes,stream>>>(v,chunk,q,dst);
+            }else if(v.tree){
+                dim3 grid(count,c.heads/4,1);
+                pick_tree<4>(c)<<<grid,128,0,stream>>>(v,m,chunk,q,dst);
             }else if(m==1){
                 if(count<=256){
                     dim3 grid(count,c.heads/4,1);
@@ -397,7 +432,11 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
     // populated tiles, GQA sharing wins back throughput.
     static const int slab=getenv("GLIMMER_SLAB")?atoi(getenv("GLIMMER_SLAB")):-1;
     const bool few=splits(c,chunk)*c.heads<=82;
-    if((slab>=0?slab:few)&&!ordered&&!override_gqa&&!grouped&&!plain&&m==16&&chunk==256){
+    if(c.tree&&!ordered){
+        if(m>16)throw std::invalid_argument("tree attention width");
+        if(pack==2)launch_tree<2>(c,m,chunk,q,p,stream);
+        else launch_tree<4>(c,m,chunk,q,p,stream);
+    }else if((slab>=0?slab:few)&&!ordered&&!override_gqa&&!grouped&&!plain&&m==16&&chunk==256){
         dim3 grid(splits(c,chunk),c.heads);
         auto fn=parallel_slab<false,KvFormat::Q4>;
         if(c.global){

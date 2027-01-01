@@ -1,5 +1,8 @@
 // Compute the Engram injection from rows selected by the host-side hash.
 #include "strata/hy41/engram.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy41/own.hpp"
 
@@ -357,7 +360,8 @@ void engram_lookup(const float* rows, const float* norm, const float* valid, int
 
 void engram_layer(const float* x, const float* rows, const float* valid, const EngramLayerWeights& w,
                   int n_embd, int hc, int head_dim, int columns, int n_tok, float* out, void* scratch,
-                  void* stream, MatCtx* mc) {
+                  void* stream, MatCtx* mc,
+                  const tundra::gpu_plugins::LoraBankGPU* lora, int block) {
     if (x == nullptr || rows == nullptr || valid == nullptr || out == nullptr || scratch == nullptr ||
         stream == nullptr || w.kv == nullptr || w.kv_b == nullptr || w.gate == nullptr ||
         w.lookup_norm == nullptr || w.pre_gamma == nullptr || w.hc_scale == nullptr)
@@ -390,6 +394,14 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
         lookup_pack_k<<<16*n_tok, 64, 0, st>>>(rows, w.lookup_norm, valid, r, static_cast<char*>(q8));
         const MatIn look = mat_staged(mc, r, q8, 1536, n_tok, stream, kSiteEngramKV);
         mat_apply(look, w.kv_type, w.kv, kv, 1536, 15360, n_tok, stream, kSiteEngramKV);
+#ifdef TUNDRA_WITH_LORA
+        if (lora && block >= 0 && lora->has(block, tundra::core::LoraTarget::EngramKV)) {
+            const cudaError_t le = lora->apply_f32(block, tundra::core::LoraTarget::EngramKV,
+                                                   r, 1536, kv, 15360, n_tok, st);
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("engram_layer lora: ") + cudaGetErrorString(le));
+        }
+#endif
         inject_k<<<4*n_tok, 512, 0, st>>>(x, kv, w.kv_b, w.gate, w.pre_gamma, w.hc_scale, valid, out);
         const auto e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("engram_layer: ") + cudaGetErrorString(e));
@@ -405,6 +417,17 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
     const MatIn look = mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
     mat_apply(look, w.kv_type, w.kv, kv, head_dim * columns, n_embd * (hc + 1), n_tok, stream,
               kSiteEngramKV);
+#ifdef TUNDRA_WITH_LORA
+    if (lora && block >= 0 && lora->has(block, tundra::core::LoraTarget::EngramKV)) {
+        const cudaError_t le = lora->apply_f32(block, tundra::core::LoraTarget::EngramKV,
+                                               r, head_dim * columns, kv, n_embd * (hc + 1), n_tok,
+                                               static_cast<cudaStream_t>(stream));
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("engram_layer lora: ") + cudaGetErrorString(le));
+    }
+#else
+    (void) lora; (void) block;
+#endif
     launch_pdl(add_kv_bias_k, grid_for((long long) n_embd * (hc + 1) * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), kv, w.kv_b, n_embd, hc + 1, n_tok);
 

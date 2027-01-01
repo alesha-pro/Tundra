@@ -380,14 +380,14 @@ def expert(seed, shape):
     return np.random.default_rng(seed).standard_normal((N_EXPERT, *shape)).astype(np.float32)
 
 
-def split_model(root, name="model", split_layer=True, dup=False, split_no=None, gate1=None, seed=0):
+def split_model(root, name="model", split_layer=True, dup=False, split_no=None, gate1=None, seed=0, gate1_shape=None):
     """Writes the 4 shards; returns their paths."""
     gate1 = Q.Q8_0 if gate1 is None else gate1      # not a default arg: the module imports without gguf-py
     gu, dn = (32, 32), (32, 32)
     router = [(f"blk.{l}.ffn_gate_inp.weight", np.full((N_EXPERT, 32), 0.5, np.float32), Q.F32) for l in (0, 1)]
     l0 = [(f"blk.0.ffn_{r}_exps.weight", expert(seed + 10 + i, gu if r != "down" else dn), Q.Q8_0)
           for i, r in enumerate(("gate", "up", "down"))]
-    l1_gu = [("blk.1.ffn_gate_exps.weight", expert(seed + 20, gu), gate1),
+    l1_gu = [("blk.1.ffn_gate_exps.weight", expert(seed + 20, gate1_shape or gu), gate1),
              ("blk.1.ffn_up_exps.weight", expert(seed + 21, gu), Q.Q8_0)]
     l1_d = [("blk.1.ffn_down_exps.weight", expert(seed + 22, dn), Q.F32)]
     shards = [[], router + l0 + (l1_d if split_layer else []), l1_gu + ([] if split_layer else l1_d),
@@ -494,16 +494,16 @@ class SplitArtifactTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "truncated tensor"):
                 iq_pack.Model(paths[0])
 
-    def test_wrong_type_or_shape_leaves_the_pack_alone(self):
+    def test_wrong_shape_leaves_the_pack_alone(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
-            paths = split_model(root, gate1=Q.F32)            # layer 1: gate F32, up Q8_0
+            paths = split_model(root, gate1_shape=(64, 32))
             pack = root / "pack"
             pack.mkdir()
             (pack / "native_experts.txt").write_text("previous pack")
             rc, log = run_pack(paths[0], pack)
             self.assertEqual(rc, 1)
-            self.assertIn("layer 1: gate and up differ in type", log)
+            self.assertIn("layer 1: gate and up differ in shape", log)
             self.assertEqual((pack / "native_experts.txt").read_text(), "previous pack")
             self.assertFalse((pack / "dense.bin").exists())
 
@@ -707,9 +707,32 @@ class HadamardTests(unittest.TestCase):
         self.assertIn("Q2_0", got)
 
 
+class FrostLayoutTests(unittest.TestCase):
+    def test_block_sizes_and_shared_views(self):
+        from types import SimpleNamespace
+
+        info = iq_pack.G.TensorInfo
+        for kind, size in ((160, 60), (161, 74)):
+            t = info("expert", [128, 2, 3], kind, f"type{kind}", 0)
+            self.assertEqual(t.expected_bytes(), 6 * size)
+
+        merged = info("blk.0.ssm_beta_alpha.weight", [32, 4], 8, "Q8_0", 128)
+        storage = object()
+        row = (None, merged, storage, None)
+        model = SimpleNamespace(files=[SimpleNamespace(metadata={})],
+                                where={merged.name: row, "blk.40.unused.weight": row})
+        with patch("qwen4_split_gguf.merged_splits", return_value={merged.name: [("beta", 0, 2), ("alpha", 2, 4)]}):
+            iq_pack.frost_views(model)
+        self.assertEqual(set(model.where), {"beta", "alpha"})
+        self.assertEqual(model.where["alpha"][1].offset, 128 + 2 * 34)
+        self.assertEqual(model.where["beta"][1].shape, [32, 2])
+        self.assertIs(model.where["alpha"][2], storage)
+        self.assertEqual(merged.shape, [32, 4])
+
+
 class V31HeaderOnlyLayoutTests(unittest.TestCase):
     """Round 0214: the pack's expert table (iq_pack.expert_layout) read from the REAL tensor directories of Unsloth's v3.1 sets (tests/fixtures/unsloth_v31,
-    header-only: no weights), so the gate == up rule and the Q5_0 downs are checked without a download."""
+    header-only: no weights), so separate gate/up types and the Q5_0 downs are checked without a download."""
 
     @staticmethod
     def layout(set_name):
@@ -735,8 +758,11 @@ class V31HeaderOnlyLayoutTests(unittest.TestCase):
             m.files = [first_file]                     # expert_layout reads the first shard's metadata (the in-file MTP block of Qwen4-35B-A3B, 3e862df6e8)
             return iq_pack.expert_layout(m, first)
 
-    def test_gate_and_up_must_agree_ud_iq1_s_is_refused(self):
-        self.assertEqual(self.layout("UD-IQ1_S"), "layer 18: gate and up differ in type")
+    def test_ud_iq1_s_preserves_both_expert_types(self):
+        layout, text, _, _ = self.layout("UD-IQ1_S")
+        self.assertTrue(text.startswith("# strata native experts v4:"))
+        self.assertEqual(text.splitlines()[19].split()[:3], ["18", "22,16", "42"])
+        self.assertEqual([t.type_id for t in layout[18][5]], [22, 16, 42])
 
     def test_q5_0_downs_are_packed_with_their_type_id(self):
         for set_name, n_q5 in (("UD-IQ4_XS", 33), ("UD-Q3_K_XL", 20), ("UD-IQ2_XS", 1), ("UD-Q2_K_XL", 1), ("UD-IQ3_XXS", 0), ("UD-IQ1_M", 0)):

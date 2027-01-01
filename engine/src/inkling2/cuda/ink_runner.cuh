@@ -28,6 +28,7 @@
 #include "ink_pdl_kernels.cuh"   // PERF-STEP: programmatic dependent launch of the decode graphs
 #include "ink_head_screen.cuh"   // PERF-STEP: INT8-screened exact top-128 of the head (STRATA_INK_HEAD_SCREEN)
 #include "../../../../downstream/inkling/dense_planar.cuh"
+#include "ink_tp2.cuh"
 
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/ink_cold_lane.hpp"
@@ -261,6 +262,7 @@ struct InkCudaModel {
     int primary_gpu = 0;
     int peer_gpu = -1;
     bool ep2_active = false;
+    bool tp2_active = false;
     bool ep2_p2p = false;
     float ep_split = 0.5f;
     // Multi-GPU Pipeline Layer-Split (--layer-split auto | K1,K2,...) across 2..4 GPUs (0 duplicated KV/experts!)
@@ -1456,6 +1458,7 @@ struct InkCudaModel {
     // auto-select whichever is genuinely faster (honoring STRATA_CUDA_PEER_PINNED=1 / STRATA_CUDA_PEER_P2P=1).
     static bool probe_p2p(int g0, int g1) {
         if (const char* env = std::getenv("STRATA_CUDA_PEER_PINNED"); env && std::atoi(env) != 0) return false;
+        if (const char* env = std::getenv("TUNDRA_INK_TP_NO_P2P"); env && std::atoi(env) != 0) return false;
         const bool force_p2p = []() {
             const char* env = std::getenv("STRATA_CUDA_PEER_P2P");
             return env && std::atoi(env) != 0;
@@ -1609,6 +1612,7 @@ struct InkCudaModel {
         primary_gpu = gpus[0];
         peer_gpu = (gpus.size() == 2) ? gpus[1] : -1;
         ep2_active = false;
+        tp2_active = false;
         ep2_p2p = false;
         ls_active = false;
         n_stages = 1;
@@ -1634,7 +1638,19 @@ struct InkCudaModel {
         // Auto-select Layer-Split on: explicit --layer-split, 3-4 GPUs, mixed arch, unequal VRAM (>15%),
         // Windows WDDM (avoids 48x/tok cross-GPU EP sync stalls & #6592), or non-P2P Linux rigs (Report C 2x 3090 EPYC!).
         if (gpus.size() >= 2) {
-            const bool force_ep2 = (layer_split_spec == "off" || layer_split_spec == "none" || layer_split_spec == "ep2");
+            const bool force_tp2 = (layer_split_spec == "tp2");
+            if (force_tp2) {
+                if (gpus.size() != 2) {
+                    err = "TP2 requires exactly 2 GPUs (got " + std::to_string(gpus.size()) + ")";
+                    return false;
+                }
+                if (gpu_cc[0] < 80 || gpu_cc[1] < 80) {
+                    err = "TP2 requires sm_80+ on both GPUs (GPU" + std::to_string(gpus[0]) + "=sm_" + std::to_string(gpu_cc[0]) +
+                          ", GPU" + std::to_string(gpus[1]) + "=sm_" + std::to_string(gpu_cc[1]) + ")";
+                    return false;
+                }
+            }
+            const bool force_ep2 = force_tp2 || (layer_split_spec == "off" || layer_split_spec == "none" || layer_split_spec == "ep2");
             bool mixed_cc = false;
             size_t min_vt = gpu_vt[0], max_vt = gpu_vt[0];
             for (size_t gi = 1; gi < gpus.size(); ++gi) {
@@ -1660,8 +1676,13 @@ struct InkCudaModel {
                     std::fprintf(stderr, "[InkCUDA] Multi-GPU non-P2P detected: auto-selecting Pipeline Layer-Split (--layer-split auto, 6 handoffs/tok vs 48x EP sync)\n");
                 } else {
                     ep2_active = true;
+                    tp2_active = force_tp2;
                     ep2_p2p = p2p01;
                     peer_gpu = gpus[1];
+                    if (tp2_active) {
+                        std::fprintf(stderr, "[InkCUDA] TP2 GPU%d<->GPU%d active: transport=%s (12Q/4KV sharded attention + 50/50 EP MoE)\n",
+                                     gpus[0], gpus[1], ep2_p2p ? "direct-p2p" : "pinned-host");
+                    }
                 }
             } else {
                 ls_active = true;
@@ -1743,7 +1764,7 @@ struct InkCudaModel {
         std::vector<uint8_t> sec1;
         if (!mf.read_section1(sec1, err)) return false;
         trunk_bytes = sec1.size();
-        if (mf.m.embed_host_tail && !ls_active && !ep2_active) {
+        if (mf.m.embed_host_tail && !ls_active && (!ep2_active || tp2_active)) {
             // GGUF compact trunk (GSQ-RCO files, see ink_gguf_loader.h): the embedding is the last tensor; it stays in pinned mapped host RAM (0 MiB of VRAM)
             const auto& ei_h = man.get("model.llm.embed.weight");
             if ((size_t)ei_h.off + (size_t)ei_h.bytes == trunk_bytes) {
@@ -2470,7 +2491,11 @@ struct InkCudaModel {
                     else if (gh.gu_type != gt || gh.dn_type != dt) { uni = false; break; }
                 }
                 if (uni && !first) {
-                    verify_iq::configure(moe_info[il], gt, dt, (sm_cc == 80 || sm_cc == 86 || sm_cc == 89) && mf.m.embed_host_tail && !ls_active && !ep2_active && !layer_has_host[il]);
+                    const bool v_ok = (sm_cc == 80 || sm_cc == 86 || sm_cc == 89) && mf.m.embed_host_tail && !ls_active && (!ep2_active || tp2_active) && !layer_has_host[il];
+                    verify_iq::configure(moe_info[il], gt, dt, v_ok);
+                    if (tp2_active && moe_info_peer[il].has_gguf) {
+                        verify_iq::configure(moe_info_peer[il], gt, dt, v_ok);
+                    }
                 }
             }
         }
@@ -2911,7 +2936,7 @@ struct InkCudaModel {
             if (d_sec4_peer) { cudaFree(d_sec4_peer); d_sec4_peer = nullptr; }
             cudaSetDevice(primary_gpu);
         }
-        ep2_active = false; ep2_p2p = false; peer_gpu = -1;
+        ep2_active = false; tp2_active = false; ep2_p2p = false; peer_gpu = -1;
         n_peer_experts = 0; sec4_peer_bytes = 0;
         hybrid.free_all();
         unembed_screen.free_all();
@@ -3261,6 +3286,7 @@ struct InkCudaRunner : InkControlState {
     float *d_peer_x = nullptr, *d_peer_y = nullptr, *d_peer_y_rx = nullptr;
     float *h_ep_x = nullptr, *h_ep_w = nullptr, *h_ep_y = nullptr;
     int32_t *h_ep_idx = nullptr;
+    tp2::InkTp2Engine tp2_eng;
 
     // 48-Visit CUDA Graph cache (keyed by M, is_tree, capture_taps)
     struct GraphKey {
@@ -3269,8 +3295,9 @@ struct InkCudaRunner : InkControlState {
         int want_taps;
         int kv_fp8;
         uint64_t bank;
+        uint64_t stage_id = 0;
         bool operator==(const GraphKey& o) const {
-            return M == o.M && is_tree == o.is_tree && want_taps == o.want_taps && kv_fp8 == o.kv_fp8 && bank == o.bank;
+            return M == o.M && is_tree == o.is_tree && want_taps == o.want_taps && kv_fp8 == o.kv_fp8 && bank == o.bank && stage_id == o.stage_id;
         }
     };
     struct GraphEntry {
@@ -3307,13 +3334,22 @@ struct InkCudaRunner : InkControlState {
     bool swa_in_host = false;
     void*     h_mc_sconv_raw     = nullptr;
     uint16_t* d_mc_sconv_stage   = nullptr;  // [48, max_slots, mc_stage_cap_k, kInkSconvCh] BF16 (VRAM preferred, else mapped host!)
+    float*    d_mc_sconv_stage_f32 = nullptr; // [48, max_slots, mc_stage_cap_k, kInkSconvCh] FP32 exact (Ampere multi-slot parity!)
     bool      d_mc_sconv_is_vram = false;
     int       mc_stage_cap_k     = 0;
+    uint64_t  mc_stage_gen       = 0;
     int32_t* d_mc_slot_ids    = nullptr;  // [max_slots]
     int32_t* d_mc_base_pos    = nullptr;  // [max_slots]
     int32_t* d_mc_n_acc       = nullptr;  // [max_slots]
     int      mc_cur_B         = 0;
     int      mc_cur_K         = 0;
+
+    // Opt-in (--fast-prefill) Ampere/Ada W4A8/W8A8 INT8 TC Prefill + GQA-3 FlashAttention-2
+    bool fast_prefill = false;
+    bool dspark_exact_batched = false;
+    bool batch_invar_step = false;
+    fastpf::InkFastPrefillCache fast_pf_cache;
+    size_t d_x_bf16_elems = 0;
 
     // Optional per-stage profiler (active only when prof_enabled=true and graph disabled)
     bool prof_enabled = false;
@@ -3669,6 +3705,12 @@ struct InkCudaRunner : InkControlState {
                 m.elastic_arena_plan = std::min<uint64_t>(m.elastic_sec4.reclaimable_bytes(), (uint64_t)need_evict + need_evict / 8 + (96ull << 20));
                 std::fprintf(stderr, "[InkCUDA] Elastic expert pool (kv_fmt=%d): K/V starts at %d tokens on the card and grows to %d with no host K/V; at most %.2f GiB of the coldest experts leave the card for it (%.2f GiB may)\n",
                              (int)kv_dtype, kv_dev_ctx, max_ctx, (double)need_evict / 1073741824.0, (double)m.elastic_sec4.reclaimable_bytes() / 1073741824.0);
+            } else if (m.tp2_active) {
+                // Under TP2, each card holds only 4 KV heads (init_tp2) and grows elastically on demand;
+                // never trigger 8-KV-head Auto Host KV Offload for GPU 0's unused kv_desc.
+                kv_dev_ctx = std::max(256, std::min(max_ctx, (max_slots == 1) ? c1_init_dev_cap : 4096));
+                kv_host_ctx = 0;
+                kv_alloc_ctx = kv_dev_ctx;
             } else if (kv_offload_mode == 0 && host_fit_ctx >= 256) {
                 int dev_part = (vram_fit_ctx >= 1024) ? ((vram_fit_ctx * 3 / 4) & ~255) : 0;
                 int host_part = std::min(max_ctx - dev_part, host_fit_ctx);
@@ -3853,11 +3895,14 @@ struct InkCudaRunner : InkControlState {
         INK_CK(cudaSetDevice(m.primary_gpu));
 
         const size_t MB = (size_t)max_batch;
-        const size_t sp_cap = std::max<size_t>(std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits),   // #6671: a tree uses the M == 1 split count
+        const size_t sp_cap = std::max<size_t>(
+                                               std::max<size_t>((size_t)max_batch * kInkAttnSplits,
+                                                                std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits)),   // #6671: a tree uses the M == 1 split count; multi-slot exact verify uses kInkAttnSplits up to max_batch
                                                (sm120_cfg(m.primary_gpu).tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
         const size_t x_bf16_elems = m.all_sf4_vram
             ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
             : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
+        d_x_bf16_elems = x_bf16_elems;
         const size_t w_scr_elems = (m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm)
             ? (64ull * 64ull)
             : (m.all_sf4_vram
@@ -3994,7 +4039,63 @@ struct InkCudaRunner : InkControlState {
 
         moe_ws.sm120_tc_smallm = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm;
         moe_ws.sm120_dev = m.primary_gpu;
+        moe_ws.fast_prefill = fast_prefill && (m.sm_cc >= 80);
         moe_ws.alloc(max_batch, m.all_sf4_vram && moe_ws.sm120_tc_smallm);
+        if (fast_prefill && m.sm_cc >= 80 && !m.ls_active) {
+            constexpr size_t kRelElems = (size_t)kInkRelExtent * kInkDRel;
+            for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
+                fast_pf_cache.d_rel_proj_T[ip] = dalloc<__half>(kRelElems);
+                const std::string rn = "model.llm.layers." + std::to_string(ip) + ".attn.rel_logits_proj.proj";
+                fastpf::k_pf_transpose_rel_proj_f16<<<(unsigned)((kRelElems + 255u) / 256u), 256, 0, st>>>(
+                    (const float*)m.trunk_ptr(rn), fast_pf_cache.d_rel_proj_T[ip]);
+            }
+            const int n_core = m.man.c.core_end - m.man.c.core_start;
+            if (n_core == 12) {
+                static const char* kCN[4] = {"attn", "k", "v", "mlp"};
+                bool all_quantizable = true;
+                for (int ci = 0; ci < 12 && all_quantizable; ++ci) {
+                    const std::string p = "model.llm.layers." + std::to_string(m.man.c.core_start + ci);
+                    for (int ck = 0; ck < 4 && all_quantizable; ++ck) {
+                        const std::string cp = p + ".controllers." + kCN[ck];
+                        auto ok_fmt = [](uint32_t f) { return f == FMT_F32 || f == FMT_BF16; };
+                        if (!ok_fmt(m.tinfo(cp + ".down_weight").fmt) ||
+                            !ok_fmt(m.tinfo(cp + ".gain_weight").fmt) ||
+                            !ok_fmt(m.tinfo(cp + ".forget_weight").fmt)) all_quantizable = false;
+                    }
+                }
+                if (all_quantizable) {
+                    const size_t dn_b = (size_t)kInkGateRank * 4u + (size_t)kInkGateRank * (2 * kInkHidden);
+                    const size_t gf_b = (size_t)kInkHidden * 4u + (size_t)kInkHidden * kInkGateRank;
+                    auto q_mat = [&](const std::string& name, uint8_t* dst, int N, int K) {
+                        const auto& ti = m.tinfo(name);
+                        if (ti.fmt == FMT_BF16) {
+                            fastpf::k_pf_quant_bf16_to_q8row<<<N, 256, 0, st>>>(
+                                (const __nv_bfloat16*)m.trunk_ptr(name), dst, N, K);
+                        } else {
+                            fastpf::k_pf_quant_f32_to_q8row<<<N, 256, 0, st>>>(
+                                (const float*)m.trunk_ptr(name), dst, N, K);
+                        }
+                    };
+                    for (int ci = 0; ci < 12; ++ci) {
+                        const std::string p = "model.llm.layers." + std::to_string(m.man.c.core_start + ci);
+                        for (int ck = 0; ck < 4; ++ck) {
+                            const std::string cp = p + ".controllers." + kCN[ck];
+                            fast_pf_cache.d_ctrl_dn[ci][ck] = dalloc<uint8_t>(dn_b);
+                            fast_pf_cache.d_ctrl_g[ci][ck]  = dalloc<uint8_t>(gf_b);
+                            fast_pf_cache.d_ctrl_f[ci][ck]  = dalloc<uint8_t>(gf_b);
+                            q_mat(cp + ".down_weight",   fast_pf_cache.d_ctrl_dn[ci][ck], kInkGateRank, 2 * kInkHidden);
+                            q_mat(cp + ".gain_weight",   fast_pf_cache.d_ctrl_g[ci][ck],  kInkHidden, kInkGateRank);
+                            q_mat(cp + ".forget_weight", fast_pf_cache.d_ctrl_f[ci][ck],  kInkHidden, kInkGateRank);
+                        }
+                    }
+                    fast_pf_cache.ctrl_q8_ready = true;
+                }
+            }
+            INK_CK(cudaStreamSynchronize(st));
+            fast_pf_cache.ready = true;
+            std::fprintf(stderr, "[InkCUDA] --fast-prefill active (sm_%d): W4A8/W8A8 INT8 TC + GQA-3 FlashAttention-2 + Q8ROW ctrl=%d\n",
+                         m.sm_cc, (int)fast_pf_cache.ctrl_q8_ready);
+        }
         // Opt-in RTX 5090 pre-packed fused BF16 QKV+R+Gate & BF16 Loop Controllers (OFF by default!)
         if (rtx5090::pf_attn_on() && !m.ls_active) {
             constexpr size_t kRelElems = (size_t)kInkRelExtent * (kInkDRel / 2); // 1024 * 8 half2
@@ -4163,10 +4264,13 @@ struct InkCudaRunner : InkControlState {
             INK_CK(cudaSetDevice(m.primary_gpu));
             INK_CK(cudaEventCreateWithFlags(&ev_moe_ready, cudaEventDisableTiming));
             d_peer_y_rx = dalloc<float>(MB * kInkHidden);
+            moe_ws.ep_tier_filter = true;
             INK_CK(cudaSetDevice(m.peer_gpu));
             INK_CK(cudaStreamCreateWithFlags(&peer_st, cudaStreamNonBlocking));
             INK_CK(cudaEventCreateWithFlags(&ev_peer_done, cudaEventDisableTiming));
             peer_ws.alloc(max_batch);
+            peer_ws.ep_tier_filter = true;
+            peer_ws.fast_prefill = fast_prefill;
             d_peer_x = dalloc<float>(MB * kInkHidden);
             d_peer_y = dalloc<float>(MB * kInkHidden);
             INK_CK(cudaSetDevice(m.primary_gpu));
@@ -4176,7 +4280,558 @@ struct InkCudaRunner : InkControlState {
                 INK_CK(cudaHostAlloc(&h_ep_w,   MB * kInkTopK   * sizeof(float),   cudaHostAllocPortable));
                 INK_CK(cudaHostAlloc(&h_ep_y,   MB * kInkHidden * sizeof(float),   cudaHostAllocPortable));
             }
+            if (m.tp2_active) {
+                init_tp2();
+            }
         }
+    }
+
+    // ---- Initialize 2-Card Tensor Parallel Attention Engine (12Q/4KV per GPU, FP8 or FP16 KV) ----
+    void init_tp2() {
+        if (kv_dtype != InkKvDtype::FP8 && kv_dtype != InkKvDtype::FP16) {
+            throw InkAllocFailure("TP2 only supports FP8 or FP16 KV cache");
+        }
+        tp2_eng.free_all();
+        tp2_eng.p2p = m.ep2_p2p;
+        const int gpus[2] = { m.primary_gpu, m.peer_gpu };
+        const int glob_cap = std::max(256, kv_alloc_ctx);
+        const bool is_fp8 = (kv_dtype == InkKvDtype::FP8);
+        const int kv_fmt_tp2 = is_fp8 ? 1 : 0;
+        const size_t MB = (size_t)max_batch;
+        const size_t sp_cap = std::max<size_t>((size_t)max_batch * kInkAttnSplits,
+                                               (size_t)std::max(tree_cap, 32) * kInkAttnMaxSplits);
+
+        for (int r = 0; r < 2; ++r) {
+            tp2::Tp2RankState& R = tp2_eng.rk[r];
+            R.gpu_id = gpus[r];
+            R.rank = r;
+            cudaDeviceProp rprop{};
+            INK_CK(cudaGetDeviceProperties(&rprop, R.gpu_id));
+            R.sm_cc = rprop.major * 10 + rprop.minor;
+            if (R.sm_cc < 80) {
+                tp2_eng.free_all();
+                throw InkAllocFailure("TP2 requires sm_80+ on both GPUs (rank " + std::to_string(r) +
+                                      " GPU " + std::to_string(R.gpu_id) + " is sm_" + std::to_string(R.sm_cc) + ")");
+            }
+            R.max_batch = max_batch;
+            R.max_slots = max_slots;
+            R.tree_cap = tree_cap;
+            R.kv_cap_glob = glob_cap;
+            R.kv_dtype = is_fp8 ? InkKvDtype::FP8 : InkKvDtype::FP16;
+
+            INK_CK(cudaSetDevice(R.gpu_id));
+            if (r == 0) {
+                R.cublas = cublas;
+                R.owns_cublas = false;
+            } else {
+                INK_CUBLAS_CK(cublasCreate(&R.cublas));
+                INK_CUBLAS_CK(cublasSetStream(R.cublas, peer_st));
+                R.owns_cublas = true;
+            }
+
+            // 1. Slice attention weights for all 24 physical layers onto GPU r
+            for (int il = 0; il < m.man.c.n_phys; ++il) {
+                const std::string p = "model.llm.layers." + std::to_string(il);
+                const bool is_swa = m.man.c.is_swa[il] != 0;
+                tp2::Tp2LayerWeights& LW = R.L[il];
+                const auto& ti_wq = m.tinfo(p + ".attn.wq_du.weight");
+                const uint8_t* p_wq = m.trunk_ptr(p + ".attn.wq_du.weight");
+                LW.fmt_qkv = ti_wq.fmt;
+                if (ti_wq.fmt == kFmtQ8_0P) {
+                    const int Ntot = (int)ti_wq.rows();
+                    LW.w_qrg  = tp2::tp2_upload_row_slice3(
+                        R.gpu_id, m.primary_gpu, kFmtQ8_0P, kInkHidden,
+                        p_wq, Ntot, r * tp2::kTp2QDim, tp2::kTp2QDim,
+                        p_wq, Ntot, 3072 + r * tp2::kTp2RDim, tp2::kTp2RDim,
+                        p_wq, Ntot, 3456 + r * tp2::kTp2QDim, tp2::kTp2QDim);
+                    LW.w_k    = tp2::tp2_upload_row_slice(R.gpu_id, p_wq, true, m.primary_gpu, kFmtQ8_0P, Ntot, kInkHidden, 6528 + r * tp2::kTp2KVDim, tp2::kTp2KVDim);
+                    LW.w_v    = tp2::tp2_upload_row_slice(R.gpu_id, p_wq, true, m.primary_gpu, kFmtQ8_0P, Ntot, kInkHidden, 7552 + r * tp2::kTp2KVDim, tp2::kTp2KVDim);
+                    if (Ntot >= 8600) {
+                        LW.fmt_sink = kFmtQ8_0P;
+                        LW.w_sink = tp2::tp2_upload_row_slice(R.gpu_id, p_wq, true, m.primary_gpu, kFmtQ8_0P, Ntot, kInkHidden, 8576 + r * tp2::kTp2QHeads, tp2::kTp2QHeads);
+                    } else {
+                        const auto& ti_s = m.tinfo(p + ".attn.attn_sink_proj.weight");
+                        LW.fmt_sink = ti_s.fmt;
+                        LW.w_sink = tp2::tp2_upload_row_slice(R.gpu_id, m.trunk_ptr(p + ".attn.attn_sink_proj.weight"), true, m.primary_gpu, ti_s.fmt, kInkHeads, kInkHidden, r * tp2::kTp2QHeads, tp2::kTp2QHeads);
+                    }
+                } else {
+                    const auto& ti_wr = m.tinfo(p + ".attn.wr_du.weight");
+                    const auto& ti_wg = m.tinfo(p + ".attn.gate_attn.weight");
+                    const auto& ti_wk = m.tinfo(p + ".attn.wk_dv.weight");
+                    const auto& ti_wv = m.tinfo(p + ".attn.wv_dv.weight");
+                    const auto& ti_s  = m.tinfo(p + ".attn.attn_sink_proj.weight");
+                    if (ti_wq.fmt == FMT_BF16 && ti_wr.fmt == FMT_BF16 && ti_wg.fmt == FMT_BF16) {
+                        LW.w_qrg = tp2::tp2_upload_row_slice3(
+                            R.gpu_id, m.primary_gpu, FMT_BF16, kInkHidden,
+                            p_wq, kInkQDim, r * tp2::kTp2QDim, tp2::kTp2QDim,
+                            m.trunk_ptr(p + ".attn.wr_du.weight"), kInkHeads * kInkDRel, r * tp2::kTp2RDim, tp2::kTp2RDim,
+                            m.trunk_ptr(p + ".attn.gate_attn.weight"), kInkQDim, r * tp2::kTp2QDim, tp2::kTp2QDim);
+                    } else {
+                        LW.w_q    = tp2::tp2_upload_row_slice(R.gpu_id, p_wq, true, m.primary_gpu, ti_wq.fmt, kInkQDim, kInkHidden, r * tp2::kTp2QDim, tp2::kTp2QDim);
+                        LW.w_r    = tp2::tp2_upload_row_slice(R.gpu_id, m.trunk_ptr(p + ".attn.wr_du.weight"), true, m.primary_gpu, ti_wr.fmt, kInkHeads * kInkDRel, kInkHidden, r * tp2::kTp2RDim, tp2::kTp2RDim);
+                        LW.w_gate = tp2::tp2_upload_row_slice(R.gpu_id, m.trunk_ptr(p + ".attn.gate_attn.weight"), true, m.primary_gpu, ti_wg.fmt, kInkQDim, kInkHidden, r * tp2::kTp2QDim, tp2::kTp2QDim);
+                    }
+                    LW.w_k    = tp2::tp2_upload_row_slice(R.gpu_id, m.trunk_ptr(p + ".attn.wk_dv.weight"), true, m.primary_gpu, ti_wk.fmt, kInkKVDim, kInkHidden, r * tp2::kTp2KVDim, tp2::kTp2KVDim);
+                    LW.w_v    = tp2::tp2_upload_row_slice(R.gpu_id, m.trunk_ptr(p + ".attn.wv_dv.weight"), true, m.primary_gpu, ti_wv.fmt, kInkKVDim, kInkHidden, r * tp2::kTp2KVDim, tp2::kTp2KVDim);
+                    LW.fmt_sink = ti_s.fmt;
+                    LW.w_sink = tp2::tp2_upload_row_slice(R.gpu_id, m.trunk_ptr(p + ".attn.attn_sink_proj.weight"), true, m.primary_gpu, ti_s.fmt, kInkHeads, kInkHidden, r * tp2::kTp2QHeads, tp2::kTp2QHeads);
+                }
+                const auto& ti_wo = m.tinfo(p + ".attn.wo_ud.weight");
+                LW.fmt_wo = ti_wo.fmt;
+                LW.w_wo = tp2::tp2_upload_col_slice_wo(R.gpu_id, m.trunk_ptr(p + ".attn.wo_ud.weight"), m.primary_gpu, ti_wo.fmt, kInkHidden, kInkQDim, r * tp2::kTp2QDim, tp2::kTp2QDim);
+
+                if (!is_swa) {
+                    const auto& ti_kd = m.tinfo(p + ".attn.k_sconv.weight_proj");
+                    const auto& ti_vd = m.tinfo(p + ".attn.v_sconv.weight_proj");
+                    LW.fmt_dyn = ti_kd.fmt;
+                    LW.w_kd = tp2::tp2_upload_row_slice(R.gpu_id, m.trunk_ptr(p + ".attn.k_sconv.weight_proj"), true, m.primary_gpu, ti_kd.fmt, kInkKVHeads * 4, kInkHidden, r * tp2::kTp2KVHeads * 4, tp2::kTp2KVHeads * 4);
+                    LW.w_vd = tp2::tp2_upload_row_slice(R.gpu_id, m.trunk_ptr(p + ".attn.v_sconv.weight_proj"), true, m.primary_gpu, ti_vd.fmt, kInkKVHeads * 4, kInkHidden, r * tp2::kTp2KVHeads * 4, tp2::kTp2KVHeads * 4);
+                }
+
+                // Static K/V sconv [512, 4]
+                std::vector<float> h_sc((size_t)tp2::kTp2KVDim * 4);
+                INK_CK(cudaSetDevice(m.primary_gpu));
+                INK_CK(cudaMemcpy(h_sc.data(), m.d_sconv_k[il] + (size_t)r * tp2::kTp2KVDim * 4, h_sc.size() * 4, cudaMemcpyDeviceToHost));
+                INK_CK(cudaSetDevice(R.gpu_id));
+                LW.sconv_k = dalloc<float>(h_sc.size());
+                INK_CK(cudaMemcpy(LW.sconv_k, h_sc.data(), h_sc.size() * 4, cudaMemcpyHostToDevice));
+                INK_CK(cudaSetDevice(m.primary_gpu));
+                INK_CK(cudaMemcpy(h_sc.data(), m.d_sconv_v[il] + (size_t)r * tp2::kTp2KVDim * 4, h_sc.size() * 4, cudaMemcpyDeviceToHost));
+                INK_CK(cudaSetDevice(R.gpu_id));
+                LW.sconv_v = dalloc<float>(h_sc.size());
+                INK_CK(cudaMemcpy(LW.sconv_v, h_sc.data(), h_sc.size() * 4, cudaMemcpyHostToDevice));
+
+                // q_clip, rel_clip
+                if (m.man.trunk.count(p + ".attn.q_l2_clip.scale")) {
+                    const auto& ti_qc = m.tinfo(p + ".attn.q_l2_clip.scale");
+                    const int tot_el = (int)(ti_qc.bytes / 4);
+                    const int loc_el = (tot_el == kInkHeadDim) ? kInkHeadDim : tp2::kTp2QDim;
+                    const int off_el = (tot_el == kInkHeadDim) ? 0 : (r * tp2::kTp2QDim);
+                    std::vector<float> h_c(loc_el);
+                    INK_CK(cudaSetDevice(m.primary_gpu));
+                    INK_CK(cudaMemcpy(h_c.data(), (const float*)m.trunk_ptr(p + ".attn.q_l2_clip.scale") + off_el, (size_t)loc_el * 4, cudaMemcpyDeviceToHost));
+                    INK_CK(cudaSetDevice(R.gpu_id));
+                    LW.q_clip = dalloc<float>(loc_el);
+                    LW.q_clip_elems = loc_el;
+                    INK_CK(cudaMemcpy(LW.q_clip, h_c.data(), (size_t)loc_el * 4, cudaMemcpyHostToDevice));
+                }
+                if (m.man.trunk.count(p + ".attn.rel_l2_clip.scale")) {
+                    const auto& ti_rc = m.tinfo(p + ".attn.rel_l2_clip.scale");
+                    const int tot_el = (int)(ti_rc.bytes / 4);
+                    const int loc_el = (tot_el == kInkDRel) ? kInkDRel : tp2::kTp2RDim;
+                    const int off_el = (tot_el == kInkDRel) ? 0 : (r * tp2::kTp2RDim);
+                    std::vector<float> h_c(loc_el);
+                    INK_CK(cudaSetDevice(m.primary_gpu));
+                    INK_CK(cudaMemcpy(h_c.data(), (const float*)m.trunk_ptr(p + ".attn.rel_l2_clip.scale") + off_el, (size_t)loc_el * 4, cudaMemcpyDeviceToHost));
+                    INK_CK(cudaSetDevice(R.gpu_id));
+                    LW.r_clip = dalloc<float>(loc_el);
+                    LW.r_clip_elems = loc_el;
+                    INK_CK(cudaMemcpy(LW.r_clip, h_c.data(), (size_t)loc_el * 4, cudaMemcpyHostToDevice));
+                }
+
+                // rel_proj [16, 1024] FP32 + rel_proj_T [1024, 16] FP16
+                std::vector<float> h_rp((size_t)kInkRelExtent * kInkDRel);
+                INK_CK(cudaSetDevice(m.primary_gpu));
+                INK_CK(cudaMemcpy(h_rp.data(), m.trunk_ptr(p + ".attn.rel_logits_proj.proj"), h_rp.size() * 4, cudaMemcpyDeviceToHost));
+                std::vector<__half> h_rp16(h_rp.size());
+                for (int d = 0; d < kInkRelExtent; ++d) {
+                    for (int c = 0; c < kInkDRel; ++c) {
+                        h_rp16[(size_t)d * kInkDRel + c] = __float2half_rn(h_rp[(size_t)c * kInkRelExtent + d]);
+                    }
+                }
+                INK_CK(cudaSetDevice(R.gpu_id));
+                LW.rel_proj = dalloc<float>(h_rp.size());
+                LW.rel_proj_T = dalloc<__half>(h_rp16.size());
+                INK_CK(cudaMemcpy(LW.rel_proj, h_rp.data(), h_rp.size() * 4, cudaMemcpyHostToDevice));
+                INK_CK(cudaMemcpy(LW.rel_proj_T, h_rp16.data(), h_rp16.size() * 2, cudaMemcpyHostToDevice));
+            }
+
+            // 2. Allocate 4-KV-head KV cache (SWA in one slab, Global per-visit for elastic growth!)
+            INK_CK(cudaSetDevice(R.gpu_id));
+            int n_swa = 0;
+            for (int v = 0; v < kInkVisits; ++v) if (m.man.c.is_swa[ink_visit_phys(v)]) ++n_swa;
+            const size_t swa_el = (size_t)max_slots * swa_ring * tp2::kTp2KVHeads * kInkHeadDim;
+            const size_t swa_sc = (size_t)max_slots * swa_ring * tp2::kTp2KVHeads;
+            auto al256 = [](size_t b) { return (b + 255ull) & ~255ull; };
+            const size_t swa_per_v = is_fp8
+                ? (2 * al256(swa_el) + 2 * al256(swa_sc * sizeof(float)))
+                : (2 * al256(swa_el * sizeof(__half)));
+            INK_CK(cudaMalloc(&R.d_kv_slab, (size_t)n_swa * swa_per_v));
+            INK_CK(cudaMemset(R.d_kv_slab, 0, (size_t)n_swa * swa_per_v));
+            size_t slab_off = 0;
+            for (int v = 0; v < kInkVisits; ++v) {
+                const bool is_swa = m.man.c.is_swa[ink_visit_phys(v)] != 0;
+                InkKvVisitDesc& kd = R.kv_desc[v];
+                kd = InkKvVisitDesc{};
+                kd.is_swa = is_swa ? 1 : 0;
+                kd.kv_fmt = kv_fmt_tp2;
+                kd.cap_pos = is_swa ? swa_ring : glob_cap;
+                kd.dev_cap = kd.cap_pos;
+                if (is_swa) {
+                    if (is_fp8) {
+                        kd.k_f8 = R.d_kv_slab + slab_off; slab_off += al256(swa_el);
+                        kd.v_f8 = R.d_kv_slab + slab_off; slab_off += al256(swa_el);
+                        kd.k_sc = reinterpret_cast<float*>(R.d_kv_slab + slab_off); slab_off += al256(swa_sc * sizeof(float));
+                        kd.v_sc = reinterpret_cast<float*>(R.d_kv_slab + slab_off); slab_off += al256(swa_sc * sizeof(float));
+                    } else {
+                        kd.k_f16 = reinterpret_cast<__half*>(R.d_kv_slab + slab_off); slab_off += al256(swa_el * sizeof(__half));
+                        kd.v_f16 = reinterpret_cast<__half*>(R.d_kv_slab + slab_off); slab_off += al256(swa_el * sizeof(__half));
+                    }
+                } else {
+                    const size_t gel = (size_t)max_slots * glob_cap * tp2::kTp2KVHeads * kInkHeadDim;
+                    const size_t gsc = (size_t)max_slots * glob_cap * tp2::kTp2KVHeads;
+                    if (is_fp8) {
+                        kd.k_f8 = dalloc<uint8_t>(gel); kd.v_f8 = dalloc<uint8_t>(gel);
+                        kd.k_sc = dalloc<float>(gsc);   kd.v_sc = dalloc<float>(gsc);
+                        INK_CK(cudaMemset(kd.k_f8, 0, gel)); INK_CK(cudaMemset(kd.v_f8, 0, gel));
+                        INK_CK(cudaMemset(kd.k_sc, 0, gsc * 4)); INK_CK(cudaMemset(kd.v_sc, 0, gsc * 4));
+                    } else {
+                        kd.k_f16 = dalloc<__half>(gel); kd.v_f16 = dalloc<__half>(gel);
+                        INK_CK(cudaMemset(kd.k_f16, 0, gel * 2)); INK_CK(cudaMemset(kd.v_f16, 0, gel * 2));
+                    }
+                }
+                const size_t h_el = (size_t)max_slots * 3 * tp2::kTp2KVDim;
+                R.d_hk_pool[v] = dalloc<float>(h_el);
+                R.d_hv_pool[v] = dalloc<float>(h_el);
+                INK_CK(cudaMemset(R.d_hk_pool[v], 0, h_el * 4));
+                INK_CK(cudaMemset(R.d_hv_pool[v], 0, h_el * 4));
+            }
+            R.d_kv_desc_arr = dalloc<InkKvVisitDesc>(kInkVisits);
+            INK_CK(cudaMemcpy(R.d_kv_desc_arr, R.kv_desc, sizeof(R.kv_desc), cudaMemcpyHostToDevice));
+            R.d_hk_pool_arr = dalloc<float*>(kInkVisits);
+            R.d_hv_pool_arr = dalloc<float*>(kInkVisits);
+            INK_CK(cudaMemcpy(R.d_hk_pool_arr, R.d_hk_pool, sizeof(R.d_hk_pool), cudaMemcpyHostToDevice));
+            INK_CK(cudaMemcpy(R.d_hv_pool_arr, R.d_hv_pool, sizeof(R.d_hv_pool), cudaMemcpyHostToDevice));
+            R.d_hk_snap = dalloc<float>((size_t)kInkVisits * 3 * tp2::kTp2KVDim);
+            R.d_hv_snap = dalloc<float>((size_t)kInkVisits * 3 * tp2::kTp2KVDim);
+
+            // 3. Tree staging + scratch activations + metadata mirrors
+            R.d_stage_k     = dalloc<float>((size_t)kInkVisits * tree_cap * tp2::kTp2KVDim);
+            R.d_stage_v     = dalloc<float>((size_t)kInkVisits * tree_cap * tp2::kTp2KVDim);
+            R.d_stage_sconv = dalloc<float>((size_t)kInkVisits * tree_cap * tp2::kTp2SconvCh);
+            if (r == 1) {
+                R.d_in_q = dalloc<float>(MB * kInkHidden);
+                R.d_in_k = dalloc<float>(MB * kInkHidden);
+                R.d_in_v = dalloc<float>(MB * kInkHidden);
+                R.d_pos         = dalloc<int32_t>(MB);
+                R.d_slots       = dalloc<int32_t>(MB);
+                R.d_tree_anc    = dalloc<uint8_t>((size_t)tree_cap * kInkMaxTreeDepth);
+                R.d_tree_dep    = dalloc<uint8_t>(tree_cap);
+                R.d_sconv_lag   = dalloc<int8_t>((size_t)tree_cap * 3);
+                R.d_mc_slot_ids = dalloc<int32_t>(max_slots);
+                R.d_mc_base_pos = dalloc<int32_t>(max_slots);
+            }
+            R.d_acc_path = dalloc<int32_t>(tree_cap);
+            R.d_mc_n_acc = dalloc<int32_t>(max_slots);
+            R.d_tx_q     = dalloc<__nv_bfloat16>(MB * kInkHidden);
+            R.d_tx_k     = dalloc<__nv_bfloat16>(MB * kInkHidden);
+            R.d_tx_v     = dalloc<__nv_bfloat16>(MB * kInkHidden);
+            if (r == 1) R.d_tx_y = dalloc<__nv_bfloat16>(MB * kInkHidden);
+            R.d_qrg      = dalloc<float>(MB * tp2::kTp2QrgDim);
+            R.d_q        = dalloc<float>(MB * tp2::kTp2QDim);
+            R.d_r        = dalloc<float>(MB * tp2::kTp2RDim);
+            R.d_gate     = dalloc<float>(MB * tp2::kTp2QDim);
+            R.d_k_raw    = dalloc<float>(MB * tp2::kTp2KVDim);
+            R.d_v_raw    = dalloc<float>(MB * tp2::kTp2KVDim);
+            R.d_k        = dalloc<float>(MB * tp2::kTp2KVDim);
+            R.d_v        = dalloc<float>(MB * tp2::kTp2KVDim);
+            R.d_sinks    = dalloc<float>(MB * tp2::kTp2QHeads);
+            R.d_k_dyn    = dalloc<float>(MB * tp2::kTp2KVHeads * 4);
+            R.d_v_dyn    = dalloc<float>(MB * tp2::kTp2KVHeads * 4);
+            R.d_rel_table = dalloc<float>(MB * tp2::kTp2QHeads * (kInkRelExtent + 1));
+            R.d_attn_out = dalloc<float>(MB * tp2::kTp2QDim);
+            R.d_wo_part  = dalloc<float>(MB * kInkHidden);
+            R.d_attn_pm  = dalloc<float>(sp_cap * tp2::kTp2QHeads);
+            R.d_attn_pl  = dalloc<float>(sp_cap * tp2::kTp2QHeads);
+            R.d_attn_po  = dalloc<float>(sp_cap * tp2::kTp2QHeads * kInkHeadDim);
+            R.d_x_bf16   = dalloc<uint16_t>(MB * kInkHidden);
+            R.d_w_scr    = dalloc<uint16_t>((size_t)tp2::kTp2QrgDim * kInkHidden);
+        }
+
+        INK_CK(cudaSetDevice(m.primary_gpu));
+        INK_CK(cudaEventCreateWithFlags(&tp2_eng.ev_attn_ready,  cudaEventDisableTiming));
+        INK_CK(cudaEventCreateWithFlags(&tp2_eng.ev_q_ready,     cudaEventDisableTiming));
+        INK_CK(cudaEventCreateWithFlags(&tp2_eng.ev_k_ready,     cudaEventDisableTiming));
+        INK_CK(cudaEventCreateWithFlags(&tp2_eng.ev_v_ready,     cudaEventDisableTiming));
+        INK_CK(cudaEventCreateWithFlags(&tp2_eng.ev_moe_x_ready, cudaEventDisableTiming));
+        INK_CK(cudaSetDevice(m.peer_gpu));
+        INK_CK(cudaStreamCreateWithFlags(&tp2_eng.peer_copy_st, cudaStreamNonBlocking));
+        INK_CK(cudaEventCreateWithFlags(&tp2_eng.ev_q_rx,        cudaEventDisableTiming));
+        INK_CK(cudaEventCreateWithFlags(&tp2_eng.ev_k_rx,        cudaEventDisableTiming));
+        INK_CK(cudaEventCreateWithFlags(&tp2_eng.ev_v_rx,        cudaEventDisableTiming));
+        INK_CK(cudaEventCreateWithFlags(&tp2_eng.ev_moe_x_rx,    cudaEventDisableTiming));
+        INK_CK(cudaSetDevice(m.primary_gpu));
+        if (!tp2_eng.p2p) {
+            INK_CK(cudaHostAlloc(&tp2_eng.h_in_q, MB * kInkHidden * sizeof(float), cudaHostAllocPortable));
+            INK_CK(cudaHostAlloc(&tp2_eng.h_in_k, MB * kInkHidden * sizeof(float), cudaHostAllocPortable));
+            INK_CK(cudaHostAlloc(&tp2_eng.h_in_v, MB * kInkHidden * sizeof(float), cudaHostAllocPortable));
+            INK_CK(cudaHostAlloc(&tp2_eng.h_meta, (size_t)(2 * MB + 2 * max_slots + 256) * sizeof(int32_t), cudaHostAllocPortable));
+        }
+        tp2_eng.ready = true;
+    }
+
+    void run_tp2_attn(
+        int visit, int ip, bool is_swa,
+        const float* in_q, const float* in_k, const float* in_v,
+        bool share_qkv, int M, int mode, int slot0, int p0_val, bool exact_x) {
+        tp2::Tp2RankState& rk0 = tp2_eng.rk[0];
+        tp2::Tp2RankState& rk1 = tp2_eng.rk[1];
+        const size_t n_hid = (size_t)M * kInkHidden;
+        const size_t n_blk = (size_t)M * (kInkHidden >> 5);
+        const size_t x_bytes = n_hid * sizeof(float);
+        const bool use_i8_tx = (mode == 0 && M >= 64 && !exact_x);
+        const bool tp2_fast_pf = (fast_prefill && mode == 0 && !exact_x);
+        const size_t tx_bytes = use_i8_tx ? (n_hid + n_blk * sizeof(float)) : x_bytes;
+        const unsigned g_q8 = (unsigned)((n_blk + 7u) / 8u);
+        auto quant_tx = [&](const float* src, void* dst, cudaStream_t s) {
+            uint8_t* p = reinterpret_cast<uint8_t*>(dst);
+            fastpf::k_pf_quant_x_b32<<<g_q8, 256, 0, s>>>(src, reinterpret_cast<int8_t*>(p), reinterpret_cast<float*>(p + n_hid), M, kInkHidden);
+        };
+        auto dequant_tx = [&](const void* src, float* dst, cudaStream_t s) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(src);
+            tp2::k_tp2_dequant_i8_b32<<<g_q8, 256, 0, s>>>(reinterpret_cast<const int8_t*>(p), reinterpret_cast<const float*>(p + n_hid), dst, n_blk);
+        };
+
+        if (tp2_eng.p2p) {
+            if (use_i8_tx) {
+                // Per-32 INT8 transport (3.55x smaller than FP32) + peer_copy_st overlap for K/V!
+                quant_tx(in_q, rk0.d_tx_q, st);
+                INK_CK(cudaEventRecord(tp2_eng.ev_q_ready, st));
+                if (!share_qkv) {
+                    quant_tx(in_k, rk0.d_tx_k, st);
+                    INK_CK(cudaEventRecord(tp2_eng.ev_k_ready, st));
+                    quant_tx(in_v, rk0.d_tx_v, st);
+                    INK_CK(cudaEventRecord(tp2_eng.ev_v_ready, st));
+                }
+                INK_CK(cudaSetDevice(m.peer_gpu));
+                INK_CK(cudaStreamWaitEvent(tp2_eng.peer_copy_st, tp2_eng.ev_q_ready, 0));
+                INK_CK(cudaMemcpyPeerAsync(rk1.d_tx_q, m.peer_gpu, rk0.d_tx_q, m.primary_gpu, tx_bytes, tp2_eng.peer_copy_st));
+                if (visit == 0) {
+                    INK_CK(cudaMemcpyPeerAsync(rk1.d_pos, m.peer_gpu, d_pos, m.primary_gpu, (size_t)M * 4, tp2_eng.peer_copy_st));
+                }
+                INK_CK(cudaEventRecord(tp2_eng.ev_q_rx, tp2_eng.peer_copy_st));
+                if (!share_qkv) {
+                    INK_CK(cudaStreamWaitEvent(tp2_eng.peer_copy_st, tp2_eng.ev_k_ready, 0));
+                    INK_CK(cudaMemcpyPeerAsync(rk1.d_tx_k, m.peer_gpu, rk0.d_tx_k, m.primary_gpu, tx_bytes, tp2_eng.peer_copy_st));
+                    INK_CK(cudaEventRecord(tp2_eng.ev_k_rx, tp2_eng.peer_copy_st));
+                    INK_CK(cudaStreamWaitEvent(tp2_eng.peer_copy_st, tp2_eng.ev_v_ready, 0));
+                    INK_CK(cudaMemcpyPeerAsync(rk1.d_tx_v, m.peer_gpu, rk0.d_tx_v, m.primary_gpu, tx_bytes, tp2_eng.peer_copy_st));
+                    INK_CK(cudaEventRecord(tp2_eng.ev_v_rx, tp2_eng.peer_copy_st));
+                }
+                INK_CK(cudaStreamWaitEvent(peer_st, tp2_eng.ev_q_rx, 0));
+                dequant_tx(rk1.d_tx_q, rk1.d_in_q, peer_st);
+                tp2::tp2_run_attn_rank(
+                    rk1, peer_st, visit, ip, is_swa,
+                    rk1.d_in_q, rk1.d_in_q, rk1.d_in_q,
+                    M, mode, slot0, p0_val, mc_cur_B, mc_cur_K,
+                    rk1.d_pos, rk1.d_slots, rk1.d_tree_anc, rk1.d_tree_dep, rk1.d_sconv_lag,
+                    rk1.d_mc_slot_ids, rk1.d_mc_base_pos, rk1.d_wo_part, tp2_fast_pf, exact_x,
+                    share_qkv ? nullptr : tp2_eng.ev_k_rx,
+                    share_qkv ? nullptr : tp2_eng.ev_v_rx,
+                    share_qkv ? nullptr : reinterpret_cast<const uint8_t*>(rk1.d_tx_k),
+                    share_qkv ? nullptr : reinterpret_cast<const uint8_t*>(rk1.d_tx_v),
+                    share_qkv ? nullptr : rk1.d_in_k,
+                    share_qkv ? nullptr : rk1.d_in_v,
+                    batch_invar_step);
+                quant_tx(rk1.d_wo_part, rk1.d_tx_y, peer_st);
+                INK_CK(cudaMemcpyPeerAsync(d_peer_y_rx, m.primary_gpu, rk1.d_tx_y, m.peer_gpu, tx_bytes, peer_st));
+                INK_CK(cudaEventRecord(ev_peer_done, peer_st));
+                INK_CK(cudaSetDevice(m.primary_gpu));
+            } else {
+                INK_CK(cudaEventRecord(tp2_eng.ev_attn_ready, st));
+                INK_CK(cudaSetDevice(m.peer_gpu));
+                INK_CK(cudaStreamWaitEvent(peer_st, tp2_eng.ev_attn_ready, 0));
+                INK_CK(cudaMemcpyPeerAsync(rk1.d_in_q, m.peer_gpu, in_q, m.primary_gpu, x_bytes, peer_st));
+                if (!share_qkv) {
+                    INK_CK(cudaMemcpyPeerAsync(rk1.d_in_k, m.peer_gpu, in_k, m.primary_gpu, x_bytes, peer_st));
+                    INK_CK(cudaMemcpyPeerAsync(rk1.d_in_v, m.peer_gpu, in_v, m.primary_gpu, x_bytes, peer_st));
+                }
+                if (visit == 0) {
+                    INK_CK(cudaMemcpyPeerAsync(rk1.d_pos, m.peer_gpu, d_pos, m.primary_gpu, (size_t)M * 4, peer_st));
+                    if (mode == 1 || mode == 3) {
+                        INK_CK(cudaMemcpyPeerAsync(rk1.d_slots, m.peer_gpu, d_slots, m.primary_gpu, (size_t)M * 4, peer_st));
+                    }
+                    if (mode == 2) {
+                        INK_CK(cudaMemcpyPeerAsync(rk1.d_tree_anc, m.peer_gpu, d_tree_anc, m.primary_gpu, (size_t)M * kInkMaxTreeDepth, peer_st));
+                        INK_CK(cudaMemcpyPeerAsync(rk1.d_tree_dep, m.peer_gpu, d_tree_dep, m.primary_gpu, (size_t)M, peer_st));
+                        INK_CK(cudaMemcpyPeerAsync(rk1.d_sconv_lag, m.peer_gpu, d_sconv_lag, m.primary_gpu, (size_t)M * 3, peer_st));
+                    }
+                    if (mode == 3) {
+                        INK_CK(cudaMemcpyPeerAsync(rk1.d_mc_slot_ids, m.peer_gpu, d_mc_slot_ids, m.primary_gpu, (size_t)mc_cur_B * 4, peer_st));
+                        INK_CK(cudaMemcpyPeerAsync(rk1.d_mc_base_pos, m.peer_gpu, d_mc_base_pos, m.primary_gpu, (size_t)mc_cur_B * 4, peer_st));
+                    }
+                }
+                tp2::tp2_run_attn_rank(
+                    rk1, peer_st, visit, ip, is_swa,
+                    rk1.d_in_q, share_qkv ? rk1.d_in_q : rk1.d_in_k, share_qkv ? rk1.d_in_q : rk1.d_in_v,
+                    M, mode, slot0, p0_val, mc_cur_B, mc_cur_K,
+                    rk1.d_pos, rk1.d_slots, rk1.d_tree_anc, rk1.d_tree_dep, rk1.d_sconv_lag,
+                    rk1.d_mc_slot_ids, rk1.d_mc_base_pos, rk1.d_wo_part, tp2_fast_pf, exact_x,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, batch_invar_step);
+                INK_CK(cudaMemcpyPeerAsync(d_peer_y_rx, m.primary_gpu, rk1.d_wo_part, m.peer_gpu, x_bytes, peer_st));
+                INK_CK(cudaEventRecord(ev_peer_done, peer_st));
+                INK_CK(cudaSetDevice(m.primary_gpu));
+            }
+        } else {
+            if (use_i8_tx) {
+                quant_tx(in_q, rk0.d_tx_q, st);
+                INK_CK(cudaMemcpyAsync(tp2_eng.h_in_q, rk0.d_tx_q, tx_bytes, cudaMemcpyDeviceToHost, st));
+                if (!share_qkv) {
+                    quant_tx(in_k, rk0.d_tx_k, st);
+                    quant_tx(in_v, rk0.d_tx_v, st);
+                    INK_CK(cudaMemcpyAsync(tp2_eng.h_in_k, rk0.d_tx_k, tx_bytes, cudaMemcpyDeviceToHost, st));
+                    INK_CK(cudaMemcpyAsync(tp2_eng.h_in_v, rk0.d_tx_v, tx_bytes, cudaMemcpyDeviceToHost, st));
+                }
+            } else {
+                INK_CK(cudaMemcpyAsync(tp2_eng.h_in_q, in_q, x_bytes, cudaMemcpyDeviceToHost, st));
+                if (!share_qkv) {
+                    INK_CK(cudaMemcpyAsync(tp2_eng.h_in_k, in_k, x_bytes, cudaMemcpyDeviceToHost, st));
+                    INK_CK(cudaMemcpyAsync(tp2_eng.h_in_v, in_v, x_bytes, cudaMemcpyDeviceToHost, st));
+                }
+            }
+            int32_t* hm = tp2_eng.h_meta;
+            int32_t* hm_pos = hm;
+            int32_t* hm_sl  = hm + M;
+            int32_t* hm_mcs = hm + 2 * M;
+            int32_t* hm_mcb = hm + 2 * M + max_slots;
+            uint8_t* hm_tr  = reinterpret_cast<uint8_t*>(hm + 2 * M + 2 * max_slots);
+            if (visit == 0) {
+                INK_CK(cudaMemcpyAsync(hm_pos, d_pos, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+                if (mode == 1 || mode == 3) {
+                    INK_CK(cudaMemcpyAsync(hm_sl, d_slots, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+                }
+                if (mode == 2) {
+                    INK_CK(cudaMemcpyAsync(hm_tr, d_tree_anc, (size_t)M * kInkMaxTreeDepth, cudaMemcpyDeviceToHost, st));
+                    INK_CK(cudaMemcpyAsync(hm_tr + M * kInkMaxTreeDepth, d_tree_dep, (size_t)M, cudaMemcpyDeviceToHost, st));
+                    INK_CK(cudaMemcpyAsync(hm_tr + M * (kInkMaxTreeDepth + 1), d_sconv_lag, (size_t)M * 3, cudaMemcpyDeviceToHost, st));
+                }
+                if (mode == 3) {
+                    INK_CK(cudaMemcpyAsync(hm_mcs, d_mc_slot_ids, (size_t)mc_cur_B * 4, cudaMemcpyDeviceToHost, st));
+                    INK_CK(cudaMemcpyAsync(hm_mcb, d_mc_base_pos, (size_t)mc_cur_B * 4, cudaMemcpyDeviceToHost, st));
+                }
+            }
+            INK_CK(cudaEventRecord(tp2_eng.ev_attn_ready, st));
+            INK_CK(cudaSetDevice(m.peer_gpu));
+            INK_CK(cudaStreamWaitEvent(peer_st, tp2_eng.ev_attn_ready, 0));
+            if (use_i8_tx) {
+                INK_CK(cudaMemcpyAsync(rk1.d_tx_q, tp2_eng.h_in_q, tx_bytes, cudaMemcpyHostToDevice, peer_st));
+                dequant_tx(rk1.d_tx_q, rk1.d_in_q, peer_st);
+                if (!share_qkv) {
+                    INK_CK(cudaMemcpyAsync(rk1.d_tx_k, tp2_eng.h_in_k, tx_bytes, cudaMemcpyHostToDevice, peer_st));
+                    INK_CK(cudaMemcpyAsync(rk1.d_tx_v, tp2_eng.h_in_v, tx_bytes, cudaMemcpyHostToDevice, peer_st));
+                    dequant_tx(rk1.d_tx_k, rk1.d_in_k, peer_st);
+                    dequant_tx(rk1.d_tx_v, rk1.d_in_v, peer_st);
+                }
+            } else {
+                INK_CK(cudaMemcpyAsync(rk1.d_in_q, tp2_eng.h_in_q, x_bytes, cudaMemcpyHostToDevice, peer_st));
+                if (!share_qkv) {
+                    INK_CK(cudaMemcpyAsync(rk1.d_in_k, tp2_eng.h_in_k, x_bytes, cudaMemcpyHostToDevice, peer_st));
+                    INK_CK(cudaMemcpyAsync(rk1.d_in_v, tp2_eng.h_in_v, x_bytes, cudaMemcpyHostToDevice, peer_st));
+                }
+            }
+            if (visit == 0) {
+                INK_CK(cudaMemcpyAsync(rk1.d_pos, hm_pos, (size_t)M * 4, cudaMemcpyHostToDevice, peer_st));
+                if (mode == 1 || mode == 3) {
+                    INK_CK(cudaMemcpyAsync(rk1.d_slots, hm_sl, (size_t)M * 4, cudaMemcpyHostToDevice, peer_st));
+                }
+                if (mode == 2) {
+                    INK_CK(cudaMemcpyAsync(rk1.d_tree_anc, hm_tr, (size_t)M * kInkMaxTreeDepth, cudaMemcpyHostToDevice, peer_st));
+                    INK_CK(cudaMemcpyAsync(rk1.d_tree_dep, hm_tr + M * kInkMaxTreeDepth, (size_t)M, cudaMemcpyHostToDevice, peer_st));
+                    INK_CK(cudaMemcpyAsync(rk1.d_sconv_lag, hm_tr + M * (kInkMaxTreeDepth + 1), (size_t)M * 3, cudaMemcpyHostToDevice, peer_st));
+                }
+                if (mode == 3) {
+                    INK_CK(cudaMemcpyAsync(rk1.d_mc_slot_ids, hm_mcs, (size_t)mc_cur_B * 4, cudaMemcpyHostToDevice, peer_st));
+                    INK_CK(cudaMemcpyAsync(rk1.d_mc_base_pos, hm_mcb, (size_t)mc_cur_B * 4, cudaMemcpyHostToDevice, peer_st));
+                }
+            }
+            tp2::tp2_run_attn_rank(
+                rk1, peer_st, visit, ip, is_swa,
+                rk1.d_in_q, share_qkv ? rk1.d_in_q : rk1.d_in_k, share_qkv ? rk1.d_in_q : rk1.d_in_v,
+                M, mode, slot0, p0_val, mc_cur_B, mc_cur_K,
+                rk1.d_pos, rk1.d_slots, rk1.d_tree_anc, rk1.d_tree_dep, rk1.d_sconv_lag,
+                rk1.d_mc_slot_ids, rk1.d_mc_base_pos, rk1.d_wo_part, tp2_fast_pf, exact_x,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, batch_invar_step);
+            if (use_i8_tx) {
+                quant_tx(rk1.d_wo_part, rk1.d_tx_y, peer_st);
+                INK_CK(cudaMemcpyAsync(h_ep_y, rk1.d_tx_y, tx_bytes, cudaMemcpyDeviceToHost, peer_st));
+            } else {
+                INK_CK(cudaMemcpyAsync(h_ep_y, rk1.d_wo_part, x_bytes, cudaMemcpyDeviceToHost, peer_st));
+            }
+            INK_CK(cudaEventRecord(ev_peer_done, peer_st));
+            INK_CK(cudaSetDevice(m.primary_gpu));
+        }
+
+        // Rank 0 runs concurrently on primary GPU directly into d_wo_raw!
+        tp2::tp2_run_attn_rank(
+            rk0, st, visit, ip, is_swa, in_q, in_k, in_v,
+            M, mode, slot0, p0_val, mc_cur_B, mc_cur_K,
+            d_pos, d_slots, d_tree_anc, d_tree_dep, d_sconv_lag,
+            d_mc_slot_ids, d_mc_base_pos, d_wo_raw, tp2_fast_pf, exact_x,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, batch_invar_step);
+
+        INK_CK(cudaStreamWaitEvent(st, ev_peer_done, 0));
+        if (!tp2_eng.p2p) {
+            INK_CK(cudaMemcpyAsync(d_peer_y_rx, h_ep_y, tx_bytes, cudaMemcpyHostToDevice, st));
+        }
+        if (use_i8_tx) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(d_peer_y_rx);
+            tp2::k_tp2_add_i8_b32_to_f32<<<g_q8, 256, 0, st>>>(
+                d_wo_raw, reinterpret_cast<const int8_t*>(p), reinterpret_cast<const float*>(p + n_hid), n_blk);
+        } else {
+            k_ink_add_f32<<<(n_hid + 255) / 256, 256, 0, st>>>(d_wo_raw, d_peer_y_rx, n_hid);
+        }
+    }
+
+    void snapshot_tp2_slot(int slot) {
+        if (!tp2_eng.ready) return;
+        for (int r = 0; r < 2; ++r) {
+            tp2::Tp2RankState& R = tp2_eng.rk[r];
+            cudaStream_t rst = (r == 0) ? st : peer_st;
+            INK_CK(cudaSetDevice(R.gpu_id));
+            tp2::k_tp2_sconv_slot_copy<<<dim3(kInkVisits, 2), 256, 0, rst>>>(
+                R.d_hk_pool_arr, R.d_hv_pool_arr, R.d_hk_snap, R.d_hv_snap, slot, true);
+            if (r == 1) INK_CK(cudaEventRecord(ev_peer_done, peer_st));
+        }
+        INK_CK(cudaSetDevice(m.primary_gpu));
+        INK_CK(cudaStreamWaitEvent(st, ev_peer_done, 0));
+    }
+
+    void rollback_tp2_slot(int slot, const int32_t* h_path, int n_keep) {
+        if (!tp2_eng.ready) return;
+        for (int r = 0; r < 2; ++r) {
+            tp2::Tp2RankState& R = tp2_eng.rk[r];
+            cudaStream_t rst = (r == 0) ? st : peer_st;
+            INK_CK(cudaSetDevice(R.gpu_id));
+            tp2::k_tp2_sconv_slot_copy<<<dim3(kInkVisits, 2), 256, 0, rst>>>(
+                R.d_hk_pool_arr, R.d_hv_pool_arr, R.d_hk_snap, R.d_hv_snap, slot, false);
+            if (n_keep > 0 && h_path) {
+                INK_CK(cudaMemcpyAsync(R.d_acc_path, h_path, (size_t)n_keep * 4, cudaMemcpyHostToDevice, rst));
+                tp2::k_tp2_commit_sconv_tree<<<dim3(kInkVisits, 2), 256, 0, rst>>>(
+                    R.d_hk_pool_arr, R.d_hv_pool_arr, R.d_stage_sconv, R.d_acc_path, n_keep, slot, R.tree_cap);
+            }
+            if (r == 1) INK_CK(cudaEventRecord(ev_peer_done, peer_st));
+        }
+        INK_CK(cudaSetDevice(m.primary_gpu));
+        INK_CK(cudaStreamWaitEvent(st, ev_peer_done, 0));
+    }
+
+    void commit_tp2_tree(const int32_t* h_path, int n_acc, int anchor_pos, int slot0, bool commit_kv = true) {
+        if (!tp2_eng.ready || n_acc <= 0) return;
+        for (int r = 0; r < 2; ++r) {
+            tp2::Tp2RankState& R = tp2_eng.rk[r];
+            cudaStream_t rst = (r == 0) ? st : peer_st;
+            INK_CK(cudaSetDevice(R.gpu_id));
+            INK_CK(cudaMemcpyAsync(R.d_acc_path, h_path, (size_t)n_acc * 4, cudaMemcpyHostToDevice, rst));
+            tp2::k_tp2_commit_sconv_tree<<<dim3(kInkVisits, 2), 256, 0, rst>>>(
+                R.d_hk_pool_arr, R.d_hv_pool_arr, R.d_stage_sconv, R.d_acc_path, n_acc, slot0, R.tree_cap);
+            if (commit_kv) {
+                tp2::k_tp2_commit_kv_tree<<<dim3(kInkVisits, tp2::kTp2KVHeads), 128, 0, rst>>>(
+                    R.d_kv_desc_arr, R.d_stage_k, R.d_stage_v, R.d_acc_path, anchor_pos, n_acc, slot0, R.tree_cap);
+            }
+            if (r == 1) INK_CK(cudaEventRecord(ev_peer_done, peer_st));
+        }
+        INK_CK(cudaSetDevice(m.primary_gpu));
+        INK_CK(cudaStreamWaitEvent(st, ev_peer_done, 0));
     }
 
     // Elastic Global KV Cache Growth: starts compact (4K..8K) and grows in 8K-token chunks up to max_ctx!
@@ -4432,11 +5087,24 @@ struct InkCudaRunner : InkControlState {
     bool ensure_global_kv_cap(int needed_pos) {
         if (m.elastic_sec4.active() && max_slots == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (cheap: one clock read between samples)
         if (elastic_kv.enabled) return elastic_kv.ensure_cap(*this, needed_pos);
-        if (needed_pos <= kv_alloc_ctx) return true;
+        if (needed_pos <= kv_alloc_ctx) {
+            if (tp2_eng.ready && (needed_pos > tp2_eng.rk[0].kv_cap_glob || needed_pos > tp2_eng.rk[1].kv_cap_glob)) {
+                const int cur_tp_cap = std::min(tp2_eng.rk[0].kv_cap_glob, tp2_eng.rk[1].kv_cap_glob);
+                const int new_tp_cap = std::max(kv_alloc_ctx, strata::core::ink_kv_next_cap(cur_tp_cap, needed_pos, max_ctx));
+                if (!tp2_eng.grow_global_kv_atomic(new_tp_cap, st, peer_st, m.primary_gpu)) return false;
+            }
+            return true;
+        }
         if (needed_pos > max_ctx) return false;
         const int old_cap = kv_alloc_ctx;
         int new_cap = strata::core::ink_kv_next_cap(old_cap, needed_pos, max_ctx);
-        if (kv_vmm) return kv_host_ctx == 0 ? kv_vmm_grow(old_cap, new_cap, needed_pos) : false;     // a spilled K/V (host tail) never grows again
+        if (kv_vmm) {
+            if (kv_host_ctx != 0 || !kv_vmm_grow(old_cap, new_cap, needed_pos)) return false;
+            if (tp2_eng.ready && (kv_alloc_ctx > tp2_eng.rk[0].kv_cap_glob || kv_alloc_ctx > tp2_eng.rk[1].kv_cap_glob)) {
+                if (!tp2_eng.grow_global_kv_atomic(kv_alloc_ctx, st, peer_st, m.primary_gpu)) return false;
+            }
+            return true;
+        }
 
         const size_t per_pos = kv_bytes_per_visit_pos(kv_dtype);
         for (int s = 0; s < (m.ls_active ? m.n_stages : 1); ++s) {
@@ -4556,6 +5224,9 @@ struct InkCudaRunner : InkControlState {
         drop_all_graphs();
         kv_dev_ctx = new_cap;
         kv_alloc_ctx = new_cap;
+        if (tp2_eng.ready && (new_cap > tp2_eng.rk[0].kv_cap_glob || new_cap > tp2_eng.rk[1].kv_cap_glob)) {
+            if (!tp2_eng.grow_global_kv_atomic(new_cap, st, peer_st, m.primary_gpu)) return false;
+        }
         std::fprintf(stderr, "[InkCUDA] Elastic global KV grown: %d -> %d tokens (max_ctx=%d)\n", old_cap, new_cap, max_ctx);
         return true;
     }
@@ -4576,6 +5247,18 @@ struct InkCudaRunner : InkControlState {
                 float* p = d_sconv_pool[v] + (size_t)c_off[st_i] * 3 * max_slots + (size_t)slot * 3 * c_len[st_i];
                 INK_CK(cudaMemsetAsync(p, 0, (size_t)3 * c_len[st_i] * sizeof(float), vst));
             }
+        }
+        if (tp2_eng.ready) {
+            for (int r = 0; r < 2; ++r) {
+                tp2::Tp2RankState& R = tp2_eng.rk[r];
+                cudaStream_t rst = (r == 0) ? st : peer_st;
+                INK_CK(cudaSetDevice(R.gpu_id));
+                for (int v = 0; v < kInkVisits; ++v) {
+                    INK_CK(cudaMemsetAsync(R.d_hk_pool[v] + (size_t)slot * 3 * tp2::kTp2KVDim, 0, (size_t)3 * tp2::kTp2KVDim * sizeof(float), rst));
+                    INK_CK(cudaMemsetAsync(R.d_hv_pool[v] + (size_t)slot * 3 * tp2::kTp2KVDim, 0, (size_t)3 * tp2::kTp2KVDim * sizeof(float), rst));
+                }
+            }
+            INK_CK(cudaSetDevice(m.primary_gpu));
         }
         if (m.ls_active) cudaSetDevice(m.stage_gpu[cur_stage]);
     }
@@ -4608,7 +5291,7 @@ struct InkCudaRunner : InkControlState {
             if (!cat_ready) k_ink_ctrl_cat_rms<<<M, 256, 0, st>>>(cur, msg, d_ctrl_cat, M, D);
             goto fallback_f32_ctrl;
         }
-        if (!cat_ready) k_ink_ctrl_cat_rms<<<M, 256, 0, st>>>(cur, msg, d_ctrl_cat, M, D);
+        if (!cat_ready && !(exact_fp32 && M > 16 && !use_fp8)) k_ink_ctrl_cat_rms<<<M, 256, 0, st>>>(cur, msg, d_ctrl_cat, M, D);
         if (M <= 16 && use_fp8) {
             const uint8_t* wd8 = fp8_eng.w_ctrl_dn[fp8_ci][fp8_ck];
             const float*   sd8 = fp8_eng.sc_ctrl_dn[fp8_ci][fp8_ck];
@@ -4631,21 +5314,30 @@ struct InkCudaRunner : InkControlState {
                 rtx5090::k_ink_ctrl_1x_apply_fp8<24><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, wgf8, sgf8, out, M);
             }
             if (norm_w) k_ink_rms_norm<<<M, 256, 0, st>>>(out, norm_w, out, nullptr, M, D);
-        } else if (M <= 16) {
-            if (M == 1) {
-                k_ink_ctrl_down_smallM<1><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_smallM<1><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
-            } else if (M <= 4) {
-                k_ink_ctrl_down_smallM<4><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_smallM<4><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
-            } else if (M <= 8) {
-                k_ink_ctrl_down_smallM<8><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_smallM<8><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
-            } else {
-                k_ink_ctrl_down_smallM<16><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_smallM<16><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
+        } else if (M <= 16 || exact_fp32) {
+            const bool slice_cat = (!cat_ready && M > 16);
+            for (int m0 = 0; m0 < M; m0 += 16) {
+                const int mc = std::min(16, M - m0);
+                const float* cur_s = cur + (size_t)m0 * D;
+                const float* msg_s = msg + (size_t)m0 * D;
+                float*       out_s = out + (size_t)m0 * D;
+                const float* cat_s = slice_cat ? d_ctrl_cat : (d_ctrl_cat + (size_t)m0 * D2);
+                if (slice_cat) k_ink_ctrl_cat_rms<<<mc, 256, 0, st>>>(cur_s, msg_s, d_ctrl_cat, mc, D);
+                if (mc == 1 && !batch_invar_step) {
+                    k_ink_ctrl_down_smallM<1><<<kInkGateRank, 256, 0, st>>>(cat_s, w_down, d_ctrl_gate, mc, D2);
+                    k_ink_ctrl_apply_smallM<1><<<D / 16, 256, 0, st>>>(cur_s, msg_s, d_ctrl_gate, w_gain, w_forget, out_s, mc, D);
+                } else if (mc <= 4) {
+                    k_ink_ctrl_down_smallM<4><<<kInkGateRank, 256, 0, st>>>(cat_s, w_down, d_ctrl_gate, mc, D2);
+                    k_ink_ctrl_apply_smallM<4><<<D / 16, 256, 0, st>>>(cur_s, msg_s, d_ctrl_gate, w_gain, w_forget, out_s, mc, D);
+                } else if (mc <= 8) {
+                    k_ink_ctrl_down_smallM<8><<<kInkGateRank, 256, 0, st>>>(cat_s, w_down, d_ctrl_gate, mc, D2);
+                    k_ink_ctrl_apply_smallM<8><<<D / 16, 256, 0, st>>>(cur_s, msg_s, d_ctrl_gate, w_gain, w_forget, out_s, mc, D);
+                } else {
+                    k_ink_ctrl_down_smallM<16><<<kInkGateRank, 256, 0, st>>>(cat_s, w_down, d_ctrl_gate, mc, D2);
+                    k_ink_ctrl_apply_smallM<16><<<D / 16, 256, 0, st>>>(cur_s, msg_s, d_ctrl_gate, w_gain, w_forget, out_s, mc, D);
+                }
+                if (norm_w) k_ink_rms_norm<<<mc, 256, 0, st>>>(out_s, norm_w, out_s, nullptr, mc, D);
             }
-            if (norm_w) k_ink_rms_norm<<<M, 256, 0, st>>>(out, norm_w, out, nullptr, M, D);
         } else if (rtx5090::dense_opt_on() && w_gf_f32) {
             // Opt-in RTX 5090: Same exact TF32 precision as baseline, fused gain+forget in 1 GEMM!
             const float alpha = 1.0f, beta = 0.0f;
@@ -4713,25 +5405,32 @@ struct InkCudaRunner : InkControlState {
         const float* cur, const float* msg,
         const uint8_t* w_down, const uint8_t* w_gain, const uint8_t* w_forget,
         const float* norm_w, float* out, int M,
-        bool cat_ready = false) {
+        bool cat_ready = false, bool exact_fp32 = false) {
         constexpr int D  = kInkHidden;
         constexpr int D2 = 2 * D;
-        if (M <= 16) {
-            if (!cat_ready) k_ink_ctrl_cat_rms<<<M, 256, 0, st>>>(cur, msg, d_ctrl_cat, M, D);
-            if (M == 1) {
-                k_ink_ctrl_down_q8_smallM<1><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_q8_smallM<1><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
-            } else if (M <= 4) {
-                k_ink_ctrl_down_q8_smallM<4><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_q8_smallM<4><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
-            } else if (M <= 8) {
-                k_ink_ctrl_down_q8_smallM<8><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_q8_smallM<8><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
-            } else {
-                k_ink_ctrl_down_q8_smallM<16><<<kInkGateRank, 256, 0, st>>>(d_ctrl_cat, w_down, d_ctrl_gate, M, D2);
-                k_ink_ctrl_apply_q8_smallM<16><<<D / 16, 256, 0, st>>>(cur, msg, d_ctrl_gate, w_gain, w_forget, out, M, D);
+        if (M <= 16 || exact_fp32) {
+            for (int m0 = 0; m0 < M; m0 += 16) {
+                const int mc = std::min(16, M - m0);
+                const float* cur_s = cur + (size_t)m0 * D;
+                const float* msg_s = msg + (size_t)m0 * D;
+                float*       out_s = out + (size_t)m0 * D;
+                const float* cat_s = cat_ready ? (d_ctrl_cat + (size_t)m0 * D2) : d_ctrl_cat;
+                if (!cat_ready) k_ink_ctrl_cat_rms<<<mc, 256, 0, st>>>(cur_s, msg_s, d_ctrl_cat, mc, D);
+                if (mc == 1 && !batch_invar_step) {
+                    k_ink_ctrl_down_q8_smallM<1><<<kInkGateRank, 256, 0, st>>>(cat_s, w_down, d_ctrl_gate, mc, D2);
+                    k_ink_ctrl_apply_q8_smallM<1><<<D / 16, 256, 0, st>>>(cur_s, msg_s, d_ctrl_gate, w_gain, w_forget, out_s, mc, D);
+                } else if (mc <= 4) {
+                    k_ink_ctrl_down_q8_smallM<4><<<kInkGateRank, 256, 0, st>>>(cat_s, w_down, d_ctrl_gate, mc, D2);
+                    k_ink_ctrl_apply_q8_smallM<4><<<D / 16, 256, 0, st>>>(cur_s, msg_s, d_ctrl_gate, w_gain, w_forget, out_s, mc, D);
+                } else if (mc <= 8) {
+                    k_ink_ctrl_down_q8_smallM<8><<<kInkGateRank, 256, 0, st>>>(cat_s, w_down, d_ctrl_gate, mc, D2);
+                    k_ink_ctrl_apply_q8_smallM<8><<<D / 16, 256, 0, st>>>(cur_s, msg_s, d_ctrl_gate, w_gain, w_forget, out_s, mc, D);
+                } else {
+                    k_ink_ctrl_down_q8_smallM<16><<<kInkGateRank, 256, 0, st>>>(cat_s, w_down, d_ctrl_gate, mc, D2);
+                    k_ink_ctrl_apply_q8_smallM<16><<<D / 16, 256, 0, st>>>(cur_s, msg_s, d_ctrl_gate, w_gain, w_forget, out_s, mc, D);
+                }
+                if (norm_w) k_ink_rms_norm<<<mc, 256, 0, st>>>(out_s, norm_w, out_s, nullptr, mc, D);
             }
-            if (norm_w) k_ink_rms_norm<<<M, 256, 0, st>>>(out, norm_w, out, nullptr, M, D);
         } else {
             const int M_pad = (M + 3) & ~3;
             int8_t* x_i8 = reinterpret_cast<int8_t*>(d_x_bf16);
@@ -4753,10 +5452,18 @@ struct InkCudaRunner : InkControlState {
                 d_ctrl_gate, CUDA_R_32I, kInkGateRank,
                 CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-            // 2. Direct-I32 100%-Coalesced DP4A Q8_ROW Apply+Blend (eliminates k_ink_i32_to_f32_scale + 2x K=64 cuBLAS!)
-            k_ink_ctrl_apply_q8_i32_tile16<<<dim3((D + 31) / 32, (M + 7) / 8), 256, 0, st>>>(
-                cur, msg, reinterpret_cast<const int32_t*>(d_ctrl_gate),
-                reinterpret_cast<const float*>(w_down), x_sc, w_gain, w_forget, out, M, D);
+            // 2. Direct-I32 Q8_ROW Apply+Blend (INT8 TC on --fast-prefill M>=64, DP4A tile16 otherwise)
+            if (fast_prefill && M >= 64 && m.sm_cc >= 80) {
+                fastpf::k_pf_ctrl_apply_q8_tc<1><<<dim3((D + 63) / 64, (M + 63) / 64, 1), 256, 0, st>>>(
+                    cur, msg, reinterpret_cast<const int32_t*>(d_ctrl_gate),
+                    w_down, nullptr, nullptr, x_sc,
+                    w_gain, nullptr, nullptr, w_forget, nullptr, nullptr,
+                    out, nullptr, nullptr, M, M_pad, D);
+            } else {
+                k_ink_ctrl_apply_q8_i32_tile16<<<dim3((D + 31) / 32, (M + 7) / 8), 256, 0, st>>>(
+                    cur, msg, reinterpret_cast<const int32_t*>(d_ctrl_gate),
+                    reinterpret_cast<const float*>(w_down), x_sc, w_gain, w_forget, out, M, D);
+            }
             if (norm_w) k_ink_rms_norm<<<M, 256, 0, st>>>(out, norm_w, out, nullptr, M, D);
         }
     }
@@ -4870,7 +5577,7 @@ struct InkCudaRunner : InkControlState {
         const XCacheFmt gemm_fmt = (cur_cc >= 80) ? XC_BF16 : ((cur_cc >= 70) ? XC_FP16 : XC_NONE);
         if (ti.fmt == FMT_BF16) {
             const bool is_fp16 = cur_attn_fp16 && (tname.find(".attn.") != std::string::npos);
-            const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7);
+            const int bf16_gemv_max = is_fp16 ? 3 : (exact_fp32_x ? max_batch : (cur_cc < 80 ? 16 : 7));
             if (M <= bf16_gemv_max) return XC_NONE;
             return is_fp16 ? XC_FP16 : gemm_fmt;
         }
@@ -4880,6 +5587,7 @@ struct InkCudaRunner : InkControlState {
             return (M > 16 && sm120::available() && (K % 64 == 0) && (N % 128 == 0) && N_override == 0) ? XC_FP4 : XC_NONE;
         }
         if (ti.fmt == FMT_Q8ROW) {
+            if (exact_fp32_x) return XC_NONE;
             const bool sm120_i8 = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm && cur_cc >= 120 && (M % 4 == 0);
             if (M > 16 && (cur_cc == 61 || sm120_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) return XC_I8;
             const size_t cap = m.all_sf4_vram
@@ -4929,7 +5637,7 @@ struct InkCudaRunner : InkControlState {
         const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
         const bool cur_attn_fp16 = m.ls_active ? m.stage_trunk_attn_fp16[cur_stage] : m.trunk_attn_fp16;
         const bool is_fp16 = cur_attn_fp16 && (names[0].find(".attn.") != std::string::npos);
-        const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7);
+        const int bf16_gemv_max = is_fp16 ? 3 : (exact_fp32_x ? max_batch : (cur_cc < 80 ? 16 : 7));
         bool can_fuse = (count <= 5) && ((ti0.fmt == FMT_BF16 && M <= bf16_gemv_max) || (ti0.fmt == FMT_Q8ROW && M <= 16) ||
                                          (ti0.fmt == FMT_SF4 && M <= 16) || (ti0.fmt == FMT_Q8_0F && q8f_ok(M, K)));
         InkMultiProj mp{};
@@ -4952,29 +5660,40 @@ struct InkCudaRunner : InkControlState {
             }
             if (ti0.fmt == FMT_SF4) {
                 const int g4 = (mp.cumN[count] + 3) / 4;
-                if (M == 1)      k_ink_gemv_multi_sf4<1><<<g4, 128, 0, st>>>(mp, X, M, K);
-                else if (M <= 4) k_ink_gemv_multi_sf4<4><<<g4, 128, 0, st>>>(mp, X, M, K);
-                else if (M <= 8) k_ink_gemv_multi_sf4<8><<<g4, 128, 0, st>>>(mp, X, M, K);
-                else             k_ink_gemv_multi_sf4<16><<<g4, 128, 0, st>>>(mp, X, M, K);
+                if (M == 1 && !batch_invar_step) k_ink_gemv_multi_sf4<1><<<g4, 128, 0, st>>>(mp, X, M, K);
+                else if (M <= 4)                 k_ink_gemv_multi_sf4<4><<<g4, 128, 0, st>>>(mp, X, M, K);
+                else if (M <= 8)                 k_ink_gemv_multi_sf4<8><<<g4, 128, 0, st>>>(mp, X, M, K);
+                else                             k_ink_gemv_multi_sf4<16><<<g4, 128, 0, st>>>(mp, X, M, K);
                 return;
             }
             if (ti0.fmt == FMT_BF16) {
                 if (is_fp16) {
-                    if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
-                    else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    if (M == 1 && !batch_invar_step) k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    else                             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                } else if (M > 16 && exact_fp32_x) {
+                    for (int m0 = 0; m0 < M; m0 += 16) {
+                        const int mc = std::min(16, M - m0);
+                        InkMultiProj mpc = mp;
+                        for (int i = 0; i < count; ++i) mpc.Y[i] = mp.Y[i] + (size_t)m0 * mp.N[i];
+                        const float* xp = X + (size_t)m0 * K;
+                        if (mc == 1 && !batch_invar_step) k_ink_gemv_multi_bf16<1, false><<<grid, 128, 0, st>>>(mpc, xp, mc, K);
+                        else if (mc <= 4)                 k_ink_gemv_multi_bf16<4, false><<<grid, 128, 0, st>>>(mpc, xp, mc, K);
+                        else if (mc <= 8)                 k_ink_gemv_multi_bf16<8, false><<<grid, 128, 0, st>>>(mpc, xp, mc, K);
+                        else                              k_ink_gemv_multi_bf16<16, false><<<grid, 128, 0, st>>>(mpc, xp, mc, K);
+                    }
                 } else if (M > 16 && rtx5090::dense_opt_on()) {
                     const int g4 = (mp.cumN[count] + 3) / 4;
                     rtx5090::k_ink_gemv_multi_bf16_v2<24><<<g4, 64, 0, st>>>(mp, X, M, K);
                 } else {
-                    if (M == 1)      k_ink_gemv_multi_bf16<1, false><<<grid, 128, 0, st>>>(mp, X, M, K);
-                    else if (M <= 4) k_ink_gemv_multi_bf16<4, false><<<grid, 128, 0, st>>>(mp, X, M, K);
-                    else if (M <= 8) k_ink_gemv_multi_bf16<8, false><<<grid, 128, 0, st>>>(mp, X, M, K);
-                    else             k_ink_gemv_multi_bf16<16, false><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    if (M == 1 && !batch_invar_step) k_ink_gemv_multi_bf16<1, false><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    else if (M <= 4)                 k_ink_gemv_multi_bf16<4, false><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    else if (M <= 8)                 k_ink_gemv_multi_bf16<8, false><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    else                             k_ink_gemv_multi_bf16<16, false><<<grid, 128, 0, st>>>(mp, X, M, K);
                 }
                 return;
             }
             if ((K % 64) == 0 && K <= kInkQDim && (cur_cc == 61 || cur_cc >= 75)) {
-                if (M == 1) {
+                if (M == 1 && !batch_invar_step) {
                     k_ink_gemv_multi_q8row_m1<<<grid, 128, 0, st>>>(mp, X, K);
                     return;
                 }
@@ -4988,10 +5707,10 @@ struct InkCudaRunner : InkControlState {
                 }
             }
             const int g4 = (mp.cumN[count] + 3) / 4;
-            if (M == 1)      k_ink_gemv_multi_q8row<1><<<g4, 128, 0, st>>>(mp, X, M, K);
-            else if (M <= 4) k_ink_gemv_multi_q8row<4><<<g4, 128, 0, st>>>(mp, X, M, K);
-            else if (M <= 8) k_ink_gemv_multi_q8row<8><<<g4, 128, 0, st>>>(mp, X, M, K);
-            else             k_ink_gemv_multi_q8row<16><<<g4, 128, 0, st>>>(mp, X, M, K);
+            if (M == 1 && !batch_invar_step) k_ink_gemv_multi_q8row<1><<<g4, 128, 0, st>>>(mp, X, M, K);
+            else if (M <= 4)                 k_ink_gemv_multi_q8row<4><<<g4, 128, 0, st>>>(mp, X, M, K);
+            else if (M <= 8)                 k_ink_gemv_multi_q8row<8><<<g4, 128, 0, st>>>(mp, X, M, K);
+            else                             k_ink_gemv_multi_q8row<16><<<g4, 128, 0, st>>>(mp, X, M, K);
             return;
         }
         // Mixed-format or non-fusible projections: only reuse d_x_bf16 when a prior projection populated the same format.
@@ -5008,27 +5727,38 @@ struct InkCudaRunner : InkControlState {
         const bool cur_attn_fp16 = m.ls_active ? m.stage_trunk_attn_fp16[cur_stage] : m.trunk_attn_fp16;
 
         if (ti.fmt == kFmtQ8_0P) {
-            ink_q8p_linear(cublas, st, W, (int)ti.rows(), N, K, X, Y, M, reinterpret_cast<__half*>(d_w_scratch), m.all_sf4_vram ? ((size_t)kInkQDim * kInkHidden) : ((size_t)kInkDsparkInter * kInkHidden), reinterpret_cast<__half*>(d_x_bf16));
+            ink_q8p_linear(cublas, st, W, (int)ti.rows(), N, K, X, Y, M, reinterpret_cast<__half*>(d_w_scratch), m.all_sf4_vram ? ((size_t)kInkQDim * kInkHidden) : ((size_t)kInkDsparkInter * kInkHidden), reinterpret_cast<__half*>(d_x_bf16), exact_fp32_x);
             return;
         }
         if (ti.fmt == FMT_BF16) {
             const bool is_fp16 = cur_attn_fp16 && (tname.find(".attn.") != std::string::npos);
-            const int bf16_gemv_max = is_fp16 ? 3 : ((exact_fp32_x || cur_cc < 80) ? 16 : 7);
+            const int bf16_gemv_max = is_fp16 ? 3 : (exact_fp32_x ? max_batch : (cur_cc < 80 ? 16 : 7));
             if (M <= bf16_gemv_max) {
                 InkMultiProj mp{};
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
                 const int grid = (N + 7) / 8;
                 if (is_fp16) {
-                    if (M == 1)      k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
-                    else             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    if (M == 1 && !batch_invar_step) k_ink_gemv_multi_bf16<1, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    else                             k_ink_gemv_multi_bf16<4, true><<<grid, 128, 0, st>>>(mp, X, M, K);
+                } else if (M > 16 && exact_fp32_x) {
+                    for (int m0 = 0; m0 < M; m0 += 16) {
+                        const int mc = std::min(16, M - m0);
+                        InkMultiProj mpc = mp;
+                        mpc.Y[0] = Y + (size_t)m0 * N;
+                        const float* xp = X + (size_t)m0 * K;
+                        if (mc == 1 && !batch_invar_step) k_ink_gemv_multi_bf16<1, false><<<grid, 128, 0, st>>>(mpc, xp, mc, K);
+                        else if (mc <= 4)                 k_ink_gemv_multi_bf16<4, false><<<grid, 128, 0, st>>>(mpc, xp, mc, K);
+                        else if (mc <= 8)                 k_ink_gemv_multi_bf16<8, false><<<grid, 128, 0, st>>>(mpc, xp, mc, K);
+                        else                              k_ink_gemv_multi_bf16<16, false><<<grid, 128, 0, st>>>(mpc, xp, mc, K);
+                    }
                 } else if (M > 16 && rtx5090::dense_opt_on()) {
                     const int g4 = (N + 3) / 4;
                     rtx5090::k_ink_gemv_multi_bf16_v2<24><<<g4, 64, 0, st>>>(mp, X, M, K);
                 } else {
-                    if (M == 1)      k_ink_gemv_multi_bf16<1, false><<<grid, 128, 0, st>>>(mp, X, M, K);
-                    else if (M <= 4) k_ink_gemv_multi_bf16<4, false><<<grid, 128, 0, st>>>(mp, X, M, K);
-                    else if (M <= 8) k_ink_gemv_multi_bf16<8, false><<<grid, 128, 0, st>>>(mp, X, M, K);
-                    else             k_ink_gemv_multi_bf16<16, false><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    if (M == 1 && !batch_invar_step) k_ink_gemv_multi_bf16<1, false><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    else if (M <= 4)                 k_ink_gemv_multi_bf16<4, false><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    else if (M <= 8)                 k_ink_gemv_multi_bf16<8, false><<<grid, 128, 0, st>>>(mp, X, M, K);
+                    else                             k_ink_gemv_multi_bf16<16, false><<<grid, 128, 0, st>>>(mp, X, M, K);
                 }
             } else if (is_fp16) {
                 __half* x_fp16 = reinterpret_cast<__half*>(d_x_bf16);
@@ -5048,12 +5778,17 @@ struct InkCudaRunner : InkControlState {
                 gemm_bf16_compat(reinterpret_cast<const __nv_bfloat16*>(W), X, Y, M, N, K, N, reuse_x_bf16, false);
             }
         } else if (ti.fmt == FMT_F32) {
-            if (M <= 16) {
+            if (M <= 16 || exact_fp32_x) {
                 const int grid = (N + 7) / 8;
-                if (M == 1)      k_ink_gemv_f32<1><<<grid, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
-                else if (M <= 4) k_ink_gemv_f32<4><<<grid, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
-                else if (M <= 8) k_ink_gemv_f32<8><<<grid, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
-                else             k_ink_gemv_f32<16><<<grid, 256, 0, st>>>((const float*)W, X, Y, M, N, K);
+                for (int m0 = 0; m0 < M; m0 += 16) {
+                    const int mc = std::min(16, M - m0);
+                    const float* xp = X + (size_t)m0 * K;
+                    float* yp = Y + (size_t)m0 * N;
+                    if (mc == 1 && !batch_invar_step) k_ink_gemv_f32<1><<<grid, 256, 0, st>>>((const float*)W, xp, yp, mc, N, K);
+                    else if (mc <= 4)                 k_ink_gemv_f32<4><<<grid, 256, 0, st>>>((const float*)W, xp, yp, mc, N, K);
+                    else if (mc <= 8) k_ink_gemv_f32<8><<<grid, 256, 0, st>>>((const float*)W, xp, yp, mc, N, K);
+                    else              k_ink_gemv_f32<16><<<grid, 256, 0, st>>>((const float*)W, xp, yp, mc, N, K);
+                }
             } else if (rtx5090::dense_opt_on() && M <= 64 && N <= 64 && K == kInkHidden) {
                 k_ink_gemm_f32_smallN<<<dim3(N, (M + 15) / 16), 256, 0, st>>>((const float*)W, X, Y, M, N, K);
             } else {
@@ -5078,8 +5813,8 @@ struct InkCudaRunner : InkControlState {
                 InkMultiProj mp{};
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
                 const int g4 = (N + 3) / 4;
-                if (M == 1)      k_ink_gemv_multi_sf4<1><<<g4, 128, 0, st>>>(mp, X, M, K);
-                else if (M <= 4) k_ink_gemv_multi_sf4<4><<<g4, 128, 0, st>>>(mp, X, M, K);
+                if (M == 1 && !batch_invar_step) k_ink_gemv_multi_sf4<1><<<g4, 128, 0, st>>>(mp, X, M, K);
+                else if (M <= 4)                 k_ink_gemv_multi_sf4<4><<<g4, 128, 0, st>>>(mp, X, M, K);
                 else if (M <= 8) k_ink_gemv_multi_sf4<8><<<g4, 128, 0, st>>>(mp, X, M, K);
                 else             k_ink_gemv_multi_sf4<16><<<g4, 128, 0, st>>>(mp, X, M, K);
             }
@@ -5087,7 +5822,7 @@ struct InkCudaRunner : InkControlState {
             const int M_pad = (M + 3) & ~3;
             const int i8_m_cap = m.all_sf4_vram ? std::max(max_batch, 256) : max_batch;
             const bool sm120_i8 = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm && cur_cc >= 120 && (M_pad <= i8_m_cap);
-            if (M > 16 && (cur_cc == 61 || sm120_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) {
+            if (M > 16 && !exact_fp32_x && (cur_cc == 61 || sm120_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) {
                 int8_t* x_i8 = reinterpret_cast<int8_t*>(d_x_bf16);
                 float*  x_sc = d_ctrl_gain;
                 if (!reuse_x_bf16) {
@@ -5121,7 +5856,7 @@ struct InkCudaRunner : InkControlState {
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
                 if ((K % 64) == 0 && K <= (m.all_sf4_vram ? kInkDsparkInter : kInkQDim) && (cur_cc == 61 || cur_cc >= 75)) {
                     const int grid = (N + 7) / 8;
-                    if (M == 1 && K <= kInkQDim) {
+                    if (M == 1 && !batch_invar_step && K <= kInkQDim) {
                         k_ink_gemv_multi_q8row_m1<<<grid, 128, 0, st>>>(mp, X, K);
                         return;
                     }
@@ -5129,19 +5864,19 @@ struct InkCudaRunner : InkControlState {
                     const size_t xq_cap = cur_moe_ws ? (size_t)(m.all_sf4_vram ? 64u : (size_t)cur_moe_ws->cap_M) * (kInkHidden / 64) : 0u;   // (null stays guarded as in the shipped code)
                     if (cur_moe_ws && (size_t)nblk <= xq_cap) {
                         k_ink_quant_q8_1<<<(nblk + 7) / 8, 256, 0, st>>>(X, cur_moe_ws->xq_sk, M, K);
-                        if (M == 1)      k_ink_gemv_multi_q8row_preq<1><<<grid, 128, 0, st>>>(mp, cur_moe_ws->xq_sk, M, K);
-                        else if (M <= 4) k_ink_gemv_multi_q8row_preq<4><<<grid, 128, 0, st>>>(mp, cur_moe_ws->xq_sk, M, K);
-                        else if (M <= 8) k_ink_gemv_multi_q8row_preq<8><<<grid, 128, 0, st>>>(mp, cur_moe_ws->xq_sk, M, K);
-                        else             k_ink_gemv_multi_q8row_preq<16><<<grid, 128, 0, st>>>(mp, cur_moe_ws->xq_sk, M, K);
+                        if (M == 1 && !batch_invar_step) k_ink_gemv_multi_q8row_preq<1><<<grid, 128, 0, st>>>(mp, cur_moe_ws->xq_sk, M, K);
+                        else if (M <= 4)                 k_ink_gemv_multi_q8row_preq<4><<<grid, 128, 0, st>>>(mp, cur_moe_ws->xq_sk, M, K);
+                        else if (M <= 8)                 k_ink_gemv_multi_q8row_preq<8><<<grid, 128, 0, st>>>(mp, cur_moe_ws->xq_sk, M, K);
+                        else                             k_ink_gemv_multi_q8row_preq<16><<<grid, 128, 0, st>>>(mp, cur_moe_ws->xq_sk, M, K);
                         return;
                     }
                 }
                 const int grid = (N + 3) / 4;
-                if (M == 1)      k_ink_gemv_multi_q8row<1><<<grid, 128, 0, st>>>(mp, X, M, K);
-                else if (M <= 4) k_ink_gemv_multi_q8row<4><<<grid, 128, 0, st>>>(mp, X, M, K);
+                if (M == 1 && !batch_invar_step) k_ink_gemv_multi_q8row<1><<<grid, 128, 0, st>>>(mp, X, M, K);
+                else if (M <= 4)                 k_ink_gemv_multi_q8row<4><<<grid, 128, 0, st>>>(mp, X, M, K);
                 else if (M <= 8) k_ink_gemv_multi_q8row<8><<<grid, 128, 0, st>>>(mp, X, M, K);
                 else             k_ink_gemv_multi_q8row<16><<<grid, 128, 0, st>>>(mp, X, M, K);
-            } else if ((size_t)N * K > max_tile) {
+            } else if ((size_t)N * K > max_tile || exact_fp32_x) {
                 // Safe chunked M=16 Q8_ROW multi-GEMV across M > 16 when N*K exceeds d_w_scratch (0 extra scratch!)
                 for (int m0 = 0; m0 < M; m0 += 16) {
                     const int mc = std::min(16, M - m0);
@@ -5266,7 +6001,8 @@ struct InkCudaRunner : InkControlState {
         const std::string p = "model.llm.layers." + std::to_string(ip);
         const bool is_swa = m.man.c.is_swa[ip] != 0;
         const bool has_msg = (bank_stp != nullptr);
-        const bool exact_x = (mode == 2);
+        const bool exact_x = (mode == 2 || (mode == 3 && d_mc_sconv_stage_f32 != nullptr) ||
+                              (mode == 1 && dspark_exact_batched && M <= 64));
         const size_t n_hid = (size_t)M * kInkHidden;
         ink_tail_cur_visit() = visit;   // the opt-in tail skip (ink_tail_skip.cuh) reads the visit number at launch time
 
@@ -5317,7 +6053,7 @@ struct InkCudaRunner : InkControlState {
                         stp, q_res, is_swa, *bank_stp, m.d_msg_queries[ci],
                         d_mixed, d_msgs, d_ctrl_cat, M, D, nullptr, 0);
                     const auto* tr = fp8_sm.tr;
-                    if (M == 1) {
+                    if (M == 1 && !batch_invar_step) {
                         opt5060::k_ctrl_3x_down_fp8<1><<<dim3(kInkGateRank, 3), 256, 0, st>>>(
                             d_ctrl_cat, tr->w_ctrl_dn[ci][0], tr->sc_ctrl_dn[ci][0], tr->w_ctrl_dn[ci][1], tr->sc_ctrl_dn[ci][1], tr->w_ctrl_dn[ci][2], tr->sc_ctrl_dn[ci][2], d_ctrl_gate, M);
                         opt5060::k_ctrl_3x_apply_fp8<1><<<dim3(D / 16, 3), 256, 0, st>>>(
@@ -5370,7 +6106,7 @@ struct InkCudaRunner : InkControlState {
                 if (ctrl_q8) {
                     if (M <= 16) {
                         constexpr int D = kInkHidden, D2 = 2 * kInkHidden;
-                        if (M == 1) {
+                        if (M == 1 && !batch_invar_step) {
                             k_ink_ctrl_3x_down_q8_smallM<1><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0_u, wd1_u, wd2_u, d_ctrl_gate, M, D2);
                             k_ink_ctrl_3x_apply_q8_smallM<1><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0_u, wg1_u, wg2_u, wf0_u, wf1_u, wf2_u, d_inp0, d_inp1, d_inp2, M, D);
                         } else if (M <= 4) {
@@ -5384,10 +6120,14 @@ struct InkCudaRunner : InkControlState {
                             k_ink_ctrl_3x_apply_q8_smallM<16><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0_u, wg1_u, wg2_u, wf0_u, wf1_u, wf2_u, d_inp0, d_inp1, d_inp2, M, D);
                         }
                         k_ink_rms_norm_3x<<<dim3(M, 3), 256, 0, st>>>(d_inp0, d_inp1, d_inp2, nw_q, nw_k, nw_v, M, D);
+                    } else if (exact_x) {
+                        run_loop_control_q8_norm(src0, d_msgs + 0 * n_hid, wd0_u, wg0_u, wf0_u, nw_q, d_inp0, M, false, true);
+                        run_loop_control_q8_norm(src1, d_msgs + 1 * n_hid, wd1_u, wg1_u, wf1_u, nw_k, d_inp1, M, false, true);
+                        run_loop_control_q8_norm(src2, d_msgs + 2 * n_hid, wd2_u, wg2_u, wf2_u, nw_v, d_inp2, M, false, true);
                     } else {
                         constexpr int D = kInkHidden, D2 = 2 * kInkHidden;
                         const int M_pad = (M + 3) & ~3;
-                        int8_t* x_i8_3 = reinterpret_cast<int8_t*>(d_x_bf16);
+                        int8_t* x_i8_3 = reinterpret_cast<int8_t*>(d_ctrl_cat);
                         float*  x_sc_3 = d_sinks;
                         int32_t* g3_i32 = reinterpret_cast<int32_t*>(d_ctrl_gate);
                         k_ink_ctrl_3x_cat_rms_i8<<<dim3(M, 3), 256, 0, st>>>(d_mixed, d_msgs, x_i8_3, x_sc_3, M, M_pad, D);
@@ -5404,9 +6144,15 @@ struct InkCudaRunner : InkControlState {
                                 g3_i32 + (size_t)ci * M_pad * kInkGateRank, CUDA_R_32I, kInkGateRank,
                                 CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                         }
-                        k_ink_ctrl_3x_apply_q8_i32_tile16<<<dim3((D + 31) / 32, (M + 7) / 8, 3), 256, 0, st>>>(
-                            d_mixed, d_msgs, g3_i32, wd0_u, wd1_u, wd2_u, x_sc_3,
-                            wg0_u, wg1_u, wg2_u, wf0_u, wf1_u, wf2_u, d_inp0, d_inp1, d_inp2, M, M_pad, D);
+                        if (fast_prefill && M >= 64 && m.sm_cc >= 80) {
+                            fastpf::k_pf_ctrl_apply_q8_tc<3><<<dim3((D + 63) / 64, (M + 63) / 64, 3), 256, 0, st>>>(
+                                d_mixed, d_msgs, g3_i32, wd0_u, wd1_u, wd2_u, x_sc_3,
+                                wg0_u, wg1_u, wg2_u, wf0_u, wf1_u, wf2_u, d_inp0, d_inp1, d_inp2, M, M_pad, D);
+                        } else {
+                            k_ink_ctrl_3x_apply_q8_i32_tile16<<<dim3((D + 31) / 32, (M + 7) / 8, 3), 256, 0, st>>>(
+                                d_mixed, d_msgs, g3_i32, wd0_u, wd1_u, wd2_u, x_sc_3,
+                                wg0_u, wg1_u, wg2_u, wf0_u, wf1_u, wf2_u, d_inp0, d_inp1, d_inp2, M, M_pad, D);
+                        }
                         k_ink_rms_norm_3x_fast<<<dim3(M, 3), 256, 0, st>>>(d_inp0, d_inp1, d_inp2, nw_q, nw_k, nw_v, M, D);
                     }
                 } else {
@@ -5415,7 +6161,7 @@ struct InkCudaRunner : InkControlState {
                     const float* wd2 = (const float*)wd2_u; const float* wg2 = (const float*)wg2_u; const float* wf2 = (const float*)wf2_u;
                     if (M <= 16) {
                         constexpr int D = kInkHidden, D2 = 2 * kInkHidden;
-                        if (M == 1) {
+                        if (M == 1 && !batch_invar_step) {
                             k_ink_ctrl_3x_down_smallM<1><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
                             k_ink_ctrl_3x_apply_smallM<1><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                         } else if (M <= 4) {
@@ -5489,7 +6235,7 @@ struct InkCudaRunner : InkControlState {
                     }
                 } else if (M <= 16 && use_fp8_c) {
                     constexpr int D = kInkHidden;
-                    if (M == 1) {
+                    if (M == 1 && !batch_invar_step) {
                         rtx5090::k_ink_ctrl_3x_down_fp8<1><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, fp8_eng.w_ctrl_dn[ci][0], fp8_eng.sc_ctrl_dn[ci][0], fp8_eng.w_ctrl_dn[ci][1], fp8_eng.sc_ctrl_dn[ci][1], fp8_eng.w_ctrl_dn[ci][2], fp8_eng.sc_ctrl_dn[ci][2], d_ctrl_gate, M);
                         rtx5090::k_ink_ctrl_3x_apply_fp8<1><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, fp8_eng.w_ctrl_gf[ci][0], fp8_eng.sc_ctrl_gf[ci][0], fp8_eng.w_ctrl_gf[ci][1], fp8_eng.sc_ctrl_gf[ci][1], fp8_eng.w_ctrl_gf[ci][2], fp8_eng.sc_ctrl_gf[ci][2], d_inp0, d_inp1, d_inp2, M);
                     } else if (M <= 4) {
@@ -5515,7 +6261,7 @@ struct InkCudaRunner : InkControlState {
                     }
                 } else if (M <= 16) {
                     constexpr int D = kInkHidden, D2 = 2 * kInkHidden;
-                    if (M == 1) {
+                    if (M == 1 && !batch_invar_step) {
                         k_ink_ctrl_3x_down_smallM<1><<<dim3(kInkGateRank, 3), 256, 0, st>>>(d_ctrl_cat, wd0, wd1, wd2, d_ctrl_gate, M, D2);
                         k_ink_ctrl_3x_apply_smallM<1><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                     } else if (M <= 4) {
@@ -5529,6 +6275,35 @@ struct InkCudaRunner : InkControlState {
                         k_ink_ctrl_3x_apply_smallM<16><<<dim3(D / 16, 3), 256, 0, st>>>(src0, src1, src2, d_msgs, d_ctrl_gate, wg0, wg1, wg2, wf0, wf1, wf2, d_inp0, d_inp1, d_inp2, M, D);
                     }
                     k_ink_rms_norm_3x<<<dim3(M, 3), 256, 0, st>>>(d_inp0, d_inp1, d_inp2, nw_q, nw_k, nw_v, M, D);
+                } else if (fast_prefill && fast_pf_cache.ctrl_q8_ready && mode == 0 && M >= 64 && !m.ls_active && ci >= 0 && ci < 12) {
+                    constexpr int D = kInkHidden, D2 = 2 * kInkHidden;
+                    const int M_pad = (M + 3) & ~3;
+                    int8_t* x_i8_3 = reinterpret_cast<int8_t*>(d_ctrl_cat);
+                    float*  x_sc_3 = d_sinks;
+                    int32_t* g3_i32 = reinterpret_cast<int32_t*>(d_ctrl_gate);
+                    k_ink_ctrl_3x_cat_rms_i8<<<dim3(M, 3), 256, 0, st>>>(d_mixed, d_msgs, x_i8_3, x_sc_3, M, M_pad, D);
+                    const uint8_t* wd0_u = fast_pf_cache.d_ctrl_dn[ci][0];
+                    const uint8_t* wd1_u = fast_pf_cache.d_ctrl_dn[ci][1];
+                    const uint8_t* wd2_u = fast_pf_cache.d_ctrl_dn[ci][2];
+                    const uint8_t* wds[3] = { wd0_u, wd1_u, wd2_u };
+                    const int32_t alpha_i = 1, beta_i = 0;
+                    for (int ck = 0; ck < 3; ++ck) {
+                        int8_t* xi = x_i8_3 + (size_t)ck * M_pad * D2;
+                        if (M_pad > M) INK_CK(cudaMemsetAsync(xi + (size_t)M * D2, 0, (size_t)(M_pad - M) * D2, st));
+                        INK_CUBLAS_CK(cublasGemmEx(
+                            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            kInkGateRank, M_pad, D2, &alpha_i,
+                            reinterpret_cast<const int8_t*>(wds[ck] + (size_t)kInkGateRank * 4u), CUDA_R_8I, D2,
+                            xi, CUDA_R_8I, D2, &beta_i,
+                            g3_i32 + (size_t)ck * M_pad * kInkGateRank, CUDA_R_32I, kInkGateRank,
+                            CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    }
+                    fastpf::k_pf_ctrl_apply_q8_tc<3><<<dim3((D + 63) / 64, (M + 63) / 64, 3), 256, 0, st>>>(
+                        d_mixed, d_msgs, g3_i32, wd0_u, wd1_u, wd2_u, x_sc_3,
+                        fast_pf_cache.d_ctrl_g[ci][0], fast_pf_cache.d_ctrl_g[ci][1], fast_pf_cache.d_ctrl_g[ci][2],
+                        fast_pf_cache.d_ctrl_f[ci][0], fast_pf_cache.d_ctrl_f[ci][1], fast_pf_cache.d_ctrl_f[ci][2],
+                        d_inp0, d_inp1, d_inp2, M, M_pad, D);
+                    k_ink_rms_norm_3x_fast<<<dim3(M, 3), 256, 0, st>>>(d_inp0, d_inp1, d_inp2, nw_q, nw_k, nw_v, M, D);
                 } else {
                     const bool has_bc = (!m.ls_active && ci >= 0 && ci < 12 && d_rtx_ctrl_gf[ci][0] != nullptr);
                     run_loop_control_norm(src0, d_msgs + 0 * n_hid, wd0, wg0, wf0, nw_q, d_inp0, M, false, exact_x,
@@ -5547,7 +6322,49 @@ struct InkCudaRunner : InkControlState {
 
         // 3. Fused Q, K, V, R, Gate_Attn, Sinks projections (+ Dynamic K/V ShortConv tap projections)
         prof_mark_end(0); prof_mark_start();
+        auto run_sconv_uniform = [&](const float* src, const float* sw, const float* dyn, float* dst, int C, int ch_off, int nh, bool add_to_out = false) {
+            float* hbase = d_sconv_pool[visit] + (size_t)ch_off * 3 * max_slots;
+            if (mode == 0) {
+                float* hslot = hbase + (size_t)slot0 * 3 * C;
+                if (M > 16) {
+                    dim3 g((C + 255) / 256, (M + 15) / 16);
+                    k_ink_sconv4_seq_par<<<g, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, add_to_out);
+                    k_ink_sconv4_save_hist<<<(C + 255) / 256, 256, 0, st>>>(src, hslot, M, C);
+                } else {
+                    k_ink_sconv4_seq<<<(C + 255) / 256, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, true, add_to_out);
+                }
+            } else if (mode == 1) {
+                dim3 g((C + 255) / 256, M);
+                k_ink_sconv4_batched<<<g, 256, 0, st>>>(src, sw, dyn, hbase, d_slots, dst, M, C, nh, add_to_out);
+            } else if (mode == 3 && d_bspec_sconv != nullptr) {
+                // 5090-family Mode-3 batched speculative verify (bspec staging)
+                dim3 g((C + 255) / 256, M);
+                rtx5090::k_ink_sconv4_bspec<<<g, 256, 0, st>>>(
+                    src, sw, hbase, d_slots, dst,
+                    d_bspec_sconv + (size_t)visit * bspec_m_cap * kInkSconvCh,
+                    ch_off, M, C, bspec_k_slot, add_to_out,
+                    (dst==d_moe_conv || dst==d_wo_conv) ? d_cur : nullptr, bank_on);
+            } else if (mode == 3) {
+                // Multi-chain speculative verify (exact FP32 stage on Ampere+, BF16 on 5060 Ti C64)
+                dim3 g((C + 255) / 256, mc_cur_B);
+                const size_t stg_off = (size_t)visit * mc_cur_B * mc_cur_K * kInkSconvCh;
+                uint16_t* stg     = d_mc_sconv_stage     ? (d_mc_sconv_stage     + stg_off) : nullptr;
+                float*    stg_f32 = d_mc_sconv_stage_f32 ? (d_mc_sconv_stage_f32 + stg_off) : nullptr;
+                k_ink_sconv4_multichain<<<g, 256, 0, st>>>(src, sw, dyn, hbase, d_mc_slot_ids, dst, stg, ch_off, mc_cur_B, mc_cur_K, C, nh, add_to_out, stg_f32);
+            } else {
+                dim3 g((C + 255) / 256, M);
+                k_ink_sconv4_tree<<<g, 256, 0, st>>>(
+                    src, sw, dyn, hbase + (size_t)slot0 * 3 * C, d_sconv_lag, dst,
+                    d_stage_sconv + (size_t)visit * tree_cap * kInkSconvCh, ch_off, M, C, nh, add_to_out);
+            }
+        };
         const bool share_qkv = (in_q == in_k && in_q == in_v);
+        bool wo_bf16_io    = false;
+        bool wo_sconv_done = false;
+        if (m.tp2_active && tp2_eng.ready) {
+            run_tp2_attn(visit, ip, is_swa, in_q, in_k, in_v, share_qkv, M, mode, slot0, p0_val, exact_x);
+            prof_mark_end(4); prof_mark_start();
+        } else {
         // Q8_0 dense matrices: one fused launch (one activation quantization) at any batch size, prefill chunks included
         const auto& ti_wq = m.tinfo(p + ".attn.wq_du.weight");
         const bool q8f_dense = (ti_wq.fmt == FMT_Q8_0F);
@@ -5589,10 +6406,42 @@ struct InkCudaRunner : InkControlState {
         float* k_dyn_ptr = nullptr;
         float* v_dyn_ptr = nullptr;
         if (ti_wq.fmt == kFmtQ8_0P) {
-            const uint16_t* w_sb = ((int)ti_wq.rows() <= 8576) ? reinterpret_cast<const uint16_t*>(m.trunk_ptr_stage(cur_stage, p + ".attn.attn_sink_proj.weight")) : nullptr;
-            const int qm = ink_q8p_qkv(cublas, st, m.trunk_ptr_stage(cur_stage, p + ".attn.wq_du.weight"), (int)ti_wq.rows(), kInkHidden, in_q, in_k, in_v, share_qkv, d_q, d_r, d_gate_attn, d_k_raw, d_v_raw, d_sinks, w_sb, is_swa ? nullptr : reinterpret_cast<const uint16_t*>(m.trunk_ptr_stage(cur_stage, p + ".attn.k_sconv.weight_proj")), is_swa ? nullptr : reinterpret_cast<const uint16_t*>(m.trunk_ptr_stage(cur_stage, p + ".attn.v_sconv.weight_proj")), d_k_dyn, d_v_dyn, M, reinterpret_cast<__half*>(d_w_scratch), m.all_sf4_vram ? ((size_t)kInkQDim * kInkHidden) : ((size_t)kInkDsparkInter * kInkHidden), reinterpret_cast<__half*>(d_x_bf16));
-            if (!(qm & 1)) linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M);
-            if (!is_swa) { if (!(qm & 2)) { linear(p + ".attn.k_sconv.weight_proj", in_k, d_k_dyn, M); linear(p + ".attn.v_sconv.weight_proj", in_v, d_v_dyn, M); } k_dyn_ptr = d_k_dyn; v_dyn_ptr = d_v_dyn; }
+            if (fast_prefill && fast_pf_cache.ready && mode == 0 && M >= 64 && m.sm_cc >= 80 && !m.ls_active) {
+                const int qm = fastpf::launch_w8a8_q8p_qkv(
+                    st, m.trunk_ptr_stage(cur_stage, p + ".attn.wq_du.weight"), (int)ti_wq.rows(), kInkHidden,
+                    in_q, in_k, in_v, share_qkv,
+                    d_q, d_r, d_gate_attn, d_k_raw, d_v_raw, d_sinks, M, d_x_bf16);
+                if (!(qm & 1)) linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M);
+                if (!is_swa) {
+                    linear(p + ".attn.k_sconv.weight_proj", in_k, d_k_dyn, M);
+                    linear(p + ".attn.v_sconv.weight_proj", in_v, d_v_dyn, M);
+                    k_dyn_ptr = d_k_dyn; v_dyn_ptr = d_v_dyn;
+                }
+            } else {
+                const uint16_t* w_sb = ((int)ti_wq.rows() <= 8576) ? reinterpret_cast<const uint16_t*>(m.trunk_ptr_stage(cur_stage, p + ".attn.attn_sink_proj.weight")) : nullptr;
+                const int qm = ink_q8p_qkv(cublas, st, m.trunk_ptr_stage(cur_stage, p + ".attn.wq_du.weight"), (int)ti_wq.rows(), kInkHidden, in_q, in_k, in_v, share_qkv, d_q, d_r, d_gate_attn, d_k_raw, d_v_raw, d_sinks, w_sb, is_swa ? nullptr : reinterpret_cast<const uint16_t*>(m.trunk_ptr_stage(cur_stage, p + ".attn.k_sconv.weight_proj")), is_swa ? nullptr : reinterpret_cast<const uint16_t*>(m.trunk_ptr_stage(cur_stage, p + ".attn.v_sconv.weight_proj")), d_k_dyn, d_v_dyn, M, reinterpret_cast<__half*>(d_w_scratch), m.all_sf4_vram ? ((size_t)kInkQDim * kInkHidden) : ((size_t)kInkDsparkInter * kInkHidden), reinterpret_cast<__half*>(d_x_bf16), exact_x);
+                if (!(qm & 1)) linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, 0, false, exact_x);
+                if (!is_swa) { if (!(qm & 2)) { linear(p + ".attn.k_sconv.weight_proj", in_k, d_k_dyn, M, 0, false, exact_x); linear(p + ".attn.v_sconv.weight_proj", in_v, d_v_dyn, M, 0, false, exact_x); } k_dyn_ptr = d_k_dyn; v_dyn_ptr = d_v_dyn; }
+            }
+            qkv_fp8_done = true;
+        } else if (fast_prefill && fast_pf_cache.ready && mode == 0 && M >= 64 && m.sm_cc >= 80 && !m.ls_active &&
+                   !fp8_sm.ready && !fp8_eng.cache_ready && ti_wq.fmt == FMT_BF16) {
+            fastpf::launch_w8a8_bf16_qkv(
+                st,
+                reinterpret_cast<const __nv_bfloat16*>(m.trunk_ptr_stage(cur_stage, p + ".attn.wq_du.weight")),
+                reinterpret_cast<const __nv_bfloat16*>(m.trunk_ptr_stage(cur_stage, p + ".attn.wr_du.weight")),
+                reinterpret_cast<const __nv_bfloat16*>(m.trunk_ptr_stage(cur_stage, p + ".attn.gate_attn.weight")),
+                reinterpret_cast<const __nv_bfloat16*>(m.trunk_ptr_stage(cur_stage, p + ".attn.wk_dv.weight")),
+                reinterpret_cast<const __nv_bfloat16*>(m.trunk_ptr_stage(cur_stage, p + ".attn.wv_dv.weight")),
+                kInkQDim, kInkHeads * kInkDRel, kInkKVDim, kInkHidden,
+                in_q, in_k, in_v, share_qkv,
+                d_q, d_r, d_gate_attn, d_k_raw, d_v_raw, M, d_x_bf16, d_w_scratch);
+            linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M);
+            if (!is_swa) {
+                linear(p + ".attn.k_sconv.weight_proj", in_k, d_k_dyn, M);
+                linear(p + ".attn.v_sconv.weight_proj", in_v, d_v_dyn, M);
+                k_dyn_ptr = d_k_dyn; v_dyn_ptr = d_v_dyn;
+            }
             qkv_fp8_done = true;
         } else if (fp8_sm.ready) {
             constexpr int D = kInkHidden;
@@ -5743,7 +6592,7 @@ struct InkCudaRunner : InkControlState {
         }
         if (qkv_fp8_done) {
             // handled via RTX 5090 FP8 engine
-        } else if ((M <= 16 || q8f_dense) && share_qkv) {
+        } else if ((M <= 16 || exact_x || q8f_dense) && share_qkv) {
             const std::string names[5] = {
                 p + ".attn.wq_du.weight", p + ".attn.wr_du.weight", p + ".attn.gate_attn.weight",
                 p + ".attn.wk_dv.weight", p + ".attn.wv_dv.weight"
@@ -5751,7 +6600,7 @@ struct InkCudaRunner : InkControlState {
             float* ys[5] = { d_q, d_r, d_gate_attn, d_k_raw, d_v_raw };
             linear_multi(names, ys, 5, in_q, M, exact_x);
             linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, 0, false, exact_x);
-        } else if (M <= 16 || q8f_dense) {
+        } else if (M <= 16 || exact_x || q8f_dense) {
             const std::string names[3] = {
                 p + ".attn.wq_du.weight", p + ".attn.wr_du.weight", p + ".attn.gate_attn.weight"
             };
@@ -5776,13 +6625,13 @@ struct InkCudaRunner : InkControlState {
             }
         } else {
             XCacheFmt x_q = XC_NONE;
-            linear_cached(p + ".attn.wq_du.weight", in_q, d_q, M, x_q);
-            linear_cached(p + ".attn.wr_du.weight", in_q, d_r, M, x_q);
-            linear_cached(p + ".attn.gate_attn.weight", in_q, d_gate_attn, M, x_q);
-            linear_cached(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, x_q);
+            linear_cached(p + ".attn.wq_du.weight", in_q, d_q, M, x_q, exact_x);
+            linear_cached(p + ".attn.wr_du.weight", in_q, d_r, M, x_q, exact_x);
+            linear_cached(p + ".attn.gate_attn.weight", in_q, d_gate_attn, M, x_q, exact_x);
+            linear_cached(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, x_q, exact_x);
             XCacheFmt x_k = XC_NONE, x_v = XC_NONE;
-            linear_cached(p + ".attn.wk_dv.weight", in_k, d_k_raw, M, share_qkv ? x_q : x_k);
-            linear_cached(p + ".attn.wv_dv.weight", in_v, d_v_raw, M, share_qkv ? x_q : x_v);
+            linear_cached(p + ".attn.wk_dv.weight", in_k, d_k_raw, M, share_qkv ? x_q : x_k, exact_x);
+            linear_cached(p + ".attn.wv_dv.weight", in_v, d_v_raw, M, share_qkv ? x_q : x_v, exact_x);
         }
 
         if (visit == dbg_tap_visit) { dbg_hash(201, in_q, M, kInkHidden); dbg_hash(199, d_q, M, kInkHeads * kInkHeadDim); dbg_hash(200, d_k_raw, M, kInkKVDim); dbg_hash(202, d_r, M, kInkHeads * kInkDRel); dbg_hash(203, d_gate_attn, M, kInkHeads * kInkHeadDim); }
@@ -5797,40 +6646,6 @@ struct InkCudaRunner : InkControlState {
             }
         }
         prof_mark_end(1); prof_mark_start();
-        auto run_sconv_uniform = [&](const float* src, const float* sw, const float* dyn, float* dst, int C, int ch_off, int nh, bool add_to_out = false) {
-            float* hbase = d_sconv_pool[visit] + (size_t)ch_off * 3 * max_slots;
-            if (mode == 0) {
-                float* hslot = hbase + (size_t)slot0 * 3 * C;
-                if (M > 16) {
-                    dim3 g((C + 255) / 256, (M + 15) / 16);
-                    k_ink_sconv4_seq_par<<<g, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, add_to_out);
-                    k_ink_sconv4_save_hist<<<(C + 255) / 256, 256, 0, st>>>(src, hslot, M, C);
-                } else {
-                    k_ink_sconv4_seq<<<(C + 255) / 256, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, true, add_to_out);
-                }
-            } else if (mode == 1) {
-                dim3 g((C + 255) / 256, M);
-                k_ink_sconv4_batched<<<g, 256, 0, st>>>(src, sw, dyn, hbase, d_slots, dst, M, C, nh, add_to_out);
-            } else if (mode == 3 && d_bspec_sconv != nullptr) {
-                // 5090-family Mode-3 batched speculative verify (bspec staging)
-                dim3 g((C + 255) / 256, M);
-                rtx5090::k_ink_sconv4_bspec<<<g, 256, 0, st>>>(
-                    src, sw, hbase, d_slots, dst,
-                    d_bspec_sconv + (size_t)visit * bspec_m_cap * kInkSconvCh,
-                    ch_off, M, C, bspec_k_slot, add_to_out,
-                    (dst==d_moe_conv || dst==d_wo_conv) ? d_cur : nullptr, bank_on);
-            } else if (mode == 3) {
-                // 5060 Ti-family multi-chain speculative verify (K8V4 multi-slot DSpark)
-                dim3 g((C + 255) / 256, mc_cur_B);
-                uint16_t* stg = d_mc_sconv_stage ? (d_mc_sconv_stage + (size_t)visit * mc_cur_B * mc_cur_K * kInkSconvCh) : nullptr;
-                k_ink_sconv4_multichain<<<g, 256, 0, st>>>(src, sw, dyn, hbase, d_mc_slot_ids, dst, stg, ch_off, mc_cur_B, mc_cur_K, C, nh, add_to_out);
-            } else {
-                dim3 g((C + 255) / 256, M);
-                k_ink_sconv4_tree<<<g, 256, 0, st>>>(
-                    src, sw, dyn, hbase + (size_t)slot0 * 3 * C, d_sconv_lag, dst,
-                    d_stage_sconv + (size_t)visit * tree_cap * kInkSconvCh, ch_off, M, C, nh, add_to_out);
-            }
-        };
 
         // 5-6. FUSED Post-QKV (K/V ShortConv4 + Q/K/V/R Clip + V RMSNorm + Global Tau + KV Write/Stage) in 1 launch for decode/batched/tree!
         const auto& ti_qc = m.tinfo(p + ".attn.q_l2_clip.scale");
@@ -5904,13 +6719,15 @@ struct InkCudaRunner : InkControlState {
             }
             float* hk_pool = d_sconv_pool[visit];
             float* hv_pool = d_sconv_pool[visit] + (size_t)kInkKVDim * 3 * max_slots;
-            uint16_t* stg = d_mc_sconv_stage ? (d_mc_sconv_stage + (size_t)visit * mc_cur_B * mc_cur_K * kInkSconvCh) : nullptr;
+            const size_t stg_off = (size_t)visit * mc_cur_B * mc_cur_K * kInkSconvCh;
+            uint16_t* stg     = d_mc_sconv_stage     ? (d_mc_sconv_stage     + stg_off) : nullptr;
+            float*    stg_f32 = d_mc_sconv_stage_f32 ? (d_mc_sconv_stage_f32 + stg_off) : nullptr;
             launch_ink_post_qkv_multichain(dim3(43, mc_cur_B), st,
                 d_q, p_qc, qc_elems,
                 d_k_raw, d_v_raw, m.d_sconv_k[ip], m.d_sconv_v[ip],
                 k_dyn_ptr, v_dyn_ptr, hk_pool, hv_pool, stg,
                 d_r, p_rc, rc_elems, d_mc_slot_ids, d_mc_base_pos,
-                kv_desc[visit], cur_mc_sdesc, cur_mc_pf, !is_swa, mc_cur_B, mc_cur_K);
+                kv_desc[visit], cur_mc_sdesc, cur_mc_pf, !is_swa, mc_cur_B, mc_cur_K, stg_f32);
         } else {
             run_sconv_uniform(d_k_raw, m.d_sconv_k[ip], k_dyn_ptr, d_k, kInkKVDim, 0, kInkKVHeads);
             run_sconv_uniform(d_v_raw, m.d_sconv_v[ip], v_dyn_ptr, d_v, kInkKVDim, kInkKVDim, kInkKVHeads);
@@ -5930,23 +6747,30 @@ struct InkCudaRunner : InkControlState {
         prof_mark_end(2); prof_mark_start();
         bool has_attn_amax = false;
         bool wo_h2_ready = false;
-        bool wo_sconv_done = false, wo_packed = false;
+        bool wo_packed = false;
         {
             const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
             dim3 gr(kInkHeads, M);
             const bool t2_attn = (!is_swa && elastic_kv.tier2_active_for_pos(cur_max_pos));
-            const bool use_rtx_pf_attn = (mode == 0 && M >= 128 && !t2_attn && rtx5090::pf_attn_on() && d_rtx_rel_proj_T[ip] != nullptr);
+            const bool use_fast_pf_attn = (fast_prefill && fast_pf_cache.ready && mode == 0 && M >= 64 && cur_cc >= 80 && !t2_attn && !m.ls_active &&
+                                           (kv_desc[visit].kv_fmt == 0 || kv_desc[visit].kv_fmt == 1));
+            const bool use_rtx_pf_attn = (!use_fast_pf_attn && mode == 0 && M >= 128 && !t2_attn && rtx5090::pf_attn_on() && d_rtx_rel_proj_T[ip] != nullptr);
             const int wo_h2_m_cap = (max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) ? 16 : 8;
             const bool want_wo_h2 = (M <= wo_h2_m_cap && !t2_attn && fp8_eng.cache_ready && !m.ls_active && fp8_eng.w_attn[ip][5] != nullptr);
-            const bool use_fp16_flash = (mode == 0 && M >= 32 && fp8_sm.ready && cur_cc >= 80 && !t2_attn);
+            const bool use_fp16_flash = (!use_fast_pf_attn && mode == 0 && M >= 32 && fp8_sm.ready && cur_cc >= 80 && !t2_attn);
             const bool use_mc_fp8rel = false;
             const bool mc_bspec = (mode == 3 && d_bspec_k && d_bspec_v && d_bspec_sconv);
-            if (!use_rtx_pf_attn && !use_fp16_flash && !use_mc_fp8rel) {
-                const int rel_md = (mode == 3 && !mc_bspec) ? std::min(kInkRelExtent, cur_max_pos + 1) : kInkRelExtent;
+            if (!use_fast_pf_attn && !use_rtx_pf_attn && !use_fp16_flash && !use_mc_fp8rel) {
+                const int rel_md = (mode == 3 && !mc_bspec && d_mc_sconv_stage_f32 == nullptr) ? std::min(kInkRelExtent, cur_max_pos + 1) : kInkRelExtent;
                 if (rel_md == kInkRelExtent) k_ink_rel_table<<<gr, 256, 0, st>>>(d_r, (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.rel_logits_proj.proj"), d_rel_table, M);
                 else                         k_ink_rel_table_md<<<gr, 256, 0, st>>>(d_r, (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.rel_logits_proj.proj"), d_rel_table, M, rel_md);
             }
-            if (use_fp16_flash) {
+            if (use_fast_pf_attn) {
+                fastpf::launch_pf_attn_gqa3(
+                    st, is_swa, d_q, d_r, fast_pf_cache.d_rel_proj_T[ip],
+                    d_sinks, d_gate_attn, kv_desc[visit], slot0, p0_val, M,
+                    0, kInkHeads, d_attn_out);
+            } else if (use_fp16_flash) {
                 const __half2* rp_T = fp8_sm.d_rel_proj_T + (size_t)ip * kInkRelExtent * 8u;
                 dim3 gfa(kInkHeads, (M + 63) / 64);
                 opt5060::k_flash_gqa_pf_fp16acc<64><<<gfa, 128, 0, st>>>(
@@ -5966,7 +6790,7 @@ struct InkCudaRunner : InkControlState {
                     kv_desc[visit], d_slots, d_pos,
                     d_k, d_v, d_attn_out, bspec_k_slot, M);
                 }
-            } else if (mode == 3) {
+            } else if (mode == 3 && !(d_mc_sconv_stage_f32 != nullptr && !cur_mc_pf && !t2_attn && M <= 64)) {
                 dim3 gmc(kInkKVHeads, mc_cur_B);
                 const __half2* rp_T = use_mc_fp8rel ? (fp8_sm.d_rel_proj_T + (size_t)ip * kInkRelExtent * 8u) : nullptr;
                 if (cur_mc_pf) {
@@ -6041,7 +6865,7 @@ struct InkCudaRunner : InkControlState {
                             d_attn_out, mc_cur_B, mc_cur_K);
                     }
                 }
-            } else if (M <= 16 || mode == 2) {
+            } else if (M <= 16 || mode == 2 || (((mode == 1 && dspark_exact_batched) || (mode == 3 && d_mc_sconv_stage_f32 != nullptr)) && !cur_mc_pf && !t2_attn && M <= 64)) {
               if (t2_attn) {
                     elastic_kv.run_global_decode_attn_3tier(
                         visit, kv_desc[visit], slot0, (mode == 1) ? d_slots : nullptr,
@@ -6052,7 +6876,7 @@ struct InkCudaRunner : InkControlState {
               } else {
                 // #6671: a verify tree uses the one-token step's split count, so row m is the value the step at that position gives (the key split, the
                 // warp walk and the merge are the same; only the count differed: 8 for M > 1 against 16 / 32 for M == 1)
-                int n_sp = (M == 1 || mode == 2) ? (is_swa ? 16 : kInkAttnMaxSplits) : kInkAttnSplits;
+                int n_sp = ((M == 1 && !batch_invar_step) || mode == 2) ? (is_swa ? 16 : kInkAttnMaxSplits) : kInkAttnSplits;
                 dim3 gsp(kInkKVHeads, n_sp, M);
                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                 const bool exact_tree = mode == 2 && !is_swa && tcattn::try_tree_tc(*this, visit, M, slot0);
@@ -6087,7 +6911,7 @@ struct InkCudaRunner : InkControlState {
                                                                 d_tree_anc, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp)))
                     launch_ink_flash_gqa_splitk(gsp, st,
                         d_q, d_rel_table, d_sinks,
-                        kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
+                        kv_desc[visit], (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos,
                         (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
                         (mode == 2) ? d_tree_anc : nullptr, (mode == 2) ? d_tree_dep : nullptr,
                         p0_val, d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
@@ -6241,7 +7065,6 @@ struct InkCudaRunner : InkControlState {
 
         // 8. Output projection wo + FUSED post-attn ShortConv + residual add / block boundary!
         bool wo_fp8_done = false;
-        bool wo_bf16_io  = false;
         if (fp8_sm.ready) {
             const auto* tr = fp8_sm.tr;
             if (M <= 16) {
@@ -6294,11 +7117,27 @@ struct InkCudaRunner : InkControlState {
                 }
             }
         }
+        if (!wo_fp8_done && fast_prefill && fast_pf_cache.ready && mode == 0 && M >= 64 && m.sm_cc >= 80 && !m.ls_active) {
+            const auto& ti_wo = m.tinfo(p + ".attn.wo_ud.weight");
+            if (ti_wo.fmt == kFmtQ8_0P) {
+                const uint8_t* wo_ptr = m.trunk_ptr_stage(cur_stage, p + ".attn.wo_ud.weight");
+                const int8_t* wq = reinterpret_cast<const int8_t*>(wo_ptr);
+                const uint16_t* wd = reinterpret_cast<const uint16_t*>(wo_ptr + (size_t)ti_wo.rows() * kInkQDim);
+                fastpf::launch_w8a8_q8p_linear(st, wq, wd, kInkHidden, kInkQDim, d_attn_out, d_wo_raw, M, d_x_bf16);
+                wo_fp8_done = true;
+            } else if (ti_wo.fmt == FMT_BF16) {
+                fastpf::launch_w8a8_bf16_linear(
+                    st, reinterpret_cast<const __nv_bfloat16*>(m.trunk_ptr_stage(cur_stage, p + ".attn.wo_ud.weight")),
+                    kInkHidden, kInkQDim, d_attn_out, d_wo_raw, M, d_x_bf16, d_w_scratch);
+                wo_fp8_done = true;
+            }
+        }
         if (!wo_fp8_done && mode == 0 && M == 1 && !dbg_hash_on && !pf_bf16_res && slot_bank_key(slot0) == 0 && m.tinfo(p + ".attn.wo_ud.weight").fmt == kFmtQ8_0P) {
             wo_sconv_done = wo_fp8_done = ink_q8p_wo_sconv_m1(st, m.trunk_ptr_stage(cur_stage, p + ".attn.wo_ud.weight"), kInkHidden, kInkQDim, d_attn_out, d_cur, m.d_sconv_attn[ip], d_sconv_pool[visit] + (size_t)(2 * kInkKVDim) * 3 * max_slots + (size_t)slot0 * 3 * kInkHidden, (ip % m.man.c.block_size == 0) ? d_blocks[n_blocks] : nullptr, wo_packed ? d_w_scratch : nullptr);
         }
-        if (!wo_fp8_done) linear(p + ".attn.wo_ud.weight", d_attn_out, d_wo_raw, M, 0, false, (mode == 2));
+        if (!wo_fp8_done) linear(p + ".attn.wo_ud.weight", d_attn_out, d_wo_raw, M, 0, false, exact_x);
         prof_mark_end(4); prof_mark_start();
+        } // end !tp2_attn_done
         if (visit == dbg_tap_visit) dbg_hash(209, d_wo_raw, M, kInkHidden);
         if (visit == dbg_tap_visit) { dbg_hash(210, d_sconv_pool[visit] + (size_t)(2 * kInkKVDim) * 3 * max_slots + (size_t)slot0 * 3 * kInkHidden, 1, 3 * kInkHidden); dbg_hash(211, d_cur, M, kInkHidden); }
         const bool is_blk_bnd = (ip % m.man.c.block_size == 0);
@@ -6402,8 +7241,17 @@ struct InkCudaRunner : InkControlState {
                             m.trunk_ptr_stage(cur_stage, p + ".controllers.mlp.down_weight"),
                             m.trunk_ptr_stage(cur_stage, p + ".controllers.mlp.gain_weight"),
                             m.trunk_ptr_stage(cur_stage, p + ".controllers.mlp.forget_weight"),
-                            mlp_nw, d_moe_in, M, /*cat_ready=*/false);
+                            mlp_nw, d_moe_in, M, /*cat_ready=*/false, exact_x);
                     }
+                } else if (fast_prefill && fast_pf_cache.ctrl_q8_ready && mode == 0 && M >= 64 && !m.ls_active) {
+                    const int ci = ip - m.man.c.core_start;
+                    k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_mlp, d_moe_in, 1, M, kInkHidden);
+                    run_loop_control_q8_norm(
+                        d_moe_in, d_msgs + 3 * n_hid,
+                        fast_pf_cache.d_ctrl_dn[ci][3],
+                        fast_pf_cache.d_ctrl_g[ci][3],
+                        fast_pf_cache.d_ctrl_f[ci][3],
+                        mlp_nw, d_moe_in, M, /*cat_ready=*/false);
                 } else {
                 const int ci = ip - m.man.c.core_start;
                 const bool has_bc = (!m.ls_active && ci >= 0 && ci < 12 && d_rtx_ctrl_gf[ci][3] != nullptr);
@@ -6455,64 +7303,161 @@ struct InkCudaRunner : InkControlState {
         }
 
         if (m.ep2_active && m.layer_has_peer[ip]) {
+            const size_t n_hid     = (size_t)M * kInkHidden;
+            const size_t x_bytes   = n_hid * sizeof(float);
+            const size_t idx_bytes = (size_t)M * kInkTopK * sizeof(int32_t);
+            const size_t w_bytes   = (size_t)M * kInkTopK * sizeof(float);
+            const bool use_tp_fast_tx = (m.tp2_active && tp2_eng.ready && mode == 0 && M >= 64 && !exact_x);
+            const bool tx_i8_gguf = use_tp_fast_tx && fast_prefill && m.sm_cc >= 80 && !sm120::available() &&
+                m.moe_info[ip].has_gguf && !m.moe_info[ip].has_sf4 && !m.moe_info[ip].has_mx8 && !m.moe_info[ip].has_sk &&
+                m.moe_info_peer[ip].has_gguf && !m.moe_info_peer[ip].has_sf4 && !m.moe_info_peer[ip].has_mx8 && !m.moe_info_peer[ip].has_sk &&
+                fastpf::w4a8_gguf_type_ok(m.moe_info[ip].gguf_gu_t) && fastpf::w4a8_gguf_type_ok(m.moe_info[ip].gguf_dn_t) &&
+                fastpf::w4a8_gguf_type_ok(m.moe_info_peer[ip].gguf_gu_t) && fastpf::w4a8_gguf_type_ok(m.moe_info_peer[ip].gguf_dn_t) &&
+                moe_ws.xq_g32 != nullptr && peer_ws.xq_g32 != nullptr;
+            const bool tx_f16_sf = use_tp_fast_tx && fast_prefill && m.sm_cc >= 80 && !sm120::available() &&
+                !m.moe_info[ip].has_gguf && !m.moe_info[ip].has_sk && !m.moe_info_peer[ip].has_gguf && !m.moe_info_peer[ip].has_sk &&
+                ((m.moe_info[ip].has_sf4 && !m.moe_info[ip].has_mx8 && m.moe_info_peer[ip].has_sf4 && !m.moe_info_peer[ip].has_mx8) ||
+                 (m.moe_info[ip].has_mx8 && !m.moe_info[ip].has_sf4 && m.moe_info_peer[ip].has_mx8 && !m.moe_info_peer[ip].has_sf4)) &&
+                moe_ws.xq_g32 != nullptr && peer_ws.xq_g32 != nullptr;
+            const size_t n_blk      = (size_t)M * (kInkHidden >> 5);
+            const unsigned g_q8     = (unsigned)((n_blk + 7u) / 8u);
+            const size_t i8_bytes   = n_hid + n_blk * sizeof(float);
+            const size_t y_tx_bytes = use_tp_fast_tx ? i8_bytes : x_bytes;
+            const size_t f16_bytes  = n_hid * sizeof(__half);
+
+            // Overlap MoE input conversion + P2P copy with router on GPU 0!
+            bool moe_q_done = false;
+            if (use_tp_fast_tx) {
+                if (tx_i8_gguf) {
+                    int8_t* xq  = reinterpret_cast<int8_t*>(moe_ws.xq_g32);
+                    float*  xsc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(moe_ws.xq_g32) + n_hid);
+                    fastpf::k_pf_quant_x_b32<<<g_q8, 256, 0, st>>>(d_moe_in, xq, xsc, M, kInkHidden);
+                    moe_q_done = true;
+                } else if (tx_f16_sf) {
+                    fastpf::k_pf_f32_to_f16<<<(unsigned)((n_hid + 1023u) / 1024u), 256, 0, st>>>(
+                        d_moe_in, reinterpret_cast<__half*>(moe_ws.xq_g32), n_hid);
+                    moe_q_done = true;
+                } else {
+                    uint8_t* pq = reinterpret_cast<uint8_t*>(tp2_eng.rk[0].d_tx_q);
+                    fastpf::k_pf_quant_x_b32<<<g_q8, 256, 0, st>>>(d_moe_in, reinterpret_cast<int8_t*>(pq), reinterpret_cast<float*>(pq + n_hid), M, kInkHidden);
+                }
+                if (m.ep2_p2p) {
+                    INK_CK(cudaEventRecord(tp2_eng.ev_moe_x_ready, st));
+                    INK_CK(cudaSetDevice(m.peer_gpu));
+                    INK_CK(cudaStreamWaitEvent(tp2_eng.peer_copy_st, tp2_eng.ev_moe_x_ready, 0));
+                    if (tx_i8_gguf) {
+                        INK_CK(cudaMemcpyPeerAsync(peer_ws.xq_g32, m.peer_gpu, moe_ws.xq_g32, m.primary_gpu, i8_bytes, tp2_eng.peer_copy_st));
+                    } else if (tx_f16_sf) {
+                        INK_CK(cudaMemcpyPeerAsync(peer_ws.xq_g32, m.peer_gpu, moe_ws.xq_g32, m.primary_gpu, f16_bytes, tp2_eng.peer_copy_st));
+                    } else {
+                        INK_CK(cudaMemcpyPeerAsync(tp2_eng.rk[1].d_tx_q, m.peer_gpu, tp2_eng.rk[0].d_tx_q, m.primary_gpu, i8_bytes, tp2_eng.peer_copy_st));
+                    }
+                    INK_CK(cudaEventRecord(tp2_eng.ev_moe_x_rx, tp2_eng.peer_copy_st));
+                    INK_CK(cudaSetDevice(m.primary_gpu));
+                }
+            }
+
             launch_ink_moe_router(
                 st, cublas,
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                d_moe_in, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2));
-            const size_t x_bytes   = (size_t)M * kInkHidden * sizeof(float);
-            const size_t idx_bytes = (size_t)M * kInkTopK * sizeof(int32_t);
-            const size_t w_bytes   = (size_t)M * kInkTopK * sizeof(float);
+                d_moe_in, M, *cur_moe_ws, m.man.c.route_scale, exact_x);
+
+            auto saved_moe_hook = g_ink_moe_hook;
+            g_ink_moe_hook = nullptr;
             if (m.ep2_p2p) {
                 INK_CK(cudaEventRecord(ev_moe_ready, st));
                 INK_CK(cudaSetDevice(m.peer_gpu));
                 INK_CK(cudaStreamWaitEvent(peer_st, ev_moe_ready, 0));
-                INK_CK(cudaMemcpyPeerAsync(d_peer_x, m.peer_gpu, d_moe_in, m.primary_gpu, x_bytes, peer_st));
+                if (use_tp_fast_tx) {
+                    INK_CK(cudaStreamWaitEvent(peer_st, tp2_eng.ev_moe_x_rx, 0));
+                    if (!moe_q_done) {
+                        const uint8_t* pq = reinterpret_cast<const uint8_t*>(tp2_eng.rk[1].d_tx_q);
+                        tp2::k_tp2_dequant_i8_b32<<<g_q8, 256, 0, peer_st>>>(reinterpret_cast<const int8_t*>(pq), reinterpret_cast<const float*>(pq + n_hid), d_peer_x, n_blk);
+                    }
+                } else {
+                    INK_CK(cudaMemcpyPeerAsync(d_peer_x, m.peer_gpu, d_moe_in, m.primary_gpu, x_bytes, peer_st));
+                }
                 INK_CK(cudaMemcpyPeerAsync(peer_ws.topk_idx, m.peer_gpu, moe_ws.topk_idx, m.primary_gpu, idx_bytes, peer_st));
                 INK_CK(cudaMemcpyPeerAsync(peer_ws.topk_w, m.peer_gpu, moe_ws.topk_w, m.primary_gpu, w_bytes, peer_st));
                 launch_ink_moe_dispatch_only(peer_st, m.d_sec4_peer, m.d_experts_peer[ip], m.moe_info_peer[ip],
-                                             d_peer_x, M, peer_ws, (mode == 2), false);
+                                             d_peer_x, M, peer_ws, exact_x, moe_q_done);
                 k_ink_moe_reduce8_tier0<<<dim3((kInkHidden + 255) / 256, M), 256, 0, peer_st>>>(
                     m.d_experts_peer[ip], peer_ws.topk_idx, peer_ws.y_pair, d_peer_y, M);
-                INK_CK(cudaMemcpyPeerAsync(d_peer_y_rx, m.primary_gpu, d_peer_y, m.peer_gpu, x_bytes, peer_st));
+                if (use_tp_fast_tx) {
+                    uint8_t* py = reinterpret_cast<uint8_t*>(tp2_eng.rk[1].d_tx_y);
+                    fastpf::k_pf_quant_x_b32<<<g_q8, 256, 0, peer_st>>>(d_peer_y, reinterpret_cast<int8_t*>(py), reinterpret_cast<float*>(py + n_hid), M, kInkHidden);
+                    INK_CK(cudaMemcpyPeerAsync(d_peer_y_rx, m.primary_gpu, tp2_eng.rk[1].d_tx_y, m.peer_gpu, y_tx_bytes, peer_st));
+                } else {
+                    INK_CK(cudaMemcpyPeerAsync(d_peer_y_rx, m.primary_gpu, d_peer_y, m.peer_gpu, x_bytes, peer_st));
+                }
                 INK_CK(cudaEventRecord(ev_peer_done, peer_st));
                 INK_CK(cudaSetDevice(m.primary_gpu));
             } else {
-                INK_CK(cudaMemcpyAsync(h_ep_x, d_moe_in, x_bytes, cudaMemcpyDeviceToHost, st));
+                if (use_tp_fast_tx) {
+                    if (tx_i8_gguf)      INK_CK(cudaMemcpyAsync(h_ep_x, moe_ws.xq_g32, i8_bytes, cudaMemcpyDeviceToHost, st));
+                    else if (tx_f16_sf)  INK_CK(cudaMemcpyAsync(h_ep_x, moe_ws.xq_g32, f16_bytes, cudaMemcpyDeviceToHost, st));
+                    else                 INK_CK(cudaMemcpyAsync(h_ep_x, tp2_eng.rk[0].d_tx_q, i8_bytes, cudaMemcpyDeviceToHost, st));
+                } else {
+                    INK_CK(cudaMemcpyAsync(h_ep_x, d_moe_in, x_bytes, cudaMemcpyDeviceToHost, st));
+                }
                 INK_CK(cudaMemcpyAsync(h_ep_idx, moe_ws.topk_idx, idx_bytes, cudaMemcpyDeviceToHost, st));
                 INK_CK(cudaMemcpyAsync(h_ep_w, moe_ws.topk_w, w_bytes, cudaMemcpyDeviceToHost, st));
                 INK_CK(cudaEventRecord(ev_moe_ready, st));
                 INK_CK(cudaSetDevice(m.peer_gpu));
                 INK_CK(cudaStreamWaitEvent(peer_st, ev_moe_ready, 0));
-                INK_CK(cudaMemcpyAsync(d_peer_x, h_ep_x, x_bytes, cudaMemcpyHostToDevice, peer_st));
+                if (use_tp_fast_tx) {
+                    if (tx_i8_gguf)      INK_CK(cudaMemcpyAsync(peer_ws.xq_g32, h_ep_x, i8_bytes, cudaMemcpyHostToDevice, peer_st));
+                    else if (tx_f16_sf)  INK_CK(cudaMemcpyAsync(peer_ws.xq_g32, h_ep_x, f16_bytes, cudaMemcpyHostToDevice, peer_st));
+                    else {
+                        INK_CK(cudaMemcpyAsync(tp2_eng.rk[1].d_tx_q, h_ep_x, i8_bytes, cudaMemcpyHostToDevice, peer_st));
+                        const uint8_t* pq = reinterpret_cast<const uint8_t*>(tp2_eng.rk[1].d_tx_q);
+                        tp2::k_tp2_dequant_i8_b32<<<g_q8, 256, 0, peer_st>>>(reinterpret_cast<const int8_t*>(pq), reinterpret_cast<const float*>(pq + n_hid), d_peer_x, n_blk);
+                    }
+                } else {
+                    INK_CK(cudaMemcpyAsync(d_peer_x, h_ep_x, x_bytes, cudaMemcpyHostToDevice, peer_st));
+                }
                 INK_CK(cudaMemcpyAsync(peer_ws.topk_idx, h_ep_idx, idx_bytes, cudaMemcpyHostToDevice, peer_st));
                 INK_CK(cudaMemcpyAsync(peer_ws.topk_w, h_ep_w, w_bytes, cudaMemcpyHostToDevice, peer_st));
                 launch_ink_moe_dispatch_only(peer_st, m.d_sec4_peer, m.d_experts_peer[ip], m.moe_info_peer[ip],
-                                             d_peer_x, M, peer_ws, (mode == 2), false);
+                                             d_peer_x, M, peer_ws, exact_x, moe_q_done);
                 k_ink_moe_reduce8_tier0<<<dim3((kInkHidden + 255) / 256, M), 256, 0, peer_st>>>(
                     m.d_experts_peer[ip], peer_ws.topk_idx, peer_ws.y_pair, d_peer_y, M);
-                INK_CK(cudaMemcpyAsync(h_ep_y, d_peer_y, x_bytes, cudaMemcpyDeviceToHost, peer_st));
+                if (use_tp_fast_tx) {
+                    uint8_t* py = reinterpret_cast<uint8_t*>(tp2_eng.rk[1].d_tx_y);
+                    fastpf::k_pf_quant_x_b32<<<g_q8, 256, 0, peer_st>>>(d_peer_y, reinterpret_cast<int8_t*>(py), reinterpret_cast<float*>(py + n_hid), M, kInkHidden);
+                    INK_CK(cudaMemcpyAsync(h_ep_y, tp2_eng.rk[1].d_tx_y, y_tx_bytes, cudaMemcpyDeviceToHost, peer_st));
+                } else {
+                    INK_CK(cudaMemcpyAsync(h_ep_y, d_peer_y, x_bytes, cudaMemcpyDeviceToHost, peer_st));
+                }
                 INK_CK(cudaEventRecord(ev_peer_done, peer_st));
                 INK_CK(cudaSetDevice(m.primary_gpu));
             }
+            g_ink_moe_hook = saved_moe_hook;
             launch_ink_moe_dispatch_only(st, m.d_sec4, m.d_experts[ip], m.moe_info[ip],
-                                         d_moe_in, M, moe_ws, (mode == 2), false);
+                                         d_moe_in, M, moe_ws, exact_x, moe_q_done);
             k_ink_moe_reduce8_tier0<<<dim3((kInkHidden + 255) / 256, M), 256, 0, st>>>(
                 m.d_experts[ip], moe_ws.topk_idx, moe_ws.y_pair, d_moe_raw, M);
             INK_CK(cudaStreamWaitEvent(st, ev_peer_done, 0));
             if (!m.ep2_p2p) {
-                INK_CK(cudaMemcpyAsync(d_peer_y_rx, h_ep_y, x_bytes, cudaMemcpyHostToDevice, st));
+                INK_CK(cudaMemcpyAsync(d_peer_y_rx, h_ep_y, y_tx_bytes, cudaMemcpyHostToDevice, st));
             }
-            const size_t n_add = (size_t)M * kInkHidden;
-            k_ink_add_f32<<<(n_add + 255) / 256, 256, 0, st>>>(d_moe_raw, d_peer_y_rx, n_add);
+            if (use_tp_fast_tx) {
+                const uint8_t* py = reinterpret_cast<const uint8_t*>(d_peer_y_rx);
+                tp2::k_tp2_add_i8_b32_to_f32<<<g_q8, 256, 0, st>>>(
+                    d_moe_raw, reinterpret_cast<const int8_t*>(py), reinterpret_cast<const float*>(py + n_hid), n_blk);
+            } else {
+                k_ink_add_f32<<<(n_hid + 255) / 256, 256, 0, st>>>(d_moe_raw, d_peer_y_rx, n_hid);
+            }
             prof_mark_end(5); prof_mark_start();
             run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, pre_moe ? d_moe_conv : d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, !pre_moe);
         } else if (m.layer_has_host[ip] && m.hybrid.active && cur_stage == 0) {
+            cur_moe_ws->batch_invar = batch_invar_step;
             launch_ink_moe_hybrid(
                 st, cublas, m.d_sec4, m.d_experts[ip], m.moe_info[ip], ip, m.hybrid,
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                d_moe_in, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2));
+                d_moe_in, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, exact_x);
             prof_mark_end(5); prof_mark_start();
             run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, pre_moe ? d_moe_conv : d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, !pre_moe);
         } else {
@@ -6560,7 +7505,7 @@ struct InkCudaRunner : InkControlState {
                     st, cublas, m.sec4_stage(cur_stage), m.d_experts[ip], m.moe_info[ip],
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                     (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
-                    moe_in_ptr, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2), !fuse_moe_sconv);
+                    moe_in_ptr, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, exact_x, !fuse_moe_sconv);
             }
             prof_mark_end(5); prof_mark_start();
             if (visit == dbg_tap_visit) { dbg_hash(204, cur_moe_ws->y_pair, M, kInkTopK * kInkHidden); dbg_hash(205, cur_moe_ws->topk_w, M, kInkTopK); dbg_hash(206, reinterpret_cast<const float*>(cur_moe_ws->topk_idx), M, kInkTopK); }
@@ -6583,9 +7528,11 @@ struct InkCudaRunner : InkControlState {
                         cur_moe_ws->y_pair, m.d_sconv_mlp[ip], hbase, d_slots, d_cur, M,
                         pre_moe ? d_moe_conv : nullptr, bank_on);
                 } else if (mode == 3) {
-                    uint16_t* stg = d_mc_sconv_stage ? (d_mc_sconv_stage + (size_t)visit * mc_cur_B * mc_cur_K * kInkSconvCh) : nullptr;
+                    const size_t stg_off = (size_t)visit * mc_cur_B * mc_cur_K * kInkSconvCh;
+                    uint16_t* stg     = d_mc_sconv_stage     ? (d_mc_sconv_stage     + stg_off) : nullptr;
+                    float*    stg_f32 = d_mc_sconv_stage_f32 ? (d_mc_sconv_stage_f32 + stg_off) : nullptr;
                     k_ink_moe_reduce8_sconv_multichain<<<dim3((kInkHidden + 255) / 256, mc_cur_B), 256, 0, st>>>(
-                        cur_moe_ws->y_pair, m.d_sconv_mlp[ip], hbase, d_mc_slot_ids, d_cur, stg, mlp_ch_off, mc_cur_B, mc_cur_K);
+                        cur_moe_ws->y_pair, m.d_sconv_mlp[ip], hbase, d_mc_slot_ids, d_cur, stg, mlp_ch_off, mc_cur_B, mc_cur_K, stg_f32);
                 } else if (max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) {
                     rtx5090::k_ink_moe_reduce8_sconv_tree_32<<<(kInkHidden + 31) / 32, 32, 0, st>>>(
                         cur_moe_ws->y_pair, m.d_sconv_mlp[ip], hbase + (size_t)slot0 * 3 * kInkHidden,
@@ -6620,6 +7567,11 @@ struct InkCudaRunner : InkControlState {
     // ---- Full 48-Visit Body (Capturable inside a SINGLE CUDA Graph on single GPU, or Pipeline Layer-Split on 2..4 GPUs!) ----
     void emit_48_visits(int M, int mode, int slot0, int tree_p0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
+        const bool prev_bi = batch_invar_step;
+        batch_invar_step = ((mode == 1 || mode == 3) && max_slots >= 2);
+        moe_ws.batch_invar = batch_invar_step;
+        peer_ws.batch_invar = batch_invar_step;
+        if (cur_moe_ws) cur_moe_ws->batch_invar = batch_invar_step;
         const size_t n_hid = (size_t)M * kInkHidden;
         const auto& ei = m.tinfo("model.llm.embed.weight");
         k_ink_embed_norm<<<M, 256, 0, st>>>(
@@ -6743,6 +7695,10 @@ struct InkCudaRunner : InkControlState {
             if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
             dbg_hash(192, d_h_norm, M, kInkHidden);
         }
+        batch_invar_step = prev_bi;
+        moe_ws.batch_invar = prev_bi;
+        peer_ws.batch_invar = prev_bi;
+        if (cur_moe_ws) cur_moe_ws->batch_invar = prev_bi;
     }
 
     // ---- RTX 5060 Ti Opt-In Helpers: Prefix+Core CUDA Graph, Layer-Major Coda Prefill, and Mode-3 Batched Speculative Verify ----
@@ -7439,55 +8395,125 @@ struct InkCudaRunner : InkControlState {
         return true;
     }
 
-    // Ensure Mode-3 (Batched Multi-Slot Speculative Chain Verify) staging buffers (VRAM BF16 when fits -> 1.8 ms, else mapped host!)
-    // Indexed by flat B * K token-slots so adaptive tail-drain (e.g. B=32 K=6 or B=24 K=8 -> B*K=192) reuses the EXACT same VRAM buffer!
-    bool ensure_mc_buffers(int need_bk = 192) {
+    // Ensure Mode-3 (Batched Multi-Slot Speculative Chain Verify) staging buffers atomically across local + both TP2 ranks.
+    // prefer_f32=true allocates exact FP32 staging (0 rounding drift vs DSpark OFF on Ampere+).
+    bool ensure_mc_buffers(int need_bk = 192, bool prefer_f32 = false) {
         const int want_bk = std::max(max_slots, std::min(max_batch, need_bk));
-        if (d_mc_sconv_stage && mc_stage_cap_k >= want_bk && d_mc_slot_ids && d_mc_base_pos && d_mc_n_acc) return true;
-        if (d_mc_sconv_stage) {
-            if (d_mc_sconv_is_vram) cudaFree(d_mc_sconv_stage);
-            else if (h_mc_sconv_raw) cudaFreeHost(h_mc_sconv_raw);
-            d_mc_sconv_stage = nullptr;
-            h_mc_sconv_raw   = nullptr;
-            d_mc_sconv_is_vram = false;
-            mc_stage_cap_k   = 0;
-        }
-        const size_t stg_bytes = (size_t)kInkVisits * (size_t)want_bk * kInkSconvCh * sizeof(uint16_t);
-        bool got_vram = false;
-        if (m.all_sf4_vram) {
-            size_t vf = 0, vt = 0;
-            if (ink_cuda_mem_info(&vf, &vt, m.primary_gpu) == cudaSuccess && vf > stg_bytes + (60ull << 20)) {
-                if (cudaMalloc(&d_mc_sconv_stage, stg_bytes) == cudaSuccess) {
-                    d_mc_sconv_is_vram = true;
-                    got_vram = true;
-                    std::fprintf(stderr, "[Ink5060Ti] C64 ShortConv BF16 stage in GDDR7 VRAM (BK<=%d, %.1f MiB)\n",
-                                 want_bk, (double)stg_bytes / 1048576.0);
-                } else {
-                    (void)cudaGetLastError();
-                    d_mc_sconv_stage = nullptr;
+        const bool have_local = (prefer_f32 ? (d_mc_sconv_stage_f32 != nullptr) : (d_mc_sconv_stage != nullptr))
+                             && mc_stage_cap_k >= want_bk;
+        const bool have_meta  = (d_mc_slot_ids != nullptr && d_mc_base_pos != nullptr && d_mc_n_acc != nullptr);
+        const bool have_tp2   = !tp2_eng.ready
+                             || (tp2_eng.rk[0].d_mc_stage_f32 != nullptr && tp2_eng.rk[0].mc_cap >= want_bk
+                              && tp2_eng.rk[1].d_mc_stage_f32 != nullptr && tp2_eng.rk[1].mc_cap >= want_bk);
+        if (have_local && have_meta && have_tp2) return true;
+
+        // Stage all new allocations BEFORE freeing old buffers or mutating capacities/descriptors.
+        void*     new_dev_or_mapped = nullptr;
+        void*     new_h_raw         = nullptr;
+        bool      new_is_vram       = false;
+        bool      alloc_local       = !have_local;
+        int32_t*  new_slot_ids      = nullptr;
+        int32_t*  new_base_pos      = nullptr;
+        int32_t*  new_n_acc         = nullptr;
+        float*    tp2_s0            = nullptr;
+        float*    tp2_s1            = nullptr;
+
+        auto abort_staged = [&]() {
+            if (tp2_eng.ready) {
+                tp2_eng.rk[0].abort_mc_stage(tp2_s0);
+                tp2_eng.rk[1].abort_mc_stage(tp2_s1);
+            }
+            cudaSetDevice(m.primary_gpu);
+            if (new_n_acc)    cudaFree(new_n_acc);
+            if (new_base_pos) cudaFree(new_base_pos);
+            if (new_slot_ids) cudaFree(new_slot_ids);
+            if (alloc_local) {
+                if (new_is_vram && new_dev_or_mapped) cudaFree(new_dev_or_mapped);
+                else if (new_h_raw)                   cudaFreeHost(new_h_raw);
+            }
+        };
+
+        cudaSetDevice(m.primary_gpu);
+        if (alloc_local) {
+            const size_t elem_b = prefer_f32 ? sizeof(float) : sizeof(uint16_t);
+            const size_t stg_bytes = (size_t)kInkVisits * (size_t)want_bk * kInkSconvCh * elem_b;
+            bool got_vram = false;
+            if (m.all_sf4_vram || prefer_f32) {
+                size_t vf = 0, vt = 0;
+                const size_t guard = prefer_f32 ? (128ull << 20) : (60ull << 20);
+                if (ink_cuda_mem_info(&vf, &vt, m.primary_gpu) == cudaSuccess && vf > stg_bytes + guard) {
+                    if (cudaMalloc(&new_dev_or_mapped, stg_bytes) == cudaSuccess) {
+                        new_is_vram = true;
+                        got_vram = true;
+                    } else {
+                        (void)cudaGetLastError();
+                        new_dev_or_mapped = nullptr;
+                    }
                 }
             }
+            if (!got_vram) {
+                if (cudaHostAlloc(&new_h_raw, stg_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    new_h_raw = nullptr;
+                    abort_staged();
+                    return false;
+                }
+                if (cudaHostGetDevicePointer(&new_dev_or_mapped, new_h_raw, 0) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    new_dev_or_mapped = nullptr;
+                    abort_staged();
+                    return false;
+                }
+                new_is_vram = false;
+            }
         }
-        if (!got_vram) {
-            if (cudaHostAlloc(&h_mc_sconv_raw, stg_bytes, cudaHostAllocMapped) != cudaSuccess) {
-                (void)cudaGetLastError();
-                h_mc_sconv_raw = nullptr;
+        if (!d_mc_slot_ids && cudaMalloc(&new_slot_ids, (size_t)max_slots * sizeof(int32_t)) != cudaSuccess) { (void)cudaGetLastError(); abort_staged(); return false; }
+        if (!d_mc_base_pos && cudaMalloc(&new_base_pos, (size_t)max_slots * sizeof(int32_t)) != cudaSuccess) { (void)cudaGetLastError(); abort_staged(); return false; }
+        if (!d_mc_n_acc    && cudaMalloc(&new_n_acc,    (size_t)max_slots * sizeof(int32_t)) != cudaSuccess) { (void)cudaGetLastError(); abort_staged(); return false; }
+        if (tp2_eng.ready) {
+            const bool ok0 = tp2_eng.rk[0].stage_mc_stage(want_bk, tp2_s0);
+            const bool ok1 = ok0 && tp2_eng.rk[1].stage_mc_stage(want_bk, tp2_s1);
+            if (!ok0 || !ok1) {
+                abort_staged();
                 return false;
             }
-            void* dp = nullptr;
-            if (cudaHostGetDevicePointer(&dp, h_mc_sconv_raw, 0) != cudaSuccess) {
-                (void)cudaGetLastError();
-                cudaFreeHost(h_mc_sconv_raw);
-                h_mc_sconv_raw = nullptr;
-                return false;
-            }
-            d_mc_sconv_stage = static_cast<uint16_t*>(dp);
-            d_mc_sconv_is_vram = false;
         }
-        mc_stage_cap_k = want_bk;
-        if (!d_mc_slot_ids) d_mc_slot_ids = dalloc<int32_t>(max_slots);
-        if (!d_mc_base_pos) d_mc_base_pos = dalloc<int32_t>(max_slots);
-        if (!d_mc_n_acc)    d_mc_n_acc    = dalloc<int32_t>(max_slots);
+
+        // All allocations succeeded on every rank: commit atomically.
+        cudaSetDevice(m.primary_gpu);
+        if (alloc_local) {
+            if (d_mc_sconv_stage || d_mc_sconv_stage_f32) {
+                // Destroy any cached CUDA graphs capturing the old staging pointer BEFORE freeing it!
+                INK_CK(cudaStreamSynchronize(st));
+                drop_all_graphs();
+                if (d_mc_sconv_is_vram) {
+                    if (d_mc_sconv_stage_f32) cudaFree(d_mc_sconv_stage_f32);
+                    if (d_mc_sconv_stage)     cudaFree(d_mc_sconv_stage);
+                } else if (h_mc_sconv_raw) {
+                    cudaFreeHost(h_mc_sconv_raw);
+                }
+            }
+            d_mc_sconv_stage     = prefer_f32 ? nullptr : static_cast<uint16_t*>(new_dev_or_mapped);
+            d_mc_sconv_stage_f32 = prefer_f32 ? static_cast<float*>(new_dev_or_mapped) : nullptr;
+            h_mc_sconv_raw       = new_h_raw;
+            d_mc_sconv_is_vram   = new_is_vram;
+            mc_stage_cap_k       = want_bk;
+            ++mc_stage_gen;
+            if (new_is_vram) {
+                const size_t elem_b = prefer_f32 ? sizeof(float) : sizeof(uint16_t);
+                const size_t stg_bytes = (size_t)kInkVisits * (size_t)want_bk * kInkSconvCh * elem_b;
+                std::fprintf(stderr, "[InkMultiSlot] ShortConv %s stage in VRAM (BK<=%d, %.1f MiB)\n",
+                             prefer_f32 ? "FP32" : "BF16", want_bk, (double)stg_bytes / 1048576.0);
+            }
+        }
+        if (new_slot_ids) d_mc_slot_ids = new_slot_ids;
+        if (new_base_pos) d_mc_base_pos = new_base_pos;
+        if (new_n_acc)    d_mc_n_acc    = new_n_acc;
+        if (tp2_eng.ready) {
+            tp2_eng.rk[0].commit_mc_stage(want_bk, tp2_s0);
+            tp2_eng.rk[1].commit_mc_stage(want_bk, tp2_s1);
+            INK_CK(cudaSetDevice(m.primary_gpu));
+        }
         return true;
     }
 
@@ -7498,6 +8524,11 @@ struct InkCudaRunner : InkControlState {
         const int32_t* base_pos,  // [B]
         int B, int K, bool want_taps) {
         const int M = B * K;
+        if (B <= 0 || K <= 0 || M > max_batch || M > mc_stage_cap_k) {
+            std::fprintf(stderr, "[InkMultiSlot] Fatal bounds violation: B=%d K=%d M=%d > max_batch=%d / mc_cap=%d\n",
+                         B, K, M, max_batch, mc_stage_cap_k);
+            std::abort();
+        }
         mc_cur_B = B;
         mc_cur_K = K;
         int mp = 0;
@@ -7546,6 +8577,46 @@ struct InkCudaRunner : InkControlState {
                     cur_max_pos + 1, true);
             }
         }
+        if (use_cuda_graph && !swa_in_host && !m.ls_active && !mc_kv_pf_active && !m.ep2_active &&
+            d_mc_sconv_stage_f32 != nullptr && B <= 16 && K <= 8 && m.n_host_experts == 0 &&
+            !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+            const uint64_t mc_stage_id =
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_mc_sconv_stage_f32)) ^
+                (mc_stage_gen * 0x9E3779B97F4A7C15ULL);
+            GraphKey key{B * 16 + K, 31, want_taps ? 1 : 0, (int)kv_dtype, control.digest, mc_stage_id};
+            cudaGraphExec_t exec = nullptr;
+            for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
+            if (!exec) {
+                cudaGraph_t gr = nullptr;
+                cudaError_t ge = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                if (ge == cudaSuccess) {
+                    emit_48_visits(M, 3, 0, 0, want_taps);
+                    ge = cudaStreamEndCapture(st, &gr);
+                    if (ge == cudaSuccess && gr) {
+                        ge = pdl::instantiate(&exec, gr, "decode");
+                        cudaGraphDestroy(gr);
+                        gr = nullptr;
+                    }
+                }
+                if (ge != cudaSuccess || !exec) {
+                    cudaGetLastError();
+                    if (gr) cudaGraphDestroy(gr);
+                    (void)cudaGetLastError();
+                    emit_48_visits(M, 3, 0, 0, want_taps);
+                    return;
+                }
+                graph_cache.push_back({key, exec});
+            }
+            cudaError_t le = cudaGraphLaunch(exec, st);
+            if (le != cudaSuccess) {
+                cudaGetLastError();
+                for (auto& e : graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+                graph_cache.clear();
+                use_cuda_graph = false;
+                emit_48_visits(M, 3, 0, 0, want_taps);
+            }
+            return;
+        }
         emit_48_visits(M, 3, 0, 0, want_taps);
         mc_kv_pf_active = false;
         if (prof_enabled) {
@@ -7565,7 +8636,20 @@ struct InkCudaRunner : InkControlState {
         std::memcpy(h_na, n_acc_arr, (size_t)B * 4);
         INK_CK(cudaMemcpyAsync(d_mc_n_acc, h_na, (size_t)B * 4, cudaMemcpyHostToDevice, st));
         k_ink_commit_sconv_multichain<<<dim3(kInkVisits, 4, B), 256, 0, st>>>(
-            d_sconv_pool_arr, d_mc_sconv_stage, d_mc_slot_ids, d_mc_n_acc, B, K, max_slots);
+            d_sconv_pool_arr, d_mc_sconv_stage, d_mc_slot_ids, d_mc_n_acc, B, K, max_slots, d_mc_sconv_stage_f32);
+        if (tp2_eng.ready) {
+            tp2::Tp2RankState& rk0 = tp2_eng.rk[0];
+            tp2::Tp2RankState& rk1 = tp2_eng.rk[1];
+            tp2::k_tp2_commit_sconv_multichain<<<dim3(kInkVisits, 2, B), 256, 0, st>>>(
+                rk0.d_hk_pool_arr, rk0.d_hv_pool_arr, rk0.d_mc_stage_f32, d_mc_slot_ids, d_mc_n_acc, B, K);
+            INK_CK(cudaSetDevice(m.peer_gpu));
+            INK_CK(cudaMemcpyAsync(rk1.d_mc_n_acc, h_na, (size_t)B * 4, cudaMemcpyHostToDevice, peer_st));
+            tp2::k_tp2_commit_sconv_multichain<<<dim3(kInkVisits, 2, B), 256, 0, peer_st>>>(
+                rk1.d_hk_pool_arr, rk1.d_hv_pool_arr, rk1.d_mc_stage_f32, rk1.d_mc_slot_ids, rk1.d_mc_n_acc, B, K);
+            INK_CK(cudaEventRecord(ev_peer_done, peer_st));
+            INK_CK(cudaSetDevice(m.primary_gpu));
+            INK_CK(cudaStreamWaitEvent(st, ev_peer_done, 0));
+        }
     }
 
     // ---- Launch Full 48-Visit Forward (with Safe CUDA Graph Capture -> Eager Fallback, NEVER exit(3)!) ----
@@ -7870,7 +8954,7 @@ struct InkCudaRunner : InkControlState {
         INK_CK(cudaMemcpyAsync(d_slots, slot_buf + B, (size_t)B * 4, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_pos, slot_buf + 2 * B, (size_t)B * 4, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !swa_in_host && !m.ls_active && B <= 64 && (m.n_host_experts == 0 || (B == 1 && !m.hybrid.needs_eager())) && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+        if (use_cuda_graph && !swa_in_host && !m.ls_active && B <= 64 && (m.n_host_experts == 0 || (B == 1 && max_slots == 1 && !m.hybrid.needs_eager())) && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             GraphKey key{B, 10, want_taps ? 1 : 0, (int)kv_dtype, control.digest};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
@@ -8173,7 +9257,19 @@ struct InkCudaRunner : InkControlState {
     // Opt-in Batched Exact Screened Argmax for M up to max_batch (e.g. C64 x 8 = 512 rows, ZERO 400 MiB d_logits!)
     void head_argmax_exact_batch(int M, int32_t* h_out_ids) {
         const auto& ui = m.tinfo("model.llm.unembed.weight");
-        if (ui.fmt == kFmtQ8_0P && ink_q8p_argmax(st, m.d_trunk + ui.off, (int)ui.rows(), m.man.c.vocab_unpadded, kInkHidden, d_h_norm, M, d_ctrl_cat, d_argmax, h_out_ids)) return;
+        if (ui.fmt == kFmtQ8_0P) {
+            if ((M == 1 || ink_q8p_scalar()) &&
+                ink_q8p_argmax(st, m.d_trunk + ui.off, (int)ui.rows(), m.man.c.vocab_unpadded, kInkHidden, d_h_norm, M, d_ctrl_cat, d_argmax, h_out_ids)) return;
+            // For M >= 2 on planar dense Q8_0P, match plain batched head_logits_from (k_q8p_mma_tile<8> in <=16-row chunks) bit-for-bit!
+            for (int m0 = 0; m0 < M; m0 += 16) {
+                const int mc = std::min(16, M - m0);
+                head_logits_from(d_h_norm + (size_t)m0 * kInkHidden, mc, /*exact_head=*/true, /*batch_invar=*/true);
+                k_ink_argmax_rows<<<mc, 1024, 0, st>>>(d_logits, m.man.c.vocab_unpadded, d_argmax + m0);
+            }
+            INK_CK(cudaMemcpyAsync(h_out_ids, d_argmax, (size_t)M * 4, cudaMemcpyDeviceToHost, st));
+            INK_CK(cudaStreamSynchronize(st));
+            return;
+        }
         if (ui.fmt == FMT_Q8ROW && head_argmax_q8row_tc(M, h_out_ids)) return;
         if (m.unembed_screen.ready && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K) && M <= max_batch) {
             const int V = m.man.c.vocab_unpadded;
@@ -8249,11 +9345,11 @@ struct InkCudaRunner : InkControlState {
         return true;
     }
 
-    void head_logits_from(const float* d_h_src, int n_want) {
+    void head_logits_from(const float* d_h_src, int n_want, bool exact_head = false, bool batch_invar = false) {
         ensure_logits(n_want);
         const int V = m.man.c.vocab_unpadded;
         const auto& ui = m.tinfo("model.llm.unembed.weight");
-        if (ui.fmt == kFmtQ8_0P && n_want == 1) { ink_q8p_unembed_m1(st, m.d_trunk + ui.off, (int)ui.rows(), V, kInkHidden, d_h_src, d_logits, m.man.c.logit_softcap); return; }
+        if (ui.fmt == kFmtQ8_0P && n_want == 1 && !batch_invar) { ink_q8p_unembed_m1(st, m.d_trunk + ui.off, (int)ui.rows(), V, kInkHidden, d_h_src, d_logits, m.man.c.logit_softcap); return; }
         if (ui.fmt == FMT_Q8ROW && m.unembed_screen.ready) {
             int8_t* x_i8 = reinterpret_cast<int8_t*>(d_x_bf16);
             float*  x_sc = d_ctrl_gain;
@@ -8262,7 +9358,10 @@ struct InkCudaRunner : InkControlState {
             k_ink_q8row_unembed_dp4a<<<grid, 256, 0, st>>>(
                 m.unembed_screen.q8, m.unembed_screen.sc, x_i8, x_sc, d_logits, n_want, V, kInkHidden);
         } else {
-            linear("model.llm.unembed.weight", d_h_src, d_logits, n_want, V);
+            const bool prev_bi = batch_invar_step;
+            batch_invar_step = batch_invar;
+            linear("model.llm.unembed.weight", d_h_src, d_logits, n_want, V, false, exact_head);
+            batch_invar_step = prev_bi;
         }
         const size_t n = (size_t)n_want * V;
         k_ink_softcap<<<(n + 255) / 256, 256, 0, st>>>(d_logits, n, m.man.c.logit_softcap);
@@ -8291,16 +9390,22 @@ struct InkCudaRunner : InkControlState {
         }
         fp8_sm.free_all();
         fp8_eng.free_all();
+        fast_pf_cache.free_all();
         elastic_kv.free_all();
         opt5060_pf.free_all();
         opt5060_macro.free_all();
         c64_kv_pf.free_all();
         for (auto& e : prefix_core_graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         prefix_core_graph_cache.clear();
-        if (d_mc_sconv_stage) {
-            if (d_mc_sconv_is_vram) cudaFree(d_mc_sconv_stage);
-            else if (h_mc_sconv_raw) cudaFreeHost(h_mc_sconv_raw);
-            h_mc_sconv_raw = nullptr; d_mc_sconv_stage = nullptr; d_mc_sconv_is_vram = false; mc_stage_cap_k = 0;
+        if (d_mc_sconv_stage || d_mc_sconv_stage_f32) {
+            if (d_mc_sconv_is_vram) {
+                if (d_mc_sconv_stage_f32) cudaFree(d_mc_sconv_stage_f32);
+                if (d_mc_sconv_stage)     cudaFree(d_mc_sconv_stage);
+            } else if (h_mc_sconv_raw) {
+                cudaFreeHost(h_mc_sconv_raw);
+            }
+            h_mc_sconv_raw = nullptr; d_mc_sconv_stage = nullptr; d_mc_sconv_stage_f32 = nullptr;
+            d_mc_sconv_is_vram = false; mc_stage_cap_k = 0;
         }
         if (d_mc_slot_ids)  { cudaFree(d_mc_slot_ids);  d_mc_slot_ids = nullptr; }
         if (d_mc_base_pos)  { cudaFree(d_mc_base_pos);  d_mc_base_pos = nullptr; }
@@ -8339,6 +9444,7 @@ struct InkCudaRunner : InkControlState {
             if (h_ls_bounce) { cudaFreeHost(h_ls_bounce); h_ls_bounce = nullptr; }
             if (h_ls_meta_bounce) { cudaFreeHost(h_ls_meta_bounce); h_ls_meta_bounce = nullptr; }
         }
+        tp2_eng.free_all();
         if (m.ep2_active && m.peer_gpu >= 0) {
             cudaSetDevice(m.peer_gpu);
             peer_ws.free_all();

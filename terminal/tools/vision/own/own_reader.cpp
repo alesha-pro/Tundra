@@ -1,5 +1,9 @@
 // tools/vision/own/own_reader.cpp - see own_reader.h
+// On-demand loading inspired by QEngine f5d940ad (Copyright (c) 2026 Krzysztof Jagus, MIT, notices/QENGINE-BPX03-MIT.txt).
 #include "own_reader.h"
+#ifdef STRATA_VIT_CUDA
+#include <cuda_runtime_api.h>
+#endif
 
 #include "cpu_caps.h"
 #include "vit_cpu.h"
@@ -58,11 +62,20 @@ int own_reader_run(const OwnReaderOptions& o) {
     if (!gg.open(o.mmproj, err) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err))
         return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
     int threads = o.threads;
+    if (o.on_demand) {
+#ifdef STRATA_VIT_CUDA
+        if (!o.gpu || geo.head_dim > kVitGpuMaxHeadDim) return fail("unsupported on-demand GPU tower", 3);
+        if (!gg.pin(err)) return fail(err, 1);
+        std::fprintf(stderr, "vision: %llu bytes pinned in host RAM\n", (unsigned long long)gg.file_size());
+#else
+        return fail("on-demand vision requires CUDA", 3);
+#endif
+    }
     std::unique_ptr<VitRef> cpu;
     std::unique_ptr<VitCpu> fast;
 #ifdef STRATA_VIT_GPU
     std::unique_ptr<VitGpu> gpu;
-    if (o.gpu) {
+    if (o.gpu && !o.on_demand) {
         std::string why;
         if (geo.head_dim > kVitGpuMaxHeadDim)
             return fail("this picture reader file has attention heads of size " + std::to_string(geo.head_dim) + "; the GPU picture reader handles up to " +
@@ -91,8 +104,19 @@ int own_reader_run(const OwnReaderOptions& o) {
         if (threads <= 0) threads = (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     }
     std::fprintf(stderr, "strata-vision: own tower (%s, %d layers, width %d) loaded in %.1f s, %s\n", geo.projector.c_str(), geo.layers, geo.width,
-                 std::chrono::duration<double>(clock::now() - load_t0).count(), o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str());
+                 std::chrono::duration<double>(clock::now() - load_t0).count(), o.on_demand ? "on demand" : o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str());
     auto encode = [&](const PreparedImage& prep, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
+#ifdef STRATA_VIT_CUDA
+        if (o.on_demand) {
+            // The standalone reader owns this context, not the text engine.
+            // Destroy the tower before releasing even the CUDA context.
+            struct Release { ~Release() { cudaDeviceReset(); } } release;
+            VitGpu tower;
+            const int patches = (prep.w / geo.align()) * (prep.h / geo.align()) * 4;
+            return VitGpu::available(e) && tower.load(gg, geo, 0, patches, e)
+                && tower.encode(prep, rows, nx, ny, e);
+        }
+#endif
 #ifdef STRATA_VIT_GPU
         if (gpu) return gpu->encode(prep, rows, nx, ny, e);
 #endif

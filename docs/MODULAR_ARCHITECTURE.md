@@ -50,6 +50,36 @@ that supports them. `ModelCapabilities` says what a family supports, and
 `ExecutionConfig::max_context`, where 0 is the model's own default, and
 `serve` writes it into the engine's arguments under the flag that engine reads.
 
+### Agent mode
+
+Three more flags are for the API server alone. They are off by default, and no
+engine gets them. The code is `terminal/serve/agent_template.py`.
+
+- `--agent-template on` adds short working rules to the system message. They
+  name the tools that are there, and forbid made-up output of the ones that
+  are not.
+- `--clock-inject on` gives the model the UTC time and the step number of an
+  agent loop. It comes on with `--agent-template`; `--clock-inject off` keeps
+  it out.
+- `--reasoning-effort LEVEL` sets the thinking level of requests that name
+  none. `chat` and `brainstorm` are modes of `--agent-template`.
+
+A request can set `agent_template`, `clock_inject` and `reasoning_effort` too.
+
+The clock is never in the system message. With thinking on, it is the start of
+the reasoning, and the client gets it in `reasoning_content`, together with
+the first token. Send that field back and the next prompt starts with the same
+bytes, so the prompt cache still matches. Without thinking, the clock ends the last user or tool message, and
+only that message is read again.
+
+## Native weights and adapters
+
+A read-only Qwen4 probe validates the FROST profile and stores the codebooks with the GGUF file. The active model binds its tables before execution. Capability checks can therefore run without a CUDA device. A Hy4.1 direct launch bypasses Qwen4 split discovery. The [format guide](FROST.md) lists the block layouts.
+
+The native layer binds GGUF LoRA adapters to compatible dense and expert tensors. The HTTP layer resolves each requested scale against the loaded adapter order and defaults. It checks the worker signature again when routing to a replica. See [serving options](SERVING.md).
+
+Independent Linux processes respect the current CPU affinity mask. Automatic placement separates service threads when the allowed CPUs span the host. This is independent of how a runner divides attention, experts or whole layers across devices.
+
 ## ParallelismEngine
 
 One object runs a model on one, two or four cards.

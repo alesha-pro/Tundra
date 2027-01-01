@@ -1,4 +1,4 @@
-# Building Tundra v0.2.1
+# Building Tundra v0.3.1
 
 [Overview](../../README.md) · [Hardware](HARDWARE.md) · [Benchmarks](BENCHMARKS.md)
 
@@ -122,7 +122,7 @@ Use an unused output directory.
 python -m pip install -r terminal/requirements-dev.txt
 python -m pytest -q tools/ampere_gate downstream
 cmake --build engine/build/ampere-first --target SpillGate
-python downstream/ci/package.py engine/build/ampere-first --version 0.2.1 --arch 86 --out dist
+python downstream/ci/package.py engine/build/ampere-first --version 0.3.1 --arch 86 --out dist
 ```
 
 The Windows ZIP includes the CUDA 12 runtime, cuBLAS, cuBLASLt and Microsoft
@@ -154,7 +154,35 @@ The setup command writes a JSON profile with absolute paths. Run it again if you
 Use a fresh model directory for each quant. Add `--plan` to a serve command to see the launch without loading weights.
 Run one server at a time. Stop it with Ctrl+C before changing modes.
 
+### Let the setup wizard choose
+
+Not sure which model fits your card? One command looks at your GPUs, RAM and drive, offers the setups that fit,
+downloads the weights together with the image file, writes the profile and starts the server.
+
+```sh
+./start.sh                  # Linux
+```
+
+```bat
+powershell -ExecutionPolicy Bypass -File .\start.ps1
+```
+
+Press Enter at any question to take the recommended answer, or type `c` to pick the model, quant, KV format, context and cards yourself.
+Both scripts pass their options to `configs/wizard.py`, which you can also run directly with Python 3.10 or newer.
+
+- `--plan` shows your hardware and every offer and changes nothing. `--json` prints the same for a script.
+- `--yes` takes the recommended offer without questions. `--dry-run` prints each step and runs nothing.
+- `--model qwen4` keeps one model (`qwen4`, `glimmer`, `flash`, `hy41`, `inkling`, `nano` or `dsv41`). `--option ID` names one setup from the `--plan` list.
+- `--kv-type`, `--context` and `--gpus 0,1` change the KV format, the window and the cards. `--no-serve` stops after the profile is written.
+- `--mock-hardware FILE.json` plans for another computer. Examples are in `downstream/ci/wizard/hardware/` of the source tree.
+
+Speeds are quoted from the [benchmarks](BENCHMARKS.md) and the model guides only when that exact setup was measured on that kind of card.
+Everything else is marked `estimated / not measured`. Run the install steps first: the wizard uses their `.venv` folder and its `hf` downloader.
+The scripts are in the source tree and in packages built from it.
+
 ### Qwen4 and Flash-Next
+
+For [FROST](../../docs/FROST.md) on a 24 GB card, start in the extracted `q4_lite` package with `python configs/prepare.py qwen4 --quick-start`. It downloads FROST3.5, uses DFlash-2 and runs the image encoder on the CPU. Add `--frost frost3` or `--frost frost4` to change weights. For a pre-downloaded folder, omit `--quick-start` and run `bin/tundra serve --config qwen4.json` separately. The local pack indexes the existing shard instead of copying the expert weights.
 
 For [Qwen4 GSQ-RCO](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF), setup splits the 40-layer trunk and builds the native pack and tokenizer.
 Keep the original GGUF, n-gram table, projector, expert profile and DFlash-2 pack together.
@@ -195,9 +223,9 @@ on Windows, run these commands from the repository root in a Visual Studio devel
 after installing the Windows build dependencies. Extract the resulting ZIP in a new folder.
 
 ```sh
-cmake -S engine --preset ampere-first -B engine/build/flash_next -DSTRATA_GEOMETRY=flash_next -DSTRATA_NANO_SM86=ON
+cmake -S engine --preset ampere-first -B engine/build/flash_next -DSTRATA_GEOMETRY=flash_next -DAMPERE_LOOPED_FLASH_NEXT=ON -DSTRATA_GLIMMER_SM86=ON -DSTRATA_NANO_SM86=ON
 cmake --build engine/build/flash_next -j 4
-python downstream/ci/package.py engine/build/flash_next --version 0.2.1 --arch 86 --out dist-flash
+python downstream/ci/package.py engine/build/flash_next --version 0.3.1 --arch 86 --out dist-flash
 ```
 
 For [Looped Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next), first prepare the full IQ3_S profile from the README.
@@ -319,6 +347,10 @@ same arguments. Wait for the server to be ready, then open
 Stop the foreground server with Ctrl+C. Check old configs first with
 `python downstream/compat/check_hf_configs.py run.json`.
 
+## Serving more than one client
+
+Set `--host` and `--port` when preparing a profile or override them when serving. Use `--gpus auto` to choose a supported number of visible cards or `--gpu 1,3` for explicit placement. Each runner has different device limits. See [serving, adapters and Docker](../../docs/SERVING.md) before combining workers, pinned cache archives or adapters.
+
 ## Optional settings
 
 The branded `TUNDRA_*` variables map to the engine's `STRATA_*`
@@ -354,7 +386,7 @@ a local tag or a file-only remote. Port a change by hand, then run
 
 ## HTTP clients
 
-Check `/health` for service `tundra` and version `0.2.1`. Read
+Check `/health` for service `tundra` and version `0.3.1`. Read
 `product_version` in `/props` for the release and `engine_build` for engine
 compatibility. New keys start with `sk-tundra-`. Existing configured keys
 still work. Send `"tundra_mcp": true` to opt in to server tools on chat

@@ -11,6 +11,13 @@ import tempfile
 from pathlib import Path
 
 BASE = "5a390ff9c9b4091b4dfa290328e0588fcdf18537"
+# External PR squash messages retained in the published history.
+INHERITED_SQUASH_COMMITS = {
+    b"2206c098a56b9dcdb47e3d959292c01490e6fdc2",  # PR #88
+    b"8537e2a2f7f0508a6e3c1de2a4dad437e3f613ce",  # PR #87
+    b"fab18aa638c57b4daef664b8fe01c145103aa6b6",  # PR #83
+    b"f6361360f4c7030bbbcdf8e28dd3c5bee02879b5",  # PR #92
+}
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / "downstream/gates/upstream-0243-license-baseline.json"
 BASELINE_SHA256 = "a53ff26c9f4504978dd0d4ed61a137ee2fc9e4dce86bc6373ffafdafd1d7f346"
@@ -57,7 +64,7 @@ def commit_markers():
     # Inspect every branch merged since the upstream release.
     records = git("log", "-z", "--format=%H%x00%an %ae %cn %ce %B", BASE+"..HEAD").split(b"\0")
     for sha, body in zip(records[:-1:2], records[1::2], strict=True):
-        if TRACES.search(body.decode("utf8", "replace")):
+        if sha not in INHERITED_SQUASH_COMMITS and TRACES.search(body.decode("utf8", "replace")):
             yield sha.decode("ascii")
 
 

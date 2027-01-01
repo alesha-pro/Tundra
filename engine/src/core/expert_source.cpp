@@ -1,5 +1,8 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 #include "strata/core/reference_placement.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
@@ -5986,6 +5989,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+#ifdef TUNDRA_WITH_LORA
+    const bool routed_adapter = tundra::gpu_plugins::global_lora_bank().has_moe_exps((int)d.layers);
+    if (routed_adapter && (!d.plan || d.plan->device_hits_only || n > d.plan->cap || n > kMaxWindowEntries ||
+                           d.peer || d.remote_count || !d.reference_hits.empty())) {
+        d.failed = true;
+        d.fail = "routed LoRA requires the local grouped expert plan";
+        d.fail_layer = d.layers;
+        return;
+    }
+#else
+    constexpr bool routed_adapter = false;
+#endif
     const bool reference = !d.reference_hits.empty();
     if (reference && (!d.plan || n > d.plan->cap || d.plan->device_hits_only || d.plan->host_zeroes_hits ||
                       d.plan->staging_cap <= 0 || d.plan->staging_cap > 64 || !d.host_res ||
@@ -6021,7 +6036,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // STRATA_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
         // only at rank >= R (the smallest weights of the top-10) is neither copied nor computed; its contribution is
         // zero, without renormalisation (the others keep the weight the router gave them).  Less PCIe and CPU work.
-        const int tail_rank = tail_skip_rank();
+        const int tail_rank = routed_adapter ? 0 : tail_skip_rank();
         bool skip_d[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
         // (not taken from #6023: the tail skip with a peer card - it changes the bits of a --peer-device run that sets
@@ -6160,9 +6175,42 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++miss_rank;
                 }
             }
+#ifdef TUNDRA_WITH_LORA
+            // If the staging ring is full, read the remaining pinned blobs
+            // directly. A CPU-only product would miss both adapter additions.
+            if (routed_adapter && kd == -1) {
+                const auto* alias = e >= 0 && e < d.n_expert ? d.src->device_alias(d.layers, e) : nullptr;
+                if (!alias) {
+                    d.failed = true;
+                    d.fail = "routed LoRA requires mapped RAM for nonresident experts";
+                    d.fail_layer = d.layers;
+                    return;
+                }
+                ptr = reinterpret_cast<unsigned long long>(alias);
+                kd = 0;
+            }
+#endif
+            // A wide window can exceed the staging ring even at a 100% GPU
+            // split. Keep overflow on the same FROST kernel as a one-row
+            // window. The first group list takes arbitrary device pointers,
+            // including mapped RAM. Count these entries as PCIe, not hits.
+            bool mapped = false;
+#if defined(STRATA_Q4_OPT) && defined(STRATA_RTX30_CUDA)
+            if (kd == -1 && !reference && !P.device_hits_only && !d.peer && !d.remote_count &&
+                pcie_ok && d.pcie_num == 256 && m == nmiss && fetches >= P.staging_cap &&
+                native && tundra::frost::known(lay.fmt[(size_t) d.layers].gu_type) &&
+                e >= 0 && e < d.n_expert && d.src->pcie_pinned(d.layers, e)) {
+                if (const auto* alias = d.src->device_alias(d.layers, e)) {
+                    ptr = reinterpret_cast<unsigned long long>(alias);
+                    mapped = true;
+                    kd = 1;
+                    ++d.pcie_experts;
+                }
+            }
+#endif
             for (int64_t i = i0; i < n; ++i)
                 if (first_of[i] == i0) kind[i] = kd;
-            if (kd != 0 || P.device_hits_only) continue;   // the VRAM groups first; skipped when planned on-device
+            if ((kd != 0 && !mapped) || P.device_hits_only) continue;
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
             for (int64_t i = i0; i < n; ++i)

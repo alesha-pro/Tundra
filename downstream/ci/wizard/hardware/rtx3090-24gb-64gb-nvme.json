@@ -1,0 +1,37 @@
+{
+ "os": {
+  "name": "Linux",
+  "detail": "Ubuntu 24.04.1 LTS"
+ },
+ "gpus": [
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "total_mib": 24576,
+   "used_mib": 812,
+   "display": true,
+   "compute_cap": "8.6"
+  }
+ ],
+ "driver": "610.43.02",
+ "cuda_driver": "13.3",
+ "ram": {
+  "total_gib": 62.7,
+  "available_gib": 55.1
+ },
+ "cpu": {
+  "name": "AMD Ryzen 9 5950X 16-Core Processor",
+  "threads": 32,
+  "isa": [
+   "AVX2"
+  ]
+ },
+ "disk": {
+  "type": "nvme",
+  "free_gib": 612.0,
+  "path": "models"
+ },
+ "cuda_runtime": {
+  "cudart": true,
+  "cublas": true
+ }
+}

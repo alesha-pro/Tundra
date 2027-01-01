@@ -1,6 +1,6 @@
 #pragma once
 // engine/src/glimmer/glimmer_tiled_sm86.cuh
-// Clean-room MIT Lossless In-Place 16-Row MMA-Tiled Q4_K (144 B/256) & Q6_K (210 B/256)
+// Clean-room MIT Lossless In-Place 16-Row MMA-Tiled Q4_K/Q5_K/Q6_K/Q3_K/Q2_K/IQ4_XS
 // Direct-__ldg Tensor Core & DP4A Kernels for NVIDIA Ampere (sm_86).
 //
 // MIT License
@@ -42,15 +42,17 @@ enum TiledKind : int {
     kQ2K   = 4, // in-place d_ptr (1344 B / 16x256, 0 B overhead)
     kIQ4XS = 5, // in-place d_ptr (2176 B / 16x256, 0 B overhead)
     kR4    = 6, // evictable d_repack shadow (2240 B / 16x256, 2.8% smaller than row-major R4)
+    kQ5K   = 7, // in-place d_ptr (2816 B / 16x256, 0 B overhead)
 };
 
 inline bool is_inplace_tiled(int kind) noexcept {
-    return kind >= kQ4K && kind <= kIQ4XS;
+    return (kind >= kQ4K && kind <= kIQ4XS) || kind == kQ5K;
 }
 
 inline int tiled_kind_for_qtype(int qtype) noexcept {
     switch (qtype) {
     case 12: return kQ4K;
+    case 13: return kQ5K;
     case 14: return kQ6K;
     case 11: return kQ3K;
     case 10: return kQ2K;
@@ -97,6 +99,13 @@ struct alignas(16) Q4KTiledChunk {
 };
 static_assert(sizeof(Q4KTiledChunk) == 2304, "Q4KTiledChunk must equal 16 * 144 B (0 B overhead)");
 
+struct alignas(16) Q5KTiledChunk {
+    uint4 meta[16];     //  256 B: exact row 0..15 GGUF Q5_K 16B headers (dm + 12B scales)
+    uint4 qh[32];       //  512 B: lane=g*4+tig -> {r0_lo, r0_hi, r1_lo, r1_hi} from blk+16
+    uint4 qs[4][32];    // 2048 B: pair j=0..3, lane=g*4+tig -> {r0_lo, r0_hi, r1_lo, r1_hi} from blk+48
+};
+static_assert(sizeof(Q5KTiledChunk) == 2816, "Q5KTiledChunk must be 2816 B == 16 * 176 B (88 x 32B sectors, 0 B overhead)");
+
 struct alignas(16) Q6KTiledChunk {
     uint16_t d_f16[16];     //   32 B
     int8_t   sc[16][16];    //  256 B (subblock16-major: sc[s16][row])
@@ -108,6 +117,7 @@ static_assert(sizeof(Q6KTiledChunk) == 3360, "Q6KTiledChunk must equal 16 * 210 
 inline size_t tiled_chunk_bytes(int kind) noexcept {
     switch (kind) {
     case kQ4K:   return sizeof(Q4KTiledChunk);
+    case kQ5K:   return sizeof(Q5KTiledChunk);
     case kQ6K:   return sizeof(Q6KTiledChunk);
     case kQ3K:   return sizeof(Q3KTiledChunk);
     case kQ2K:   return sizeof(Q2KTiledChunk);
@@ -1506,6 +1516,53 @@ __global__ void __launch_bounds__(32) k_repack_iq4xs_to_tiled(
     }
 }
 
+__global__ void __launch_bounds__(32) k_repack_q5k_to_tiled(
+    const uint8_t* __restrict__ src, Q5KTiledChunk* __restrict__ dst,
+    int n_in, int n_out) {
+    const int chunks = n_in >> 8;
+    const int n_tiles = (n_out + 15) >> 4;
+    const size_t rbytes = static_cast<size_t>(chunks) * 176u;
+    const int tile = static_cast<int>(blockIdx.x);
+    const int chunk = static_cast<int>(blockIdx.y);
+    if (tile >= n_tiles || chunk >= chunks) return;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int g = lane >> 2, tig = lane & 3;
+    const int r0 = tile * 16 + g, r1 = r0 + 8;
+
+    Q5KTiledChunk& out = dst[static_cast<size_t>(tile) * chunks + chunk];
+    if (lane < 16) {
+        const int r = tile * 16 + lane;
+        if (r < n_out) {
+            uint4 m;
+            memcpy(&m, src + static_cast<size_t>(r) * rbytes + static_cast<size_t>(chunk) * 176u, 16);
+            out.meta[lane] = m;
+        } else {
+            out.meta[lane] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    const uint8_t* p0 = (r0 < n_out)
+        ? (src + static_cast<size_t>(r0) * rbytes + static_cast<size_t>(chunk) * 176u)
+        : nullptr;
+    const uint8_t* p1 = (r1 < n_out)
+        ? (src + static_cast<size_t>(r1) * rbytes + static_cast<size_t>(chunk) * 176u)
+        : nullptr;
+    uint4 qhv;
+    qhv.x = p0 ? rd_u32_unaligned(p0 + 16u + tig * 4) : 0u;
+    qhv.y = p0 ? rd_u32_unaligned(p0 + 16u + 16u + tig * 4) : 0u;
+    qhv.z = p1 ? rd_u32_unaligned(p1 + 16u + tig * 4) : 0u;
+    qhv.w = p1 ? rd_u32_unaligned(p1 + 16u + 16u + tig * 4) : 0u;
+    out.qh[lane] = qhv;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint4 v;
+        v.x = p0 ? rd_u32_unaligned(p0 + 48u + 32 * j + tig * 4) : 0u;
+        v.y = p0 ? rd_u32_unaligned(p0 + 48u + 32 * j + 16u + tig * 4) : 0u;
+        v.z = p1 ? rd_u32_unaligned(p1 + 48u + 32 * j + tig * 4) : 0u;
+        v.w = p1 ? rd_u32_unaligned(p1 + 48u + 32 * j + 16u + tig * 4) : 0u;
+        out.qs[j][lane] = v;
+    }
+}
+
 __global__ void __launch_bounds__(32) k_repack_r4_to_r4tiled(
     const r4::RepackR4Block* __restrict__ src, R4TiledChunk* __restrict__ dst,
     int n_in, int n_out) {
@@ -1845,6 +1902,87 @@ __device__ __forceinline__ void q2k_tiled_chunk_mma(
 #endif
 }
 
+template <int NTILES>
+__device__ __forceinline__ void q5k_tiled_chunk_mma(
+    const Q5KTiledChunk& wc,
+    const int8_t  (&sxq)[NTILES * 8][272],
+    const __half  (&sdx)[8][NTILES * 8],
+    const int16_t (&sxs16)[16][NTILES * 8],
+    float (&acc)[NTILES][4], int lane, int g, int tig) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint4 m0v = __ldg(&wc.meta[g]);
+    const uint4 m1v = __ldg(&wc.meta[g + 8]);
+    const half2 dm0 = *reinterpret_cast<const half2*>(&m0v.x);
+    const half2 dm1 = *reinterpret_cast<const half2*>(&m1v.x);
+    const float d0 = __low2float(dm0), dm0_f = __high2float(dm0);
+    const float d1 = __low2float(dm1), dm1_f = __high2float(dm1);
+    const uint4 qh = __ldg(&wc.qh[lane]);
+    uint4 q_cur = __ldg(&wc.qs[0][lane]);
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint4 q_nxt;
+        if (j < 3) q_nxt = __ldg(&wc.qs[j + 1][lane]);
+        float s0_lo, mn0_lo, s0_hi, mn0_hi, s1_lo, mn1_lo, s1_hi, mn1_hi;
+        decode_k4_pair(m0v.y, m0v.z, m0v.w, j, s0_lo, mn0_lo, s0_hi, mn0_hi);
+        decode_k4_pair(m1v.y, m1v.z, m1v.w, j, s1_lo, mn1_lo, s1_hi, mn1_hi);
+        {
+            const int b = 2 * j;
+            const float ds0 = d0 * s0_lo, ms0 = -dm0_f * mn0_lo;
+            const float ds1 = d1 * s1_lo, ms1 = -dm1_f * mn1_lo;
+            const uint32_t a0 = (q_cur.x & 0x0F0F0F0Fu) | (((qh.x >> b) & 0x01010101u) << 4);
+            const uint32_t a2 = (q_cur.y & 0x0F0F0F0Fu) | (((qh.y >> b) & 0x01010101u) << 4);
+            const uint32_t a1 = (q_cur.z & 0x0F0F0F0Fu) | (((qh.z >> b) & 0x01010101u) << 4);
+            const uint32_t a3 = (q_cur.w & 0x0F0F0F0Fu) | (((qh.w >> b) & 0x01010101u) << 4);
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g, t0 = nt * 8 + 2 * tig;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sxq[tg][b * 32 + tig * 4]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sxq[tg][b * 32 + 16 + tig * 4]);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                const half2 hdx = *reinterpret_cast<const half2*>(&sdx[b][t0]);
+                const float dx0 = __low2float(hdx), dx1 = __high2float(hdx);
+                const float xs0 = dx0 * static_cast<float>(static_cast<int32_t>(sxs16[2 * b + 0][t0])     + static_cast<int32_t>(sxs16[2 * b + 1][t0]));
+                const float xs1 = dx1 * static_cast<float>(static_cast<int32_t>(sxs16[2 * b + 0][t0 + 1]) + static_cast<int32_t>(sxs16[2 * b + 1][t0 + 1]));
+                acc[nt][0] = fmaf(ds0 * dx0, tc16_i32_to_f32(d[0]), fmaf(ms0, xs0, acc[nt][0]));
+                acc[nt][1] = fmaf(ds0 * dx1, tc16_i32_to_f32(d[1]), fmaf(ms0, xs1, acc[nt][1]));
+                acc[nt][2] = fmaf(ds1 * dx0, tc16_i32_to_f32(d[2]), fmaf(ms1, xs0, acc[nt][2]));
+                acc[nt][3] = fmaf(ds1 * dx1, tc16_i32_to_f32(d[3]), fmaf(ms1, xs1, acc[nt][3]));
+            }
+        }
+        {
+            const int b = 2 * j + 1;
+            const float ds0 = d0 * s0_hi, ms0 = -dm0_f * mn0_hi;
+            const float ds1 = d1 * s1_hi, ms1 = -dm1_f * mn1_hi;
+            const uint32_t a0 = ((q_cur.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> b) & 0x01010101u) << 4);
+            const uint32_t a2 = ((q_cur.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> b) & 0x01010101u) << 4);
+            const uint32_t a1 = ((q_cur.z >> 4) & 0x0F0F0F0Fu) | (((qh.z >> b) & 0x01010101u) << 4);
+            const uint32_t a3 = ((q_cur.w >> 4) & 0x0F0F0F0Fu) | (((qh.w >> b) & 0x01010101u) << 4);
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g, t0 = nt * 8 + 2 * tig;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sxq[tg][b * 32 + tig * 4]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sxq[tg][b * 32 + 16 + tig * 4]);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                const half2 hdx = *reinterpret_cast<const half2*>(&sdx[b][t0]);
+                const float dx0 = __low2float(hdx), dx1 = __high2float(hdx);
+                const float xs0 = dx0 * static_cast<float>(static_cast<int32_t>(sxs16[2 * b + 0][t0])     + static_cast<int32_t>(sxs16[2 * b + 1][t0]));
+                const float xs1 = dx1 * static_cast<float>(static_cast<int32_t>(sxs16[2 * b + 0][t0 + 1]) + static_cast<int32_t>(sxs16[2 * b + 1][t0 + 1]));
+                acc[nt][0] = fmaf(ds0 * dx0, tc16_i32_to_f32(d[0]), fmaf(ms0, xs0, acc[nt][0]));
+                acc[nt][1] = fmaf(ds0 * dx1, tc16_i32_to_f32(d[1]), fmaf(ms0, xs1, acc[nt][1]));
+                acc[nt][2] = fmaf(ds1 * dx0, tc16_i32_to_f32(d[2]), fmaf(ms1, xs0, acc[nt][2]));
+                acc[nt][3] = fmaf(ds1 * dx1, tc16_i32_to_f32(d[3]), fmaf(ms1, xs1, acc[nt][3]));
+            }
+        }
+        if (j < 3) q_cur = q_nxt;
+    }
+#else
+    (void)wc; (void)sxq; (void)sdx; (void)sxs16; (void)acc; (void)lane; (void)g; (void)tig;
+#endif
+}
+
 // ============================================================================
 // 11. Stage 2 Unified Direct / Split-K / Intra-CTA Split-K / FFN_GU TC Kernels
 // ============================================================================
@@ -1896,13 +2034,13 @@ __global__ void __launch_bounds__(NWARPS * 32) k_gen_tiled_tc(
 
     __shared__ alignas(16) int8_t  sxq[BN][272];
     __shared__ alignas(16) __half  sdx[8][BN];
-    __shared__ alignas(16) int16_t sxs16[(KIND == kQ2K) ? 16 : 1][BN];
+    __shared__ alignas(16) int16_t sxs16[(KIND == kQ2K || KIND == kQ5K) ? 16 : 1][BN];
 
     float acc[NTILES][4] = {};
     const ChunkT* w_tile = weights + static_cast<size_t>(tile_ok ? tile : 0) * chunks;
 
     for (int chunk = c0; chunk < c1; ++chunk) {
-        if constexpr (KIND == kQ2K) {
+        if constexpr (KIND == kQ2K || KIND == kQ5K) {
             stage_act_1s_xs16<BN>(xq_tile, chunk, tid, NTHREADS, nb32, T_cur, sxq, sdx, sxs16);
         } else {
             stage_act_1s<BN, false>(xq_tile, chunk, tid, NTHREADS, nb32, T_cur, sxq, sdx, nullptr);
@@ -1917,6 +2055,8 @@ __global__ void __launch_bounds__(NWARPS * 32) k_gen_tiled_tc(
                 q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
             } else if constexpr (KIND == kQ2K) {
                 q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, sxs16, acc, lane, g, tig);
+            } else if constexpr (KIND == kQ5K) {
+                q5k_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, sxs16, acc, lane, g, tig);
             }
         }
         __syncthreads();
@@ -1973,7 +2113,7 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_gen_tiled_intra_sk(
         struct {
             alignas(16) int8_t  sxq[NW_K][BN][272];
             alignas(16) __half  sdx[NW_K][8][BN];
-            alignas(16) int16_t sxs16[NW_K][(KIND == kQ2K) ? 16 : 1][BN];
+            alignas(16) int16_t sxs16[NW_K][(KIND == kQ2K || KIND == kQ5K) ? 16 : 1][BN];
         } act;
         float red[NTILE_M][NW_K][BN][17];
     } u;
@@ -1986,7 +2126,7 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_gen_tiled_intra_sk(
     for (int chunk_base = 0; chunk_base < chunks; chunk_base += NW_K) {
         const int chunk = chunk_base + wk;
         if (chunk < chunks) {
-            if constexpr (KIND == kQ2K) {
+            if constexpr (KIND == kQ2K || KIND == kQ5K) {
                 stage_act_1s_xs16<BN>(xq_tile, chunk, grp_tid, GRP_T, nb32, T_cur,
                                       u.act.sxq[wk], u.act.sdx[wk], u.act.sxs16[wk]);
             } else {
@@ -2004,6 +2144,8 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_gen_tiled_intra_sk(
                 q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
             } else if constexpr (KIND == kQ2K) {
                 q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], u.act.sxs16[wk], acc, lane, g, tig);
+            } else if constexpr (KIND == kQ5K) {
+                q5k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], u.act.sxs16[wk], acc, lane, g, tig);
             }
         }
         __syncthreads();
@@ -2067,7 +2209,7 @@ __global__ void __launch_bounds__(128) k_gen_tiled_ffn_gu_q8_1(
         struct {
             alignas(16) int8_t  sxq[BN][272];
             alignas(16) __half  sdx[8][BN];
-            alignas(16) int16_t sxs16[(KIND == kQ2K) ? 16 : 1][BN];
+            alignas(16) int16_t sxs16[(KIND == kQ2K || KIND == kQ5K) ? 16 : 1][BN];
         } act;
         float gu[2][BN][32];
     } u;
@@ -2076,7 +2218,7 @@ __global__ void __launch_bounds__(128) k_gen_tiled_ffn_gu_q8_1(
     const ChunkT* w_tile = (is_u ? wu : wg) + static_cast<size_t>(tile) * chunks;
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        if constexpr (KIND == kQ2K) {
+        if constexpr (KIND == kQ2K || KIND == kQ5K) {
             stage_act_1s_xs16<BN>(xq_tile, chunk, tid, 128, nb32, T_cur, u.act.sxq, u.act.sdx, u.act.sxs16);
         } else {
             stage_act_1s<BN, false>(xq_tile, chunk, tid, 128, nb32, T_cur, u.act.sxq, u.act.sdx, nullptr);
@@ -2090,6 +2232,8 @@ __global__ void __launch_bounds__(128) k_gen_tiled_ffn_gu_q8_1(
             q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq, u.act.sdx, acc, lane, g, tig);
         } else if constexpr (KIND == kQ2K) {
             q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq, u.act.sdx, u.act.sxs16, acc, lane, g, tig);
+        } else if constexpr (KIND == kQ5K) {
+            q5k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq, u.act.sdx, u.act.sxs16, acc, lane, g, tig);
         }
         __syncthreads();
     }
@@ -2118,8 +2262,65 @@ __global__ void __launch_bounds__(128) k_gen_tiled_ffn_gu_q8_1(
 }
 
 // ============================================================================
-// 12. Stage 2 T=1..3 Ultra-High-BW DP4A GEMV on R4Tiled, IQ4XSTiled, Q3KTiled, Q2KTiled
+// 12. Stage 2 T=1..3 Ultra-High-BW DP4A GEMV on R4Tiled, IQ4XSTiled, Q3KTiled, Q2KTiled, Q5KTiled
 // ============================================================================
+__device__ __forceinline__ void q5k_tiled_chunk_dp4a(
+    const Q5KTiledChunk& wc, const Q81Block* __restrict__ xq_chunk,
+    float& acc0, float& acc1, int lane, int g, int tig) {
+    const uint4 m0v = __ldg(&wc.meta[g]);
+    const uint4 m1v = __ldg(&wc.meta[g + 8]);
+    const half2 dm0 = *reinterpret_cast<const half2*>(&m0v.x);
+    const half2 dm1 = *reinterpret_cast<const half2*>(&m1v.x);
+    const float d0 = __low2float(dm0), dm0_f = __high2float(dm0);
+    const float d1 = __low2float(dm1), dm1_f = __high2float(dm1);
+    const uint4 qh = __ldg(&wc.qh[lane]);
+    uint4 q_cur = __ldg(&wc.qs[0][lane]);
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint4 q_nxt;
+        if (j < 3) q_nxt = __ldg(&wc.qs[j + 1][lane]);
+        float s0_lo, mn0_lo, s0_hi, mn0_hi, s1_lo, mn1_lo, s1_hi, mn1_hi;
+        decode_k4_pair(m0v.y, m0v.z, m0v.w, j, s0_lo, mn0_lo, s0_hi, mn0_hi);
+        decode_k4_pair(m1v.y, m1v.z, m1v.w, j, s1_lo, mn1_lo, s1_hi, mn1_hi);
+
+        const Q81Block& bx_lo = xq_chunk[2 * j];
+        const Q81Block& bx_hi = xq_chunk[2 * j + 1];
+        const float dx_lo = __low2float(__ldg(&bx_lo.ds));
+        const float dx_hi = __low2float(__ldg(&bx_hi.ds));
+        const int xlo_0 = static_cast<int>(__ldg(reinterpret_cast<const uint32_t*>(bx_lo.qs) + tig));
+        const int xlo_1 = static_cast<int>(__ldg(reinterpret_cast<const uint32_t*>(bx_lo.qs) + 4 + tig));
+        const int xhi_0 = static_cast<int>(__ldg(reinterpret_cast<const uint32_t*>(bx_hi.qs) + tig));
+        const int xhi_1 = static_cast<int>(__ldg(reinterpret_cast<const uint32_t*>(bx_hi.qs) + 4 + tig));
+
+        {
+            const uint32_t b_lo = static_cast<uint32_t>(2 * j);
+            const uint32_t a0 = (q_cur.x & 0x0F0F0F0Fu) | (((qh.x >> b_lo) & 0x01010101u) << 4);
+            const uint32_t a2 = (q_cur.y & 0x0F0F0F0Fu) | (((qh.y >> b_lo) & 0x01010101u) << 4);
+            const uint32_t a1 = (q_cur.z & 0x0F0F0F0Fu) | (((qh.z >> b_lo) & 0x01010101u) << 4);
+            const uint32_t a3 = (q_cur.w & 0x0F0F0F0Fu) | (((qh.w >> b_lo) & 0x01010101u) << 4);
+            const int dp0 = tc16_dp4a(a2, xlo_1, tc16_dp4a(a0, xlo_0, 0));
+            const int dp1 = tc16_dp4a(a3, xlo_1, tc16_dp4a(a1, xlo_0, 0));
+            const int qsp = tc16_dp4a(0x01010101, xlo_1, tc16_dp4a(0x01010101, xlo_0, 0));
+            acc0 = fmaf(d0 * s0_lo * dx_lo, static_cast<float>(dp0), fmaf(-dm0_f * mn0_lo * dx_lo, static_cast<float>(qsp), acc0));
+            acc1 = fmaf(d1 * s1_lo * dx_lo, static_cast<float>(dp1), fmaf(-dm1_f * mn1_lo * dx_lo, static_cast<float>(qsp), acc1));
+        }
+        {
+            const uint32_t b_hi = static_cast<uint32_t>(2 * j + 1);
+            const uint32_t a0 = ((q_cur.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> b_hi) & 0x01010101u) << 4);
+            const uint32_t a2 = ((q_cur.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> b_hi) & 0x01010101u) << 4);
+            const uint32_t a1 = ((q_cur.z >> 4) & 0x0F0F0F0Fu) | (((qh.z >> b_hi) & 0x01010101u) << 4);
+            const uint32_t a3 = ((q_cur.w >> 4) & 0x0F0F0F0Fu) | (((qh.w >> b_hi) & 0x01010101u) << 4);
+            const int dp0 = tc16_dp4a(a2, xhi_1, tc16_dp4a(a0, xhi_0, 0));
+            const int dp1 = tc16_dp4a(a3, xhi_1, tc16_dp4a(a1, xhi_0, 0));
+            const int qsp = tc16_dp4a(0x01010101, xhi_1, tc16_dp4a(0x01010101, xhi_0, 0));
+            acc0 = fmaf(d0 * s0_hi * dx_hi, static_cast<float>(dp0), fmaf(-dm0_f * mn0_hi * dx_hi, static_cast<float>(qsp), acc0));
+            acc1 = fmaf(d1 * s1_hi * dx_hi, static_cast<float>(dp1), fmaf(-dm1_f * mn1_hi * dx_hi, static_cast<float>(qsp), acc1));
+        }
+        if (j < 3) q_cur = q_nxt;
+    }
+}
+
 template <int KIND, int MODE, typename ChunkT, int NW_K>
 __global__ void __launch_bounds__(NW_K * 32) k_gen_tiled_gemv_t1(
     const ChunkT* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
@@ -2264,6 +2465,8 @@ __global__ void __launch_bounds__(NW_K * 32) k_gen_tiled_gemv_t1(
                     acc1 = fmaf(d1_f * dx, static_cast<float>(dp1), fmaf(m1_f * dx, static_cast<float>(ms1), acc1));
                 }
             }
+        } else if constexpr (KIND == kQ5K) {
+            q5k_tiled_chunk_dp4a(wc, xq + chunk * 8, acc0, acc1, lane, g, tig);
         }
     }
     acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
@@ -2284,6 +2487,51 @@ __global__ void __launch_bounds__(NW_K * 32) k_gen_tiled_gemv_t1(
 #pragma unroll
             for (int w = 0; w < NW_K; ++w) s += sred[w][tid];
             y[r] = s;
+        }
+    }
+}
+
+template <bool WRITE_Q8>
+__global__ void __launch_bounds__(256) k_q5k_tiled_ffn_gu_gemv_t1(
+    const Q5KTiledChunk* __restrict__ wg, const Q5KTiledChunk* __restrict__ wu,
+    const Q81Block* __restrict__ xq, float* __restrict__ y_f32, Q81Block* __restrict__ y_q8,
+    int n_in, int n_out) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int is_u = warp >> 2;
+    const int half16 = (warp >> 1) & 1;
+    const int wk = warp & 1;
+    const int tile = static_cast<int>(blockIdx.x) * 2 + half16;
+    const int t = static_cast<int>(blockIdx.y);
+    const int chunks = n_in >> 8;
+    const Q81Block* const xq_t = xq + static_cast<size_t>(t) * (n_in >> 5);
+    const Q5KTiledChunk* w_tile = (is_u ? wu : wg) + static_cast<size_t>(tile) * chunks;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int chunk = wk; chunk < chunks; chunk += 2) {
+        q5k_tiled_chunk_dp4a(w_tile[chunk], xq_t + chunk * 8, acc0, acc1, lane, g, tig);
+    }
+    acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
+    acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1);
+    acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
+    acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1);
+
+    __shared__ float sgu[2][2][32];
+    if (tig == 0) {
+        sgu[is_u][wk][half16 * 16 + g]     = acc0;
+        sgu[is_u][wk][half16 * 16 + g + 8] = acc1;
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        const float gv = sgu[0][0][tid] + sgu[0][1][tid];
+        const float uv = sgu[1][0][tid] + sgu[1][1][tid];
+        const float v = (gv / (1.0f + expf(-gv))) * uv;
+        if constexpr (WRITE_Q8) {
+            q81_write_warp_t86(v, tid, y_q8 + static_cast<size_t>(t) * (n_out >> 5) + blockIdx.x);
+        } else {
+            const int r = static_cast<int>(blockIdx.x) * 32 + tid;
+            if (r < n_out) y_f32[static_cast<size_t>(t) * n_out + r] = v;
         }
     }
 }
@@ -2447,6 +2695,32 @@ __global__ void __launch_bounds__(128) k_dequant_gen_tiled(
                 }
                 flush_64(n * 128 + pair * 64);
             }
+        }
+    } else if constexpr (KIND == kQ5K) {
+        const uint4 m0v = __ldg(&wc.meta[g]);
+        const uint4 m1v = __ldg(&wc.meta[g + 8]);
+        const half2 dm0 = *reinterpret_cast<const half2*>(&m0v.x);
+        const half2 dm1 = *reinterpret_cast<const half2*>(&m1v.x);
+        const float d0 = __low2float(dm0), dm0_f = __high2float(dm0);
+        const float d1 = __low2float(dm1), dm1_f = __high2float(dm1);
+        const uint4 qh = __ldg(&wc.qh[lane]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint4 qv = __ldg(&wc.qs[j][lane]);
+            float s0_lo, mn0_lo, s0_hi, mn0_hi, s1_lo, mn1_lo, s1_hi, mn1_hi;
+            decode_k4_pair(m0v.y, m0v.z, m0v.w, j, s0_lo, mn0_lo, s0_hi, mn0_hi);
+            decode_k4_pair(m1v.y, m1v.z, m1v.w, j, s1_lo, mn1_lo, s1_hi, mn1_hi);
+            const int col = tig * 4;
+            const int b0 = 2 * j, b1 = 2 * j + 1;
+            write_i8x4(g,     col,      (qv.x & 0x0F0F0F0Fu) | (((qh.x >> b0) & 0x01010101u) << 4), d0 * s0_lo, -dm0_f * mn0_lo);
+            write_i8x4(g,     col + 16, (qv.y & 0x0F0F0F0Fu) | (((qh.y >> b0) & 0x01010101u) << 4), d0 * s0_lo, -dm0_f * mn0_lo);
+            write_i8x4(g + 8, col,      (qv.z & 0x0F0F0F0Fu) | (((qh.z >> b0) & 0x01010101u) << 4), d1 * s1_lo, -dm1_f * mn1_lo);
+            write_i8x4(g + 8, col + 16, (qv.w & 0x0F0F0F0Fu) | (((qh.w >> b0) & 0x01010101u) << 4), d1 * s1_lo, -dm1_f * mn1_lo);
+            write_i8x4(g,     col + 32, ((qv.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> b1) & 0x01010101u) << 4), d0 * s0_hi, -dm0_f * mn0_hi);
+            write_i8x4(g,     col + 48, ((qv.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> b1) & 0x01010101u) << 4), d0 * s0_hi, -dm0_f * mn0_hi);
+            write_i8x4(g + 8, col + 32, ((qv.z >> 4) & 0x0F0F0F0Fu) | (((qh.z >> b1) & 0x01010101u) << 4), d1 * s1_hi, -dm1_f * mn1_hi);
+            write_i8x4(g + 8, col + 48, ((qv.w >> 4) & 0x0F0F0F0Fu) | (((qh.w >> b1) & 0x01010101u) << 4), d1 * s1_hi, -dm1_f * mn1_hi);
+            flush_64(j * 64);
         }
     }
 }
@@ -2910,6 +3184,9 @@ inline bool launch_repack_to_tiled(
     case kQ4K:
         detail::k_repack_q4k_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<Q4KTiledChunk*>(dst), K, N);
         return cudaGetLastError() == cudaSuccess;
+    case kQ5K:
+        detail::k_repack_q5k_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<Q5KTiledChunk*>(dst), K, N);
+        return cudaGetLastError() == cudaSuccess;
     case kQ6K:
         detail::k_repack_q6k_to_tiled<<<g, 32, 0, s>>>(static_cast<const uint8_t*>(src), static_cast<Q6KTiledChunk*>(dst), K, N);
         return cudaGetLastError() == cudaSuccess;
@@ -3032,6 +3309,7 @@ inline bool launch_tiled_tc(
     int K, int N, int T, cudaStream_t s) {
     switch (kind) {
     case kQ4K:   return launch_q4k_tiled_tc(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
+    case kQ5K:   return launch_gen_tiled_tc_impl<kQ5K, 0, Q5KTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
     case kQ6K:   return launch_q6k_tiled_tc(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
     case kQ3K:   return launch_gen_tiled_tc_impl<kQ3K, 0, Q3KTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
     case kQ2K:   return launch_gen_tiled_tc_impl<kQ2K, 0, Q2KTiledChunk>(W, X_q8_1, Y, part_buf, part_floats, K, N, T, s);
@@ -3044,6 +3322,7 @@ inline bool launch_tiled_gemv(
     int kind, const void* W, const void* X_q8_1, float* Y, int K, int N, int T, cudaStream_t s) {
     switch (kind) {
     case kQ4K:   return launch_q4k_tiled_gemv(W, X_q8_1, Y, K, N, T, s);
+    case kQ5K:   return launch_gen_tiled_gemv_impl<kQ5K, 0, Q5KTiledChunk>(W, X_q8_1, Y, K, N, T, s);
     case kQ6K:   return launch_q6k_tiled_gemv(W, X_q8_1, Y, K, N, T, s);
     case kQ3K:   return launch_gen_tiled_gemv_impl<kQ3K, 0, Q3KTiledChunk>(W, X_q8_1, Y, K, N, T, s);
     case kQ2K:   return launch_gen_tiled_gemv_impl<kQ2K, 0, Q2KTiledChunk>(W, X_q8_1, Y, K, N, T, s);
@@ -3052,11 +3331,31 @@ inline bool launch_tiled_gemv(
     }
 }
 
+
+inline bool launch_q5k_tiled_ffn_gu_gemv(
+    const void* Wg, const void* Wu, const void* X_q8_1, float* Y_f32, void* Y_q8_1,
+    int K, int N, int T, bool write_q8, cudaStream_t s) {
+    if (!Wg || !Wu || !X_q8_1 || K <= 0 || N <= 0 || T <= 0 || (K & 255) != 0 || (N & 31) != 0) return false;
+    if (write_q8 ? (Y_q8_1 == nullptr) : (Y_f32 == nullptr)) return false;
+    const auto* wg = static_cast<const Q5KTiledChunk*>(Wg);
+    const auto* wu = static_cast<const Q5KTiledChunk*>(Wu);
+    const auto* xq = static_cast<const detail::Q81Block*>(X_q8_1);
+    auto* yq = static_cast<detail::Q81Block*>(Y_q8_1);
+    const dim3 grid(static_cast<unsigned>(N >> 5), static_cast<unsigned>(T));
+    if (write_q8) {
+        detail::k_q5k_tiled_ffn_gu_gemv_t1<true><<<grid, 256, 0, s>>>(wg, wu, xq, nullptr, yq, K, N);
+    } else {
+        detail::k_q5k_tiled_ffn_gu_gemv_t1<false><<<grid, 256, 0, s>>>(wg, wu, xq, Y_f32, nullptr, K, N);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 inline bool launch_tiled_ffn_gu_tc(
     int kind, const void* Wg, const void* Wu, const void* X_q8_1, void* Y_q8_1,
     int K, int N, int T, cudaStream_t s) {
     switch (kind) {
     case kQ4K:   return launch_q4k_tiled_ffn_gu_tc(Wg, Wu, X_q8_1, Y_q8_1, K, N, T, s);
+    case kQ5K:   return launch_gen_tiled_ffn_gu_impl<kQ5K, 0, Q5KTiledChunk>(Wg, Wu, X_q8_1, Y_q8_1, K, N, T, s);
     case kQ3K:   return launch_gen_tiled_ffn_gu_impl<kQ3K, 0, Q3KTiledChunk>(Wg, Wu, X_q8_1, Y_q8_1, K, N, T, s);
     case kQ2K:   return launch_gen_tiled_ffn_gu_impl<kQ2K, 0, Q2KTiledChunk>(Wg, Wu, X_q8_1, Y_q8_1, K, N, T, s);
     case kIQ4XS: return launch_gen_tiled_ffn_gu_impl<kIQ4XS, 0, IQ4XSTiledChunk>(Wg, Wu, X_q8_1, Y_q8_1, K, N, T, s);
@@ -3105,6 +3404,7 @@ inline bool launch_tiled_pair_tc(
     const void* X_q8_1, int K, int T, cudaStream_t s) {
     switch (kind) {
     case kQ4K:   return launch_q4k_tiled_multi_tc(W0, Y0, n0, W1, Y1, n1, nullptr, nullptr, 0, nullptr, nullptr, 0, X_q8_1, K, T, s);
+    case kQ5K:   return launch_gen_tiled_pair_impl<kQ5K, 0, Q5KTiledChunk>(W0, Y0, n0, W1, Y1, n1, X_q8_1, K, T, s);
     case kQ3K:   return launch_gen_tiled_pair_impl<kQ3K, 0, Q3KTiledChunk>(W0, Y0, n0, W1, Y1, n1, X_q8_1, K, T, s);
     case kQ2K:   return launch_gen_tiled_pair_impl<kQ2K, 0, Q2KTiledChunk>(W0, Y0, n0, W1, Y1, n1, X_q8_1, K, T, s);
     case kIQ4XS: return launch_gen_tiled_pair_impl<kIQ4XS, 0, IQ4XSTiledChunk>(W0, Y0, n0, W1, Y1, n1, X_q8_1, K, T, s);
@@ -3163,6 +3463,9 @@ inline bool launch_dequant_tiled_any(
     switch (kind) {
     case kQ4K:
         detail::k_dequant_q4k_tiled<DstT><<<blocks, 128, 0, s>>>(static_cast<const Q4KTiledChunk*>(W), dst, row0, tile_n, K);
+        return cudaGetLastError() == cudaSuccess;
+    case kQ5K:
+        detail::k_dequant_gen_tiled<kQ5K, 0, Q5KTiledChunk, DstT><<<blocks, 128, 0, s>>>(static_cast<const Q5KTiledChunk*>(W), dst, row0, tile_n, K);
         return cudaGetLastError() == cudaSuccess;
     case kQ6K:
         detail::k_dequant_q6k_tiled<DstT><<<blocks, 128, 0, s>>>(static_cast<const Q6KTiledChunk*>(W), dst, row0, tile_n, K);

@@ -173,6 +173,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (off("STRATA_SM89_PERF") || defaults026) return t;
         t = {
             {"STRATA_ADAPT_LAG", "2"},
+            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
             {"STRATA_ATTN_DAILY", "1"},
             {"STRATA_GR_UP75", "1"},
             {"STRATA_GU_SWIGLU", "1"},

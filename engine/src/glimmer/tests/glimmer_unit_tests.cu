@@ -4512,8 +4512,8 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
     DeviceBuf<float> d_sw(N);
     DeviceBuf<kern::Q81BlockRaw> d_ffn_q8(64 * (N / 32));
 
-    // Part 1: All 5 zero-overhead in-place tiled formats (Q4_K, Q6_K, Q3_K, Q2_K, IQ4_XS)
-    const int kInplaceQtypes[] = {12, 14, 11, 10, 23};
+    // Part 1: All 6 zero-overhead in-place tiled formats (Q4_K, Q5_K, Q6_K, Q3_K, Q2_K, IQ4_XS)
+    const int kInplaceQtypes[] = {12, 13, 14, 11, 10, 23};
     for (int qt : kInplaceQtypes) {
         const int kind = tiled86::tiled_kind_for_qtype(qt);
         CHECK_TRUE(tiled86::is_inplace_tiled(kind), "tiled_kind_for_qtype invalid qt=" + std::to_string(qt));
@@ -4598,7 +4598,7 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
                                     "tiled86_tc qt=" + std::to_string(qt) + " T=" + std::to_string(T));
         }
 
-        // 1e. Fused Pair TC & Fused FFN Gate+Up+SwiGLU->Q8_1 (Q4K, Q3K, Q2K, IQ4XS)
+        // 1e. Fused Pair TC & Fused FFN Gate+Up+SwiGLU->Q8_1 (Q4K, Q5K, Q3K, Q2K, IQ4XS)
         if (kind != tiled86::kQ6K) {
             auto wu_raw = make_valid_quant_bytes(qt, K, N, rng);
             if (qt == 23) {
@@ -4653,6 +4653,61 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
                 CHECK_TRUE(max_abs <= 0.03 * ref_max + 1e-3,
                            "tiled86_ffn_gu_tc mismatch qt=" + std::to_string(qt) + " T=" + std::to_string(T) +
                            " max_abs=" + std::to_string(max_abs) + " ref_max=" + std::to_string(ref_max));
+            }
+            if (kind == tiled86::kQ5K) {
+                // Q5_K T=1..3 fused FFN GU GEMV (both write_q8=true and write_q8=false)
+                for (int T : {1, 3}) {
+                    CHECK_TRUE(tiled86::launch_q5k_tiled_ffn_gu_gemv(d_tiled.ptr, d_tiled_u.ptr, d_q8_max.ptr, d_y.ptr, d_ffn_q8.ptr, K, N, T, true, nullptr),
+                               "launch_q5k_tiled_ffn_gu_gemv q8 failed T=" + std::to_string(T));
+                    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                    {
+                        const auto got_q8 = d_ffn_q8.download();
+                        std::vector<kern::Q81BlockRaw> got_sub(got_q8.begin(), got_q8.begin() + static_cast<size_t>(T) * (N / 32));
+                        const auto got_f = cpu_dequant_q8_1_mat(got_sub, T, N);
+                        double max_abs = 0.0, ref_max = 1e-6;
+                        for (int t = 0; t < T; ++t) {
+                            for (int n = 0; n < N; ++n) {
+                                double g = 0.0, u = 0.0;
+                                for (int k = 0; k < K; ++k) {
+                                    const double xv = static_cast<double>(h_xq_f32_all[static_cast<size_t>(t) * K + k]);
+                                    g += static_cast<double>(w_f32[static_cast<size_t>(n) * K + k]) * xv;
+                                    u += static_cast<double>(wu_f32[static_cast<size_t>(n) * K + k]) * xv;
+                                }
+                                const double ref = (g / (1.0 + std::exp(-g))) * u;
+                                ref_max = std::max(ref_max, std::fabs(ref));
+                                max_abs = std::max(max_abs, std::fabs(static_cast<double>(got_f[static_cast<size_t>(t) * N + n]) - ref));
+                            }
+                        }
+                        CHECK_TRUE(max_abs <= 0.03 * ref_max + 1e-3,
+                                   "q5k_ffn_gu_gemv q8 mismatch T=" + std::to_string(T) +
+                                   " max_abs=" + std::to_string(max_abs) + " ref_max=" + std::to_string(ref_max));
+                    }
+
+                    d_y.poison_nan();
+                    CHECK_TRUE(tiled86::launch_q5k_tiled_ffn_gu_gemv(d_tiled.ptr, d_tiled_u.ptr, d_q8_max.ptr, d_y.ptr, nullptr, K, N, T, false, nullptr),
+                               "launch_q5k_tiled_ffn_gu_gemv f32 failed T=" + std::to_string(T));
+                    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                    {
+                        const auto got_full = d_y.download();
+                        double max_abs = 0.0, ref_max = 1e-6;
+                        for (int t = 0; t < T; ++t) {
+                            for (int n = 0; n < N; ++n) {
+                                double g = 0.0, u = 0.0;
+                                for (int k = 0; k < K; ++k) {
+                                    const double xv = static_cast<double>(h_xq_f32_all[static_cast<size_t>(t) * K + k]);
+                                    g += static_cast<double>(w_f32[static_cast<size_t>(n) * K + k]) * xv;
+                                    u += static_cast<double>(wu_f32[static_cast<size_t>(n) * K + k]) * xv;
+                                }
+                                const double ref = (g / (1.0 + std::exp(-g))) * u;
+                                ref_max = std::max(ref_max, std::fabs(ref));
+                                max_abs = std::max(max_abs, std::fabs(static_cast<double>(got_full[static_cast<size_t>(t) * N + n]) - ref));
+                            }
+                        }
+                        CHECK_TRUE(max_abs <= 1e-3 * ref_max + 1e-4,
+                                   "q5k_ffn_gu_gemv f32 mismatch T=" + std::to_string(T) +
+                                   " max_abs=" + std::to_string(max_abs) + " ref_max=" + std::to_string(ref_max));
+                    }
+                }
             }
             if (kind == tiled86::kQ4K) {
                 // Q4_K T=1..3 fused FFN GU GEMV (both F32 and Q8_1) + multi GEMV
@@ -4737,7 +4792,7 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
         GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
         const auto h_xkf = cpu_dequant_q8_1_mat(d_q8k.download(), T_SK, K_SK);
 
-        for (int qt : {12, 14, 11, 23}) {
+        for (int qt : {12, 13, 14, 11, 23}) {
             const int kind = tiled86::tiled_kind_for_qtype(qt);
             const auto w_raw = make_valid_quant_bytes(qt, K_SK, N_SK, rng);
             const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N_SK, K_SK);
@@ -4814,7 +4869,7 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
         }
     }
 
-    std::printf("[PASS] test_sm86_tiled_kernels (Q4_K/Q6_K/Q3_K/Q2_K/IQ4_XS + all 7 IQ*->R4Tiled + Hetero Pair/FFN + FP16/BF16/INT8)\n");
+    std::printf("[PASS] test_sm86_tiled_kernels (Q4_K/Q5_K/Q6_K/Q3_K/Q2_K/IQ4_XS + all 7 IQ*->R4Tiled + Hetero Pair/FFN + FP16/BF16/INT8)\n");
 }
 
 // Segmented global KV prefill (stage + attend per key segment) must reproduce the single-shot path bit for bit.
@@ -4882,6 +4937,62 @@ static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
         }
     }
     std::printf("[PASS] test_segmented_kv_prefill (NVFP4, Q8_0; bit-exact)\n");
+}
+
+// Per-device 64 KiB dynamic SMEM setup in prefill_bm128_ready() must configure every SM80+ device independently.
+static void test_prefill_bm128_ready_multigpu(int dev_count) {
+    struct DevGuard {
+        ~DevGuard() { (void)cudaSetDevice(0); }
+    } guard;
+    constexpr int NH = 32, NKV = 2, D = 128, T = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    std::mt19937 rng(25252u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<float> hq(static_cast<size_t>(T) * NH * D);
+    for (float& x : hq) x = nd(rng);
+    std::vector<__half> hk(static_cast<size_t>(T) * NKV * D), hv(static_cast<size_t>(T) * NKV * D);
+    for (size_t i = 0; i < hk.size(); ++i) {
+        hk[i] = __float2half(nd(rng));
+        hv[i] = __float2half(nd(rng));
+    }
+
+    int tested = 0;
+    for (int dev = 0; dev < dev_count; ++dev) {
+        cudaDeviceProp p{};
+        GLIMMER_CUDA_CHECK(cudaGetDeviceProperties(&p, dev));
+        if (!fatc::available(p.major, p.minor)) continue;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        CHECK_TRUE(fatc::prefill_bm128_ready(),
+                   "prefill_bm128_ready() returned false on device " + std::to_string(dev));
+
+        DeviceBuf<float> dq(hq.size()), ref(hq.size()), out(hq.size()), st(static_cast<size_t>(T) * NH * 2);
+        DeviceBuf<__half> dk(hk.size()), dv(hv.size());
+        DeviceBuf<int> dpos(1);
+        dq.upload(hq); dk.upload(hk); dv.upload(hv); dpos.upload(std::vector<int>{0});
+        ref.poison_nan(); out.poison_nan(); st.poison_nan();
+
+        CHECK_TRUE(fatc::launch_flash_prefill_gqa16_tc(fatc::kKvFp16, dq.ptr, dk.ptr, dv.ptr, ref.ptr, dpos.ptr,
+                                                       T, NH, NKV, D, 0, T, scale, p.major, nullptr),
+                   "BM=128 single-shot launch failed on device " + std::to_string(dev));
+        CHECK_TRUE(fatc::launch_flash_prefill_gqa16_seg(dq.ptr, dk.ptr, dv.ptr, out.ptr, st.ptr,
+                                                        st.ptr + static_cast<size_t>(T) * NH, dpos.ptr,
+                                                        T, NH, NKV, D, 0, T, true, scale, nullptr),
+                   "BM=128 segmented launch failed on device " + std::to_string(dev));
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        const auto want = ref.download();
+        const auto got = out.download();
+        check_all_finite(want, ("bm128 single-shot dev" + std::to_string(dev)).c_str());
+        CHECK_TRUE(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0,
+                   "BM=128 single-shot and segmented outputs differ on device " + std::to_string(dev));
+        ++tested;
+    }
+    if (tested == 0) {
+        std::printf("[SKIP] test_prefill_bm128_ready_multigpu requires sm_80+\n");
+        return;
+    }
+    std::printf("[PASS] test_prefill_bm128_ready_multigpu (%d SM80+ device%s verified with 64 KiB SMEM)\n",
+                tested, tested == 1 ? "" : "s");
 }
 
 // Zero-copy GPU token_embd gather must reproduce the host dequantizer for every superblock qtype.
@@ -5070,6 +5181,7 @@ int main(int argc, char** argv) {
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
+        run_if("test_prefill_bm128_ready_multigpu", [&]() { test_prefill_bm128_ready_multigpu(dev_count); });
         run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
         run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });

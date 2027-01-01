@@ -21,7 +21,17 @@ Prompt lengths and tasks vary by model. Select a model for the test conditions.
 
 ## Qwen4-35B-A3B
 
-All experts fit on one GPU. Choose DFlash-2 for generation or turn it off
+[FROST on Tundra v0.3.1](../../docs/FROST.md) on one 300 W RTX 3090, 32K INT8 cache and all experts resident. Each rate is the median of three runs in tokens/s. We measured 8,192-token prefill separately from a 128-token greedy answer.
+
+| Weights | Plain prefill | Draft prefill | Plain decode | DFlash-2 decode |
+| --- | ---: | ---: | ---: | ---: |
+| FROST3 | 6,113.43 | 6,034.62 | 176.89 | 238.98 |
+| FROST3.5 | 6,140.93 | 6,035.96 | 177.58 | 239.84 |
+| FROST4 | 6,019.10 | 5,938.81 | 173.09 | 187.46 |
+
+Capping resident experts on that RTX 3090 gave 150.98 to 168.51 tokens/s with DFlash-2 at a 12 GB budget and 208.13 to 271.88 at 16 GB on a separate repeated 64-token task (median of three runs). Physical 12 GB and 16 GB cards were not tested. GPU memory and PCIe bandwidth affect speed.
+
+For the GSQ-RCO results below, all experts fit on one GPU. Choose DFlash-2 for generation or turn it off
 for the fastest prompt processing. Both modes use GSQ-RCO IQ3_XXS.
 
 | Priority | Draft | Prefill 2K | Prose | Code |

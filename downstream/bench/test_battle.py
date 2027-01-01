@@ -1,4 +1,5 @@
 import sys
+from contextlib import nullcontext
 import copy
 import json
 import math
@@ -109,7 +110,9 @@ class Battle(unittest.TestCase):
             b.save(template, {e: {"exe": str(gguf), "terminal": tmp, "args": ["--native", "{gguf}"]}
                               for e in ("stock", "ampere")})
             out = root / "out"
-            with patch.object(b, "execute", return_value=124) as mock:
+            # No processes are launched here. Only Linux supports the abstract socket used for the lease.
+            lease = nullcontext() if sys.platform.startswith("linux") else patch.object(b.socket, "socket")
+            with lease, patch.object(b, "execute", return_value=124) as mock:
                 self.assertEqual(b.main(["--templates", str(template), "--gguf", str(gguf), "--out", str(out)]), 1)
             self.assertEqual(mock.call_count, 2)
             self.assertIn("format-blocked", (out / "results.md").read_text())

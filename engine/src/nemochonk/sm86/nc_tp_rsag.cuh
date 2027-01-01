@@ -18,6 +18,7 @@ struct Scatter {
     int rank=0;
     int stride=0; // uint4 per quarter at maximum length
     static size_t size(int count){return sizeof(Mail)+6*size_t(count/16)*sizeof(uint4);}
+    static size_t size_tp3(int count){return sizeof(Mail)+4*size_t(count/12)*sizeof(uint4);}
     __device__ uint4* data(int r,int slot)const{
         return reinterpret_cast<uint4*>(box[r]+1)+slot*stride;
     }
@@ -120,6 +121,89 @@ __global__ void reduce_scatter_gather(const __grid_constant__ Scatter l,const fl
             int k=i+j*packets;
             consume<Wire>(l.data(r,4)[k],dst,(remote+k)*width,ep);
         }
+    }
+}
+
+// 2-phase Reduce-Scatter + All-Gather for TP3 (0, 1, 2):
+// Sends 2/3 per phase (1.33x total vs 2.0x in allreduce_tp3) with deterministic
+// ((r0 + r1) + r2) order and zero cross-epoch slot overwrite races.
+template<class Wire>
+__global__ void reduce_scatter_gather_tp3(const __grid_constant__ Scatter l,const float* __restrict__ x,
+                                          float* __restrict__ dst,int count,Epilogue ep){
+    constexpr int width=16/sizeof(Wire);
+    __shared__ unsigned epoch,failed;
+    const int r=l.rank, t=threadIdx.x, b=blockIdx.x;
+    if(!t){epoch=++l.box[r]->seq[b];failed=*l.fault;}
+    __syncthreads();
+    if(failed)return;
+    const int p0=(r+1)%3, p1=(r+2)%3;
+    const int first=b*blockDim.x+t, step=gridDim.x*blockDim.x;
+    const int third=count/(3*width);
+
+    // Phase 0 (Scatter): ring-ordered contiguous bursts (0->1,1->2,2->0 then 0->2,1->0,2->1)
+    // to preserve GA102 PCIe write-combining and avoid 2-to-1 host-bridge incast.
+    for(int i=first;i<third;i+=step){
+        l.data(p0,1)[i]=payload<Wire>(x+(p0*third+i)*width);
+    }
+    for(int i=first;i<third;i+=step){
+        l.data(p1,0)[i]=payload<Wire>(x+(p1*third+i)*width);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if(!t){
+        release(&l.box[p0]->from[1][b].epoch,epoch);
+        release(&l.box[p1]->from[0][b].epoch,epoch);
+        if(!wait(&l.box[r]->from[0][b].epoch,epoch) || !wait(&l.box[r]->from[1][b].epoch,epoch)){
+            failed=1;
+            atomicExch(l.fault,1u);
+        }
+    }
+    __syncthreads();
+    if(failed)return;
+
+    // Phase 1 (Reduce own third in strict ((r0 + r1) + r2) order + ring-ordered Gather write):
+    // r.slot[0] came from p0=(r+1)%3, r.slot[1] came from p1=(r+2)%3.
+    // Loop 1a bursts reduced sum to p0.slot[3] (0->1,1->2,2->0) and stashes sum in own local
+    // slot[0] (exclusive to rank r during Phase 1); Loop 1b bursts sum to p1.slot[2] (0->2,1->0,2->1).
+    for(int i=first;i<third;i+=step){
+        const uint4 self_p=payload<Wire>(x+(r*third+i)*width);
+        const uint4 recv_p0=l.data(r,0)[i];
+        const uint4 recv_p1=l.data(r,1)[i];
+        const uint4 v0=(r==0)?self_p:((r==1)?recv_p1:recv_p0);
+        const uint4 v1=(r==0)?recv_p0:((r==1)?self_p:recv_p1);
+        const uint4 v2=(r==0)?recv_p1:((r==1)?recv_p0:self_p);
+        uint4 sum;
+        #pragma unroll
+        for(int j=0;j<width;j++){
+            float a=float(reinterpret_cast<const Wire*>(&v0)[j]);
+            float c=float(reinterpret_cast<const Wire*>(&v1)[j]);
+            float d=float(reinterpret_cast<const Wire*>(&v2)[j]);
+            reinterpret_cast<Wire*>(&sum)[j]=Wire(__fadd_rn(__fadd_rn(a,c),d));
+        }
+        l.data(p0,3)[i]=sum;
+        l.data(r,0)[i]=sum;
+        consume<Wire>(sum,dst,(r*third+i)*width,ep);
+    }
+    for(int i=first;i<third;i+=step){
+        l.data(p1,2)[i]=l.data(r,0)[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if(!t){
+        release(&l.box[p0]->from[3][b].epoch,epoch);
+        release(&l.box[p1]->from[2][b].epoch,epoch);
+        if(!wait(&l.box[r]->from[2][b].epoch,epoch) || !wait(&l.box[r]->from[3][b].epoch,epoch)){
+            failed=1;
+            atomicExch(l.fault,1u);
+        }
+    }
+    __syncthreads();
+    if(failed)return;
+
+    // Phase 2 (Consume Gather): r.slot[2] is p0's third, r.slot[3] is p1's third.
+    for(int i=first;i<third;i+=step){
+        consume<Wire>(l.data(r,2)[i],dst,(p0*third+i)*width,ep);
+        consume<Wire>(l.data(r,3)[i],dst,(p1*third+i)*width,ep);
     }
 }
 } // namespace strata::nemochonk::tp

@@ -173,7 +173,8 @@ int main() {
     {
         unset("STRATA_SM89_PERF");
         const auto t = nv_default_env(8, 9, false);
-        CHECK(t.size() == 27 + q4n && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+        CHECK(t.size() == 28 + q4n && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+        CHECK(find(t, "STRATA_CPU_IQ_ALL_EXACT1") && *find(t, "STRATA_CPU_IQ_ALL_EXACT1") == "1");
         CHECK(find(t, "STRATA_ADAPT_LAG") && *find(t, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_MAX") && *find(t, "STRATA_PREFILL_CPU_SHARE_MAX") == "6144");
@@ -183,12 +184,20 @@ int main() {
         CHECK(!find(t, "STRATA_L2_PF"));
         CHECK(!find(t, "STRATA_HC_Q8"));
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS"));
+        const auto t8 = nv_default_env(8, 9, false, 8ull << 30);
+        CHECK(t8.size() == 29 + q4n && find(t8, "STRATA_ADAPT_FETCH"));
         const auto t12 = nv_default_env(8, 9, false, 12ull << 30);
-        CHECK(t12.size() == 28 + q4n && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(t12.size() == 29 + q4n && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(t12, "STRATA_VERIFY_DEVICE_HITS") && !find(t12, "STRATA_VHEAD_BITPLANE"));
+        const auto t16 = nv_default_env(8, 9, false, 16ull << 30);
+        CHECK(t16.size() == 28 + q4n && !find(t16, "STRATA_ADAPT_FETCH") && !find(t16, "STRATA_VERIFY_DEVICE_HITS"));
+        const auto t20 = nv_default_env(8, 9, false, 20ull << 30);
+        CHECK(t20.size() == 29 + q4n && find(t20, "STRATA_VERIFY_DEVICE_HITS") && !find(t20, "STRATA_VHEAD_BITPLANE"));
         const auto t24 = nv_default_env(8, 9, false, 24ull << 30);
-        CHECK(t24.size() == 29 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE"));
+        CHECK(t24.size() == 30 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE"));
         CHECK(!find(t24, "STRATA_ADAPT_FETCH"));
+        const auto t32 = nv_default_env(8, 9, false, 32ull << 30);
+        CHECK(t32.size() == 30 + q4n && find(t32, "STRATA_VERIFY_DEVICE_HITS") && find(t32, "STRATA_VHEAD_BITPLANE"));
         CHECK(nv_default_env(8, 9, true).empty());
         put("STRATA_SM89_PERF", "0");
         CHECK(nv_default_env(8, 9, false).empty());

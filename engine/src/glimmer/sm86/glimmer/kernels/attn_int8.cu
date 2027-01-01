@@ -78,8 +78,9 @@ D float pack(const float (&x)[4],unsigned char* codes,unsigned char* steps){
 }
 template<bool Packed> __global__ void encode(Attention a,B* q,const B* k,const B* v){
     int r=blockIdx.y,l=threadIdx.x%32,h=4*blockIdx.x+threadIdx.x/32,g=h-a.heads;
-    if(*a.error||g>=a.groups())return;
-    int t=*a.pos+r;
+    if((a.error&&*a.error)||g>=a.groups())return;
+    const bool is_tree=a.tree!=nullptr;
+    int t=*a.pos+(is_tree?int(a.tree->depth[r]):r);
     bool query=g<0;
     auto src=query?q+(r*a.heads+h)*128:k+(r*a.groups()+g)*128;
     float x[4],sum=0;
@@ -111,8 +112,8 @@ template<bool Packed> __global__ void encode(Attention a,B* q,const B* k,const B
         if(!l)out.scale=scale*0.12751743f;
         return;
     }
-    auto& out=static_cast<std::conditional_t<Packed,KVPacked,KVBlock>*>(a.kv)[a.block(t,g)];
-    int s=t%32;
+    auto& out=static_cast<std::conditional_t<Packed,KVPacked,KVBlock>*>(is_tree?a.shadow_kv:a.kv)[is_tree?g:a.block(t,g)];
+    int s=is_tree?r:(t%32);
     #pragma unroll
     for(int j=0;j<4;j++){
         out.k[s][key_index(s,l+32*j)]=__float2int_rn(x[j]*inv);
@@ -166,13 +167,35 @@ D void unpack(const KVPacked* in,KVBlock* out){
     for(int i=threadIdx.x;i<48;i+=blockDim.x)
         reinterpret_cast<uint4*>(out[i/24].scale)[i%24]=reinterpret_cast<const uint4*>(in[i/24].scale)[i%24];
 }
+// Expand values of a single 32-position KVPacked block into a 4096-byte value_index buffer.
+D void unpack_one_v(const KVPacked* in,signed char* out_v){
+    for(int i=threadIdx.x;i<64;i+=blockDim.x){
+        int t=i%4,w=i/4;
+        U x[2][2][4];
+        #pragma unroll
+        for(int p=0;p<8;p++){
+            int s=2*t+p%2+p/2*8;
+            U step=((in->steps[s][w/2]>>(w%2*4))&15)+1;
+            uint2 y=expand(reinterpret_cast<const U*>(in->v[s])[w],step);
+            x[0][p/4][p%4]=y.x;x[1][p/4][p%4]=y.y;
+        }
+        #pragma unroll
+        for(int j=0;j<2;j++){
+            transpose(x[j][0]);transpose(x[j][1]);
+            #pragma unroll
+            for(int e=0;e<4;e+=2)
+                *reinterpret_cast<uint4*>(out_v+(w%2*4+2*j+e/2)*512+(w/2*4+t)*16)=
+                    {x[j][0][e],x[j][1][e],x[j][0][e+1],x[j][1][e+1]};
+        }
+    }
+}
 // A warp owns sixteen queries of one KV group, all heads of a row first.
 // Eight warps share the staged keys and values. Tiles of 64 positions run
 // in order. Every tile scales its probabilities to 8 bits by the largest
 // product of probability and value scale of the query. Warps without queries
 // only help to expand 4-bit blocks.
 constexpr int tile=64,crowd=8;
-template<bool Packed> __global__ __launch_bounds__(32*crowd,2) void attend(Attention a,int rows,const Query* q,Mean* out,int stride){
+template<bool Packed,bool TreePrefix=false> __global__ __launch_bounds__(32*crowd,2) void attend(Attention a,int rows,const Query* q,Mean* out,int stride){
     using Block=std::conditional_t<Packed,KVPacked,KVBlock>;
     __shared__ __align__(16) KVBlock stage[Packed?1:2][2];
     __shared__ __align__(16) KVPacked compact[Packed?2:1];
@@ -191,16 +214,20 @@ template<bool Packed> __global__ __launch_bounds__(32*crowd,2) void attend(Atten
     };
     int from=blockIdx.z*warps*16>>row,last=min(rows,((blockIdx.z+1)*warps*16+size-1)>>row)-1;
     int pos=*a.pos,split=a.split;
-    int low=a.global?0:max(0,pos+from-(window-1));
+    int low=a.global?0:max(0,pos+(TreePrefix?0:from)-(window-1));
     int start=low/split*split+(a.first+int(blockIdx.x))*split,end=min(start+split,pos+last+1);
     start=max(start,low/tile*tile);
     auto record=[&](int n)->Mean&{
         return out[size_t((n>>row)*a.heads+g*size+n%size)*stride+blockIdx.x];
     };
-    if(start>=end||*a.error){
-        #pragma unroll
-        for(int i=0;i<2;i++)if(int n=index(i);n>=0&&!t)record(n).mass=0;
-        return;
+    if constexpr(TreePrefix){
+        if(start>=end||(a.error&&*a.error)||end>(pos/tile)*tile||(!a.global&&start<=pos+15-window))return;
+    }else{
+        if(start>=end||*a.error){
+            #pragma unroll
+            for(int i=0;i<2;i++)if(int n=index(i);n>=0&&!t)record(n).mass=0;
+            return;
+        }
     }
     auto fetch=[&](int at,int k){
         for(int b=0;b<2;b++){
@@ -350,6 +377,454 @@ template<bool Packed> __global__ __launch_bounds__(32*crowd,2) void attend(Atten
         }
     }
 }
+// Tail split(s) overlapping [pos/64*64 .. pos+d_max] (at most 1-2 splits total),
+// combining committed keys and shadow tree ancestors with the exact 64-position
+// tile-peak rounding invariant and zero register spills.
+template<bool Packed> __global__ __launch_bounds__(32*crowd,1) void attend_tree_tail(Attention a,int rows,const Query* q,Mean* out,int stride){
+    using Block=std::conditional_t<Packed,KVPacked,KVBlock>;
+    __shared__ __align__(16) KVBlock stage[Packed?1:2][2];
+    __shared__ __align__(16) KVPacked compact[Packed?2:1];
+    __shared__ uint4 codes[crowd][3][32];
+    __shared__ float2 masses[crowd][32];
+    int warp=threadIdx.x/32,warps=blockDim.x/32,l=threadIdx.x%32,r=l/4,t=l%4;
+    int g=blockIdx.y,size=a.size(),row=size==16?4:3,count=rows*size,base=(blockIdx.z*warps+warp)*16;
+    const bool idle=Packed&&base>=count;
+    auto index=[&](int i){
+        int n;
+        asm volatile("mov.u32 %0,%1;":"=r"(n):"r"(threadIdx.x));
+        n=base+n%32/4+8*i;
+        return n<count?n:-1;
+    };
+    const auto* tree=a.tree;
+    const int n_nodes=min(rows,min(tree->count,16));
+    int from=blockIdx.z*warps*16>>row,last=min(rows,((blockIdx.z+1)*warps*16+size-1)>>row)-1;
+    int d_max=0;
+    for(int u=from;u<=last;++u){
+        int du=u<n_nodes?int(tree->depth[u]):0;
+        d_max=max(d_max,du);
+    }
+    int pos=*a.pos,split=a.split;
+    int low=a.global?0:max(0,pos-(window-1));
+    int start=low/split*split+(a.first+int(blockIdx.x))*split,end=min(start+split,pos+d_max+1);
+    start=max(start,low/tile*tile);
+    auto record=[&](int n)->Mean&{
+        return out[size_t((n>>row)*a.heads+g*size+n%size)*stride+blockIdx.x];
+    };
+    if(start>=end||(a.error&&*a.error)){
+        #pragma unroll
+        for(int i=0;i<2;i++)if(int n=index(i);n>=0&&!t)record(n).mass=0;
+        return;
+    }
+    if(end<=(pos/tile)*tile&&(a.global||start>pos+15-window))return;
+    auto fetch=[&](int at,int k,int limit){
+        for(int b=0;b<2;b++){
+            uint4* dst;
+            if constexpr(Packed)dst=reinterpret_cast<uint4*>(compact+b);
+            else dst=reinterpret_cast<uint4*>(&stage[k][b]);
+            if(at+32*b<limit){
+                auto src=reinterpret_cast<const uint4*>(static_cast<const Block*>(a.kv)+a.block(at+32*b,g));
+                for(int i=threadIdx.x;i<int(sizeof(Block)/16);i+=blockDim.x)copy16(dst+i,src+i);
+            }
+        }
+    };
+    int comm_end=min(end,(pos/tile)*tile);
+    if(start<comm_end){
+        fetch(start,0,comm_end);
+        asm volatile("cp.async.commit_group;":::"memory");
+    }
+    float scale[2];
+    uint4 query[4];
+    #pragma unroll
+    for(int i=0;i<2;i++){
+        int n=max(index(i),0);
+        auto& z=q[(n>>row)*a.heads+g*size+n%size];
+        auto w=reinterpret_cast<const U*>(z.code+32*t);
+        #pragma unroll
+        for(int j=0;j<4;j++){
+            if(i){query[j].y=w[2*j];query[j].w=w[2*j+1];}
+            else{query[j].x=w[2*j];query[j].z=w[2*j+1];}
+        }
+        scale[i]=z.scale;
+    }
+    #pragma unroll
+    for(int j=0;j<3;j++)codes[warp][j][l]=query[1+j];
+    float acc[16][4]={},total[2]={};
+    masses[warp][l]={};
+    int even=r*128+t*32+r%2*16,odd=even^16;
+    #pragma unroll 1
+    for(int at=start,k=0;at<comm_end;at+=tile,k^=!Packed){
+        if constexpr(Packed){
+            asm volatile("cp.async.wait_all;":::"memory");
+            __syncthreads();
+            unpack(compact,stage[0]);
+            __syncthreads();
+            if(at+tile<comm_end)fetch(at+tile,0,comm_end);
+            asm volatile("cp.async.commit_group;":::"memory");
+        }else{
+            if(at+tile<comm_end)fetch(at+tile,k^1,comm_end);
+            asm volatile("cp.async.commit_group; cp.async.wait_group 1;":::"memory");
+            __syncthreads();
+        }
+        if(idle){__syncthreads();continue;}
+        #pragma unroll
+        for(int j=0;j<3;j++)query[1+j]=codes[warp][j][l];
+        float u[8][4],peak[2]={};
+        #pragma unroll
+        for(int o=0;o<8;o++){
+            auto& b=stage[k][o/4];
+            int key=o%4*8;
+            uint4 x=*reinterpret_cast<const uint4*>(b.k[key]+even);
+            uint4 y=*reinterpret_cast<const uint4*>(b.k[key]+odd);
+            int d[4];
+            imma(d,query[0],x.x,x.y,true);imma(d,query[1],x.z,x.w,false);
+            imma(d,query[2],y.x,y.y,false);imma(d,query[3],y.z,y.w,false);
+            float4 s=*reinterpret_cast<const float4*>(b.scale[key/2+t]);
+            #pragma unroll
+            for(int z=0;z<4;z++)u[o][z]=fmaf(float(d[z])*(z%2?s.y:s.x),scale[z/2],z%2?s.w:s.z);
+        }
+        if(!a.global&&at<=pos+d_max-window){
+            U past[2];
+            #pragma unroll
+            for(int i=0;i<2;i++){
+                int q_row=max(index(i),0)>>row;
+                int dq=q_row<n_nodes?int(tree->depth[q_row]):0;
+                past[i]=pos+dq-at-2*t;
+            }
+            #pragma unroll
+            for(int o=0;o<8;o++)
+                #pragma unroll
+                for(int z=0;z<4;z++)if(past[z/2]-(o*8+z%2)>=U(window))u[o][z]=-1e30f;
+        }
+        float2 sum=masses[warp][l];
+        float mass[2]={sum.x,sum.y};
+        #pragma unroll
+        for(int o=0;o<8;o++){
+            float2 v=*reinterpret_cast<const float2*>(stage[k][o/4].inverse+o%4*8+2*t);
+            #pragma unroll
+            for(int z=0;z<4;z++){
+                float w=u[o][z]=exp2(u[o][z]);
+                mass[z/2]=fmaf(w,z%2?v.y:v.x,mass[z/2]);
+                peak[z/2]=fmaxf(peak[z/2],w);
+            }
+        }
+        masses[warp][l]={mass[0],mass[1]};
+        float factor[2];
+        uint4 p[2];
+        #pragma unroll
+        for(int i=0;i<2;i++){
+            peak[i]=fmaxf(peak[i],__shfl_xor_sync(~0u,peak[i],1));
+            peak[i]=fmaxf(peak[i],__shfl_xor_sync(~0u,peak[i],2));
+            factor[i]=peak[i]*(1.f/255);
+            total[i]+=factor[i];
+            float inv=factor[i]>0.f?rcp(factor[i]):0.f;
+            #pragma unroll
+            for(int o=0;o<16;o++)u[o/2][2*i+o%2]=fmaf(u[o/2][2*i+o%2],inv,offset);
+        }
+        #pragma unroll
+        for(int b=0;b<2;b++)
+            #pragma unroll
+            for(int i=0;i<2;i++){
+                U w[2];
+                #pragma unroll
+                for(int j=0;j<2;j++){
+                    auto byte=[&](int o,int z){return __float_as_uint(u[4*b+2*j+o][2*i+z]);};
+                    w[j]=prmt(prmt(byte(0,0),byte(0,1),0x0040),prmt(byte(1,0),byte(1,1),0x0040),0x5410);
+                }
+                if(i){p[b].y=w[0];p[b].w=w[1];}else{p[b].x=w[0];p[b].z=w[1];}
+            }
+        #pragma unroll
+        for(int j=0;j<16;j+=2){
+            auto x=*reinterpret_cast<const uint4*>(stage[k][0].v+l*16+256*j);
+            auto y=*reinterpret_cast<const uint4*>(stage[k][1].v+l*16+256*j);
+            int d[2][4];
+            imma_u8(d[0],p[0],x.x,x.y,true);imma_u8(d[1],p[0],x.z,x.w,true);
+            imma_u8(d[0],p[1],y.x,y.y,false);imma_u8(d[1],p[1],y.z,y.w,false);
+            #pragma unroll
+            for(int i=0;i<2;i++)
+                #pragma unroll
+                for(int z=0;z<4;z++)acc[j+i][z]=fmaf(__int_as_float(d[i][z]),factor[z/2],acc[j+i][z]);
+        }
+        __syncthreads();
+    }
+    int tail_at=max(start,comm_end);
+    if(tail_at<end){
+        asm volatile("cp.async.wait_all;":::"memory");
+        __syncthreads();
+        const bool tail_has_comm=(tail_at<pos);
+        if constexpr(Packed){
+            if(tail_has_comm){
+                fetch(tail_at,0,pos);
+                asm volatile("cp.async.commit_group; cp.async.wait_all;":::"memory");
+                __syncthreads();
+                unpack(compact,stage[0]);
+                __syncthreads();
+            }
+            auto src_sh=reinterpret_cast<const uint4*>(static_cast<const KVPacked*>(a.shadow_kv)+g);
+            auto dst_sh=reinterpret_cast<uint4*>(&compact[0]);
+            for(int i=threadIdx.x;i<int(sizeof(KVPacked)/16);i+=blockDim.x)copy16(dst_sh+i,src_sh+i);
+            asm volatile("cp.async.commit_group; cp.async.wait_all;":::"memory");
+            __syncthreads();
+            unpack_one_v(&compact[0],reinterpret_cast<signed char*>(&compact[1]));
+            __syncthreads();
+        }else{
+            if(tail_has_comm)fetch(tail_at,0,pos);
+            auto src_sh=reinterpret_cast<const uint4*>(static_cast<const KVBlock*>(a.shadow_kv)+g);
+            auto dst_sh=reinterpret_cast<uint4*>(&stage[1][0]);
+            for(int i=threadIdx.x;i<int(sizeof(KVBlock)/16);i+=blockDim.x)copy16(dst_sh+i,src_sh+i);
+            asm volatile("cp.async.commit_group; cp.async.wait_all;":::"memory");
+            __syncthreads();
+        }
+        #pragma unroll 1
+        for(int at=tail_at;at<end;at+=tile){
+            if(idle){__syncthreads();continue;}
+            const bool has_comm=(at<pos);
+            const bool has_hi=(at+32<pos);
+            #pragma unroll
+            for(int j=0;j<3;j++)query[1+j]=codes[warp][j][l];
+            float u[8][4],us[2][4],peak[2]={};
+            int q_row[2],q_pos[2];
+            uint32_t q_mask[2];
+            #pragma unroll
+            for(int i=0;i<2;i++){
+                q_row[i]=max(index(i),0)>>row;
+                q_pos[i]=pos+(q_row[i]<n_nodes?int(tree->depth[q_row[i]]):0);
+                q_mask[i]=q_row[i]<n_nodes?tree->anc_mask[q_row[i]]:0u;
+            }
+            if(has_comm){
+                #pragma unroll
+                for(int o=0;o<8;o++){
+                    if(o>=4&&!has_hi){
+                        #pragma unroll
+                        for(int z=0;z<4;z++)u[o][z]=-1e30f;
+                        continue;
+                    }
+                    auto& b=stage[0][o/4];
+                    int key=o%4*8;
+                    uint4 x=*reinterpret_cast<const uint4*>(b.k[key]+even);
+                    uint4 y=*reinterpret_cast<const uint4*>(b.k[key]+odd);
+                    int d[4];
+                    imma(d,query[0],x.x,x.y,true);imma(d,query[1],x.z,x.w,false);
+                    imma(d,query[2],y.x,y.y,false);imma(d,query[3],y.z,y.w,false);
+                    float4 s=*reinterpret_cast<const float4*>(b.scale[key/2+t]);
+                    #pragma unroll
+                    for(int z=0;z<4;z++){
+                        int key_pos=at+o*8+2*t+z%2;
+                        float val=fmaf(float(d[z])*(z%2?s.y:s.x),scale[z/2],z%2?s.w:s.z);
+                        bool ok=(key_pos<pos)&&(a.global||(q_pos[z/2]-key_pos)<window);
+                        u[o][z]=ok?val:-1e30f;
+                    }
+                }
+            }
+            const signed char (*sh_k)[128]=nullptr;
+            const float (*sh_scale)[4]=nullptr;
+            const float* sh_inv=nullptr;
+            const signed char* sh_v=nullptr;
+            if constexpr(Packed){
+                sh_k=compact[0].k;
+                sh_scale=compact[0].scale;
+                sh_inv=compact[0].inverse;
+                sh_v=reinterpret_cast<const signed char*>(&compact[1]);
+            }else{
+                sh_k=stage[1][0].k;
+                sh_scale=stage[1][0].scale;
+                sh_inv=stage[1][0].inverse;
+                sh_v=stage[1][0].v;
+            }
+            #pragma unroll
+            for(int o=0;o<2;o++){
+                int key=o*8;
+                uint4 x=*reinterpret_cast<const uint4*>(sh_k[key]+even);
+                uint4 y=*reinterpret_cast<const uint4*>(sh_k[key]+odd);
+                int d[4];
+                imma(d,query[0],x.x,x.y,true);imma(d,query[1],x.z,x.w,false);
+                imma(d,query[2],y.x,y.y,false);imma(d,query[3],y.z,y.w,false);
+                float4 s=*reinterpret_cast<const float4*>(sh_scale[key/2+t]);
+                #pragma unroll
+                for(int z=0;z<4;z++){
+                    int v_node=o*8+2*t+z%2;
+                    int v_pos=(v_node<n_nodes)?(pos+int(tree->depth[v_node])):-1;
+                    bool ok=(v_node<n_nodes)&&(((q_mask[z/2]>>v_node)&1u)!=0u)&&
+                            (v_pos>=at)&&(v_pos<at+tile);
+                    float val=fmaf(float(d[z])*(z%2?s.y:s.x),scale[z/2],z%2?s.w:s.z);
+                    us[o][z]=ok?val:-1e30f;
+                }
+            }
+            float2 sum=masses[warp][l];
+            float mass[2]={sum.x,sum.y};
+            if(has_comm){
+                #pragma unroll
+                for(int o=0;o<8;o++){
+                    float2 v=(o<4||has_hi)?*reinterpret_cast<const float2*>(stage[0][o/4].inverse+o%4*8+2*t):float2{0.f,0.f};
+                    #pragma unroll
+                    for(int z=0;z<4;z++){
+                        float w=u[o][z]=exp2(u[o][z]);
+                        if(w>0.f)mass[z/2]=fmaf(w,z%2?v.y:v.x,mass[z/2]);
+                        peak[z/2]=fmaxf(peak[z/2],w);
+                    }
+                }
+            }
+            #pragma unroll
+            for(int o=0;o<2;o++){
+                #pragma unroll
+                for(int z=0;z<4;z++){
+                    float w=us[o][z]=exp2(us[o][z]);
+                    peak[z/2]=fmaxf(peak[z/2],w);
+                }
+            }
+            // Accumulate shadow ancestors into the exact sub-warp lane t = ((pos + depth) / 2) % 4
+            // in strictly increasing ancestor depth order, preserving bit-exact parity with attend().
+            const int sub_base=l&~3;
+            #pragma unroll
+            for(int o=0;o<2;o++){
+                #pragma unroll 1
+                for(int k=0;k<4;k++){
+                    const int src_lane=sub_base|k;
+                    const float w00=__shfl_sync(~0u,us[o][0],src_lane);
+                    const float w01=__shfl_sync(~0u,us[o][1],src_lane);
+                    const float w10=__shfl_sync(~0u,us[o][2],src_lane);
+                    const float w11=__shfl_sync(~0u,us[o][3],src_lane);
+                    const int vn0=o*8+2*k;
+                    if(vn0<n_nodes){
+                        const int vp0=pos+int(tree->depth[vn0]);
+                        if(((vp0>>1)&3)==t){
+                            const float iv0=sh_inv[vn0];
+                            if(w00>0.f)mass[0]=fmaf(w00,iv0,mass[0]);
+                            if(w10>0.f)mass[1]=fmaf(w10,iv0,mass[1]);
+                        }
+                    }
+                    const int vn1=vn0+1;
+                    if(vn1<n_nodes){
+                        const int vp1=pos+int(tree->depth[vn1]);
+                        if(((vp1>>1)&3)==t){
+                            const float iv1=sh_inv[vn1];
+                            if(w01>0.f)mass[0]=fmaf(w01,iv1,mass[0]);
+                            if(w11>0.f)mass[1]=fmaf(w11,iv1,mass[1]);
+                        }
+                    }
+                }
+            }
+            masses[warp][l]={mass[0],mass[1]};
+            float factor[2];
+            uint4 p[2]={{0u,0u,0u,0u},{0u,0u,0u,0u}};
+            uint4 ps{0u,0u,0u,0u};
+            #pragma unroll
+            for(int i=0;i<2;i++){
+                peak[i]=fmaxf(peak[i],__shfl_xor_sync(~0u,peak[i],1));
+                peak[i]=fmaxf(peak[i],__shfl_xor_sync(~0u,peak[i],2));
+                factor[i]=peak[i]*(1.f/255);
+                total[i]+=factor[i];
+                float inv=factor[i]>0.f?rcp(factor[i]):0.f;
+                if(has_comm){
+                    #pragma unroll
+                    for(int o=0;o<16;o++)u[o/2][2*i+o%2]=fmaf(u[o/2][2*i+o%2],inv,offset);
+                }
+                #pragma unroll
+                for(int o=0;o<4;o++)us[o/2][2*i+o%2]=fmaf(us[o/2][2*i+o%2],inv,offset);
+            }
+            if(has_comm){
+                #pragma unroll
+                for(int b=0;b<2;b++)
+                    #pragma unroll
+                    for(int i=0;i<2;i++){
+                        U w[2];
+                        #pragma unroll
+                        for(int j=0;j<2;j++){
+                            auto byte=[&](int o,int z){return __float_as_uint(u[4*b+2*j+o][2*i+z]);};
+                            w[j]=prmt(prmt(byte(0,0),byte(0,1),0x0040),prmt(byte(1,0),byte(1,1),0x0040),0x5410);
+                        }
+                        if(i){p[b].y=w[0];p[b].w=w[1];}else{p[b].x=w[0];p[b].z=w[1];}
+                    }
+            }
+            #pragma unroll
+            for(int i=0;i<2;i++){
+                auto byte=[&](int o,int z){return __float_as_uint(us[o][2*i+z]);};
+                U w0=prmt(prmt(byte(0,0),byte(0,1),0x0040),prmt(byte(1,0),byte(1,1),0x0040),0x5410);
+                if(i)ps.y=w0;else ps.x=w0;
+            }
+            #pragma unroll
+            for(int j=0;j<16;j+=2){
+                int d[2][4];
+                if(has_comm){
+                    auto x=*reinterpret_cast<const uint4*>(stage[0][0].v+l*16+256*j);
+                    imma_u8(d[0],p[0],x.x,x.y,true);imma_u8(d[1],p[0],x.z,x.w,true);
+                    if(has_hi){
+                        auto y=*reinterpret_cast<const uint4*>(stage[0][1].v+l*16+256*j);
+                        imma_u8(d[0],p[1],y.x,y.y,false);imma_u8(d[1],p[1],y.z,y.w,false);
+                    }
+                }
+                auto sv=*reinterpret_cast<const uint4*>(sh_v+l*16+256*j);
+                imma_u8(d[0],ps,sv.x,sv.y,!has_comm);imma_u8(d[1],ps,sv.z,sv.w,!has_comm);
+                #pragma unroll
+                for(int i=0;i<2;i++)
+                    #pragma unroll
+                    for(int z=0;z<4;z++)acc[j+i][z]=fmaf(__int_as_float(d[i][z]),factor[z/2],acc[j+i][z]);
+            }
+            __syncthreads();
+        }
+    }
+    float mass[2]={masses[warp][l].x,masses[warp][l].y};
+    #pragma unroll
+    for(int i=0;i<2;i++)if(int n=index(i);n>=0){
+        auto& z=record(n);
+        mass[i]+=__shfl_xor_sync(~0u,mass[i],1);
+        mass[i]+=__shfl_xor_sync(~0u,mass[i],2);
+        if(!t)z.mass=mass[i];
+        float inv=rcp(mass[i]),shift=total[i]*-offset*inv;
+        #pragma unroll
+        for(int c=0;c<4;c++){
+            half2 y[4];
+            #pragma unroll
+            for(int e=0;e<4;e++){
+                auto mean=[&](int j){return fmaf(acc[c%2*8+2*e+j][2*i+c/2],inv,shift);};
+                y[e]=__floats2half2_rn(mean(0),mean(1));
+            }
+            reinterpret_cast<uint4*>(z.y)[c*4+t]=*reinterpret_cast<const uint4*>(y);
+        }
+    }
+}
+__global__ void commit_tree_kv_split8_kernel(
+    void *const *dst_kv,void *const *src_kv,
+    const int *target_pos,const int *target_error,
+    const int *committed_count,const int8_t *path_indices,
+    int groups,bool packed_global){
+    if((target_error&&*target_error)||!committed_count)return;
+    const int count=*committed_count;
+    if(count<=0)return;
+    const int layer=blockIdx.x;
+    const int g=blockIdx.y;
+    const int d=threadIdx.x;
+    const bool is_global=(layer%4==3);
+    const bool is_packed=is_global&&packed_global;
+    const int p0=*target_pos;
+    for(int k=0;k<count;++k){
+        const int src_s=int(path_indices[k]);
+        const int dst_t=p0+k;
+        const int dst_blk=(is_global?dst_t:(dst_t%ring8))/32*groups+g;
+        const int dst_s=dst_t%32;
+        if(is_packed){
+            auto& dst=static_cast<KVPacked*>(dst_kv[layer])[dst_blk];
+            const auto& src=static_cast<const KVPacked*>(src_kv[layer])[g];
+            dst.k[dst_s][key_index(dst_s,d)]=src.k[src_s][key_index(src_s,d)];
+            if(d<64)dst.v[dst_s][d]=src.v[src_s][d];
+            if(d<8)dst.steps[dst_s][d]=src.steps[src_s][d];
+            if(d==0){
+                dst.scale[dst_s/2][dst_s%2]=src.scale[src_s/2][src_s%2];
+                dst.scale[dst_s/2][2+(dst_s%2)]=src.scale[src_s/2][2+(src_s%2)];
+                dst.inverse[dst_s]=src.inverse[src_s];
+            }
+        }else{
+            auto& dst=static_cast<KVBlock*>(dst_kv[layer])[dst_blk];
+            const auto& src=static_cast<const KVBlock*>(src_kv[layer])[g];
+            dst.k[dst_s][key_index(dst_s,d)]=src.k[src_s][key_index(src_s,d)];
+            dst.v[value_index(dst_s,d)]=src.v[value_index(src_s,d)];
+            if(d==0){
+                dst.scale[dst_s/2][dst_s%2]=src.scale[src_s/2][src_s%2];
+                dst.scale[dst_s/2][2+(dst_s%2)]=src.scale[src_s/2][2+(src_s%2)];
+                dst.inverse[dst_s]=src.inverse[src_s];
+            }
+        }
+    }
+}
 __global__ void gather(int n,int stride,bool first,Mean* p){
     int d=threadIdx.x;
     p+=size_t(blockIdx.x)*stride;
@@ -380,8 +855,18 @@ void attention8(Attention a,int rows,B* q,const B* k,const B* v,const B* gate,B*
     auto launch=[&](int splits,int stride,Mean* to){
         dim3 grid(splits,a.groups(),teams);
         auto z=reinterpret_cast<const Query*>(q);
-        if(a.packed)attend<true><<<grid,32*warps,0,st>>>(a,rows,z,to,stride);
-        else attend<false><<<grid,32*warps,0,st>>>(a,rows,z,to,stride);
+        if(a.tree){
+            if(a.packed){
+                attend<true,true><<<grid,32*warps,0,st>>>(a,rows,z,to,stride);
+                attend_tree_tail<true><<<grid,32*warps,0,st>>>(a,rows,z,to,stride);
+            }else{
+                attend<false,true><<<grid,32*warps,0,st>>>(a,rows,z,to,stride);
+                attend_tree_tail<false><<<grid,32*warps,0,st>>>(a,rows,z,to,stride);
+            }
+        }else{
+            if(a.packed)attend<true><<<grid,32*warps,0,st>>>(a,rows,z,to,stride);
+            else attend<false><<<grid,32*warps,0,st>>>(a,rows,z,to,stride);
+        }
     };
     auto last=[&](Means m){
         if(!gather_all||!gather_all(m))finish<<<vectors/8,128,0,st>>>(m,gate,out);
@@ -400,6 +885,15 @@ void attention8(Attention a,int rows,B* q,const B* k,const B* v,const B* gate,B*
             else{last({p,a.heads,m,room,false});break;}
         }
     }
+    check(cudaGetLastError());
+}
+void commit_tree_kv_split8(void *const *dst_kv,void *const *src_kv,
+                           const int *target_pos,const int *target_error,
+                           const int *committed_count,const int8_t *path_indices,
+                           int groups,bool packed_global,cudaStream_t st){
+    commit_tree_kv_split8_kernel<<<dim3(52,groups),128,0,st>>>(
+        dst_kv,src_kv,target_pos,target_error,committed_count,path_indices,
+        groups,packed_global);
     check(cudaGetLastError());
 }
 } // namespace glimmer::target

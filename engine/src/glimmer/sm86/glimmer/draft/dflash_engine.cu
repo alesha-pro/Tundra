@@ -16,7 +16,8 @@ void convolve(const B* x,const B* d,const B* b,B* y,int side,cudaStream_t st){
 }
 __global__ void pad(const State* s,const B* src,B* dst){
     int i=blockIdx.x*256+threadIdx.x;
-    dst[i]=i<s->committed_count*(5*H)?src[((i/H)%5*M+i/(5*H))*H+i%H]:B(0.f);
+    int r=i/(5*H);
+    dst[i]=r<s->committed_count?src[((i/H)%5*M+int(s->path_indices[r]))*H+i%H]:B(0.f);
 }
 __global__ void seed(const State* s,int* ids){ids[threadIdx.x]=threadIdx.x?201818:s->anchor;}
 __device__ float reduce(float v){
@@ -174,7 +175,7 @@ static void fast_swa(State* s,Cache* c,Scratch* w,int heads,float* buf,cudaStrea
     draft_merge<<<M*heads,128,0,st>>>(p,w->attention);
 }
 static cudaError_t generate(const Model& m,const Ops& o,State* s,Cache* c,Scratch* w,
-                            const Proposal* plan,cudaStream_t st){
+                            const Proposal* plan,bool pastree,cudaStream_t st){
     seed<<<1,M,0,st>>>(s,w->ids);
     auto rc=o.embed(o.user,w->ids,w->x,st);if(rc)return rc;
     auto prepare=[&](const B* g,Conv conv){
@@ -227,11 +228,12 @@ static cudaError_t generate(const Model& m,const Ops& o,State* s,Cache* c,Scratc
     }
     rms<<<M,256,0,st>>>(w->x,m.norm,w->norm);
     rc=o.head(o.user,w->norm,w->candidates,st);if(rc)return rc;
-    select(m.selector,s,w->candidates,w->norm+H,w->projected,w->lattice,w->ids,st);
+    if(pastree)select_pastree(m.selector,s,w->candidates,w->norm+H,w->projected,w->lattice,w->logp,&w->plan,M,st);
+    else select(m.selector,s,w->candidates,w->norm+H,w->projected,w->lattice,w->ids,st);
     return cudaGetLastError();
 }
-cudaError_t draft16(const Model& m,const Ops& o,State* s,Cache* c,Scratch* w,cudaStream_t st){
-    return generate(m,o,s,c,w,nullptr,st);
+cudaError_t draft16(const Model& m,const Ops& o,State* s,Cache* c,Scratch* w,cudaStream_t st,bool pastree){
+    return generate(m,o,s,c,w,nullptr,pastree,st);
 }
 cudaError_t propose(const Model& m,const Ops& o,State* s,const B* taps,Cache* c,Scratch* w,
                     Proposal plan,cudaStream_t st){
@@ -266,7 +268,7 @@ cudaError_t propose(const Model& m,const Ops& o,State* s,const B* taps,Cache* c,
             rope<true><<<dim3(8/m.parts,M),64,0,st>>>(s,w->k,l.k_norm,8/m.parts,w->v,c+i);
         }
     }
-    return generate(m,o,s,c,w,&plan,st);
+    return generate(m,o,s,c,w,&plan,plan.pastree,st);
 }
 #undef LINEAR
 }

@@ -80235,6 +80235,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_STRP_PROFILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13194,
+     "backend": "cuda-hip",
+     "fn": "value"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/FROST.md:154"
+   ],
+   "status": "rollback",
+   "owner": "",
+   "note": "A partial Qwen4 FROST cache uses calibrated ranks by default for a uniform profile. Set 0, off, false or no to disable this substitution. Explicit custom ranks stay in place.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_R9700_Q4",
    "backends": [
     "cuda-hip"
@@ -97407,7 +97437,7 @@
    "last_date": "2026-12-08",
    "status": "opt-in",
    "owner": "sycl",
-   "note": "Opt-in (=1), off by default: Battlemage FP32 TLA sparse prompt attention for INT8 KV (cap=2051) when built with third_party/sycl-tla (engine/sycl/src/prefill/prefill.cpp, #6366).",
+   "note": "Opt-in (=1), off by default: Battlemage FP32 TLA sparse prompt attention for INT8 KV (cap=2051) when built with STRATA_SYCL_TLA_ATTN (engine/sycl/src/prefill/prefill.cpp, #6366).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -103594,8 +103624,9 @@
    "family": "qwen4-35b-a3b",
    "status": "rollback",
    "default": "on",
-   "note": "Off switch of the calibrated expert profile (0.2.33): on a CUDA GGUF install setup / `strata update` / Load publishes terminal/data/qwen4_strp_ranks.bin as expert-profile-40x256.bin and migrates an unmodified uniform profile (sha 2d2b771d...) to it (golden top-1 / KL equal or slightly better, decode +4..+30% on a spilling 12 GB card; answers change at noise level). STRATA_QWEN4_STRP_PROFILE=0 (also off / false / no) in the environment those commands run in: no profile is published or migrated (the uniform profile is written when none exists), and an already-published profile is never touched in either direction. SYCL / HIP / Metal are not affected. Python-side only: no engine code reads it.",
+   "note": "Off switch of the calibrated expert profile (0.2.33): on a CUDA GGUF install setup / `strata update` / Load publishes terminal/data/qwen4_strp_ranks.bin as expert-profile-40x256.bin and migrates an unmodified uniform profile (sha 2d2b771d...) to it (golden top-1 / KL equal or slightly better, decode +4..+30% on a spilling 12 GB card; answers change at noise level). STRATA_QWEN4_STRP_PROFILE=0 (also off / false / no) in the environment those commands run in: no profile is published or migrated (the uniform profile is written when none exists), and an already-published profile is never touched in either direction. SYCL / HIP / Metal are not affected. The single-GPU CUDA server also honors this setting when a partial FROST cache starts with a uniform profile.",
    "where": {
+    "engine/src/program/generate.cpp": "RuntimeConfig::value(\"STRATA_QWEN4_STRP_PROFILE\")",
     "terminal/strata_control/qwen4_family.py": "STRP_PROFILE_ENV = \"STRATA_QWEN4_STRP_PROFILE\""
    }
   },

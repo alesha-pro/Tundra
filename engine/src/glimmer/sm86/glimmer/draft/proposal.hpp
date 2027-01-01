@@ -13,7 +13,7 @@ namespace glimmer::draft {
 struct Proposal {
     float* scratch; // >=9 MiB (34 x 16 x 32 x 520 bytes), cudaMalloc aligned, only during this call
     const comm::Rank* pair=nullptr;
-    bool joint=true,fast_attention=false,split_fc=true,split_conv=false;
+    bool joint=true,fast_attention=false,split_fc=true,split_conv=false,pastree=false;
 };
 cudaError_t propose(const Model&,const Ops&,State*,const B* taps,Cache*,Scratch*,
                     Proposal,cudaStream_t);

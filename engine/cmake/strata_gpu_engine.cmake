@@ -447,6 +447,23 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         -Wl,--wrap=cudaMemGetInfo -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost)
       add_test(NAME split_lend_complement_test COMMAND split_lend_complement_test)
       set_tests_properties(split_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+      if(STRATA_GEOMETRY STREQUAL "q4_lite")
+        # STRATA_TOPK_SPLIT_AT when a window graph finds no VRAM: the verifier's own capture path, no GPU needed
+        add_executable(qsa_topk_fallback_test tests/core/qsa_topk_fallback_test.cpp)
+        target_link_libraries(qsa_topk_fallback_test PRIVATE strata_engine)
+        foreach(fn IN ITEMS GetDevice GetDeviceCount GetDeviceProperties GetDeviceProperties_v2 DeviceGetAttribute
+                GetLastError PeekAtLastError MemGetInfo Malloc Free HostAlloc FreeHost HostGetDevicePointer Memset
+                MemsetAsync Memcpy MemcpyAsync StreamCreateWithFlags StreamDestroy StreamSynchronize StreamQuery
+                StreamWaitEvent StreamBeginCapture StreamEndCapture EventCreate EventCreateWithFlags EventDestroy
+                EventRecord GetSymbolAddress LaunchKernel GraphInstantiate GraphUpload GraphLaunch GraphDestroy
+                GraphExecDestroy)
+          target_link_options(qsa_topk_fallback_test PRIVATE -Wl,--wrap=cuda${fn})
+        endforeach()
+        add_test(NAME qsa_topk_fallback_test COMMAND qsa_topk_fallback_test)
+        add_test(NAME qsa_topk_fallback_test_select_long COMMAND qsa_topk_fallback_test --select-long)
+        set_tests_properties(qsa_topk_fallback_test qsa_topk_fallback_test_select_long PROPERTIES
+          ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+      endif()
     endif()
   endif()
   # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
@@ -472,6 +489,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(expert_layout_test PRIVATE strata_engine)
     add_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
     set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
+    if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY MATCHES "^(q4_lite|flash_next)$")
+      add_executable(expert_geometry_test tests/core/expert_geometry_test.cpp)
+      target_link_libraries(expert_geometry_test PRIVATE strata_engine)
+      add_test(NAME expert_geometry_test COMMAND expert_geometry_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts/iq3_s.txt)
+    endif()
     add_executable(unsloth_ud35_test tests/core/unsloth_ud35_test.cpp)
     target_link_libraries(unsloth_ud35_test PRIVATE strata_engine)
     add_test(NAME unsloth_ud35_test COMMAND unsloth_ud35_test)

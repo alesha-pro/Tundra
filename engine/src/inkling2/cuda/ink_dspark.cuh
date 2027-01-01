@@ -1200,6 +1200,7 @@ struct InkDSpark {
     int  ms_ctx_cap[3]   = {0, 0, 0};
     int  ms_frnn_cap     = 16;
     int  ms_k_cand       = 64;
+    bool    ms_ctx_in_vram  = false;
     void*   ms_ctx_k_raw[3] = {};
     void*   ms_ctx_v_raw[3] = {};
     __half* ms_ctx_k[3]     = {};
@@ -1222,9 +1223,11 @@ struct InkDSpark {
     float   *ms_cand_base = nullptr;    // [ms_max_slots, 7, ms_k_cand]
     int32_t *ms_slot_ids = nullptr, *ms_apos = nullptr, *ms_anchor_ids = nullptr, *ms_pos = nullptr;
     int32_t *ms_prev_toks = nullptr, *ms_out_drafts = nullptr;
+    float   *ms_out_probs = nullptr;    // [ms_max_slots, 7] top-1 softmax confidence per draft step
     int32_t *ms_ing_slots = nullptr, *ms_ing_pos = nullptr, *ms_ing_rows = nullptr;
     float   *ms_taps_comp[4] = {};      // [r.max_batch, 2304] compact taps for multi-slot ingest
     int32_t *h_ms_drafts   = nullptr;   // pinned [ms_max_slots, 7]
+    float   *h_ms_probs    = nullptr;   // pinned [ms_max_slots, 7]
     int32_t *h_ms_meta     = nullptr;   // pinned scratch for draft_block8_batched
     int32_t *h_ms_ing_meta = nullptr;   // 64-slot ring buffer for ingest_taps_slots/selected (zero async overwrite across 64 slots!)
     size_t   ms_ing_ring_stride = 0;
@@ -1568,12 +1571,12 @@ struct InkDSpark {
             }
         }
         ready = true;
-        if (ink_rtx5060ti_cfg(m.primary_gpu).c64_spec && r.max_slots >= 2) {
+        if ((ink_rtx5060ti_cfg(m.primary_gpu).c64_spec || m.sm_cc >= 80) && r.max_slots >= 2) {
             init_multislot(r.max_slots, ctx);
         }
     }
 
-    // Opt-in Multi-Slot Batched DSpark Initialization (0 MiB VRAM for 64-slot KV via mapped host RAM!)
+    // Multi-Slot Batched DSpark Initialization (VRAM FP16 KV when fits on Ampere+, else mapped host RAM!)
     void init_multislot(int slots, int ctx) {
         if (multislot_ready || slots < 2 || !m.unembed_screen.ready) return;
         ms_max_slots = slots;
@@ -1581,12 +1584,40 @@ struct InkDSpark {
         ms_frnn_cap = 4;
         const int swa_c = std::min(ctx, m.man.c.dspark_swa_win + 64);
         const int glb_c = std::min(ctx, 4096);
-        bool ok = true;
-        for (int il = 0; il < 3 && ok; ++il) {
+        size_t total_kv_bytes = 0;
+        for (int il = 0; il < 3; ++il) {
             ms_ctx_cap[il] = (m.man.c.dspark_is_swa[il] != 0) ? swa_c : glb_c;
-            const size_t elems = (size_t)ms_max_slots * ms_ctx_cap[il] * kInkKVHeads * kInkHeadDim;
-            ok = InkCudaRunner::alloc_mapped_host<__half>(elems, ms_ctx_k_raw[il], ms_ctx_k[il])
-              && InkCudaRunner::alloc_mapped_host<__half>(elems, ms_ctx_v_raw[il], ms_ctx_v[il]);
+            total_kv_bytes += 2u * (size_t)ms_max_slots * ms_ctx_cap[il] * kInkKVHeads * kInkHeadDim * sizeof(__half);
+        }
+        bool ok = true;
+        ms_ctx_in_vram = false;
+        if (m.sm_cc >= 80 && !m.all_sf4_vram && !ink_rtx5060ti_cfg(m.primary_gpu).c64_spec) {
+            size_t vf_kv = 0, vt_kv = 0;
+            if (ink_cuda_mem_info(&vf_kv, &vt_kv, m.primary_gpu) == cudaSuccess &&
+                vf_kv > total_kv_bytes + (512ull << 20)) {
+                bool vok = true;
+                for (int il = 0; il < 3 && vok; ++il) {
+                    const size_t bytes = (size_t)ms_max_slots * ms_ctx_cap[il] * kInkKVHeads * kInkHeadDim * sizeof(__half);
+                    vok = (cudaMalloc(&ms_ctx_k[il], bytes) == cudaSuccess)
+                       && (cudaMalloc(&ms_ctx_v[il], bytes) == cudaSuccess);
+                }
+                if (vok) {
+                    ms_ctx_in_vram = true;
+                } else {
+                    (void)cudaGetLastError();
+                    for (int il = 0; il < 3; ++il) {
+                        if (ms_ctx_k[il]) { cudaFree(ms_ctx_k[il]); ms_ctx_k[il] = nullptr; }
+                        if (ms_ctx_v[il]) { cudaFree(ms_ctx_v[il]); ms_ctx_v[il] = nullptr; }
+                    }
+                }
+            }
+        }
+        if (!ms_ctx_in_vram) {
+            for (int il = 0; il < 3 && ok; ++il) {
+                const size_t elems = (size_t)ms_max_slots * ms_ctx_cap[il] * kInkKVHeads * kInkHeadDim;
+                ok = InkCudaRunner::alloc_mapped_host<__half>(elems, ms_ctx_k_raw[il], ms_ctx_k[il])
+                  && InkCudaRunner::alloc_mapped_host<__half>(elems, ms_ctx_v_raw[il], ms_ctx_v[il]);
+            }
         }
         if (!ok) {
             free_multislot();
@@ -1596,7 +1627,9 @@ struct InkDSpark {
         constexpr int kMCh = kBCh * kInkDsparkBlock;  // 256
         try {
             const int V_u = (m.unembed_screen.V_pad > 0) ? m.unembed_screen.V_pad : m.man.c.vocab_unpadded;
-            const int max_kd = std::max(3, ink_rtx5060ti_cfg(m.primary_gpu).c64_draft_k);
+            const int max_kd = ink_rtx5060ti_cfg(m.primary_gpu).c64_spec
+                ? std::max(3, ink_rtx5060ti_cfg(m.primary_gpu).c64_draft_k)
+                : 7;
             const int R_pad = ((std::max(r.max_batch, ms_max_slots * max_kd) + 3) / 4) * 4;
             ms_vt_nom = ((V_u + 7) / 8 + 3) & ~3;
             const bool want_tc_scr = (m.sm_cc >= 75 && (V_u % 4 == 0) && ms_vt_nom > 0);
@@ -1637,6 +1670,7 @@ struct InkDSpark {
                 al(ms_pos,         (size_t)kMCh);
                 al(ms_prev_toks,   (size_t)ms_max_slots);
                 al(ms_out_drafts,  (size_t)ms_max_slots * 7);
+                al(ms_out_probs,   (size_t)ms_max_slots * 7);
                 al(ms_ing_slots,   ing_cap);
                 al(ms_ing_pos,     ing_cap);
                 al(ms_ing_rows,    ing_cap);
@@ -1732,13 +1766,15 @@ struct InkDSpark {
                 }
             }
             h_ms_drafts        = halloc_pinned<int32_t>((size_t)ms_max_slots * 7);
+            h_ms_probs         = halloc_pinned<float>((size_t)ms_max_slots * 7);
             h_ms_meta          = halloc_pinned<int32_t>(ing_cap * 3 + 256);
             ms_ing_ring_stride = ing_cap * 3 + 64;
             ms_ing_ring_idx    = 0;
             h_ms_ing_meta      = halloc_pinned<int32_t>(64ull * ms_ing_ring_stride);
             multislot_ready = true;
-            std::fprintf(stderr, "[Ink5060Ti] Multi-slot batched DSpark ready (%d slots, %.1f MiB slab, SWA=%d / Glob=%d mapped host KV)\n",
-                         ms_max_slots, (double)slab_off / 1048576.0, swa_c, glb_c);
+            std::fprintf(stderr, "[InkDSpark] Multi-slot batched DSpark ready (%d slots, %.1f MiB slab, SWA=%d / Glob=%d %s KV)\n",
+                         ms_max_slots, (double)slab_off / 1048576.0, swa_c, glb_c,
+                         ms_ctx_in_vram ? "VRAM FP16" : "mapped host");
         } catch (...) {
             (void)cudaGetLastError();
             free_multislot();
@@ -1788,10 +1824,48 @@ struct InkDSpark {
                 k_ink_kv_write<<<g, 128, 0, r.st>>>(d_kc_tmp, d_vc_tmp, ms_ing_slots, 0, ms_ing_pos, desc, cap);
             }
         }
-        k_dspark_mix_taps_ring_slots<<<cap, 256, 0, r.st>>>(
-            taps[0], taps[1], taps[2], taps[3], fw, 3,
-            (const float*)m.trunk_ptr("dspark.markov_head.dflare_norm.weight"),
-            ms_f_rnn, ms_ing_slots, 0, ms_ing_pos, ms_frnn_cap, cap);
+        // Deduplicate (slot, pos % ms_frnn_cap) so every out_ring entry has strictly ONE writer (fixes intra-slot global-memory race).
+        bool ring_unique = true;
+        std::vector<int32_t> ring_owner((size_t)ms_max_slots * (size_t)ms_frnn_cap, -1);
+        for (int i = 0; i < cap; ++i) {
+            const int sl = h_slots[i];
+            if (sl < 0 || sl >= ms_max_slots) continue;
+            const int ri = ((h_pos[i] % ms_frnn_cap) + ms_frnn_cap) % ms_frnn_cap;
+            int32_t& prev = ring_owner[(size_t)sl * ms_frnn_cap + ri];
+            if (prev >= 0) ring_unique = false;
+            prev = i;
+        }
+        if (ring_unique) {
+            k_dspark_mix_taps_ring_slots<<<cap, 256, 0, r.st>>>(
+                taps[0], taps[1], taps[2], taps[3], fw, 3,
+                (const float*)m.trunk_ptr("dspark.markov_head.dflare_norm.weight"),
+                ms_f_rnn, ms_ing_slots, 0, ms_ing_pos, ms_frnn_cap, cap, nullptr);
+        } else {
+            int32_t* ring_buf = h_ms_ing_meta + (ms_ing_ring_idx++ & 63ull) * ms_ing_ring_stride;
+            int n_ring = 0;
+            for (int32_t idx : ring_owner) {
+                if (idx >= 0) {
+                    ring_buf[n_ring] = idx;
+                    ++n_ring;
+                }
+            }
+            if (n_ring > 0) {
+                int32_t* r_sl = ring_buf + n_ring;
+                int32_t* r_ps = ring_buf + 2 * n_ring;
+                for (int k = 0; k < n_ring; ++k) {
+                    const int idx = ring_buf[k];
+                    r_sl[k] = h_slots[idx];
+                    r_ps[k] = h_pos[idx];
+                }
+                INK_CK(cudaMemcpyAsync(ms_ing_rows,  ring_buf, (size_t)n_ring * 4, cudaMemcpyHostToDevice, r.st));
+                INK_CK(cudaMemcpyAsync(ms_ing_slots, r_sl,     (size_t)n_ring * 4, cudaMemcpyHostToDevice, r.st));
+                INK_CK(cudaMemcpyAsync(ms_ing_pos,   r_ps,     (size_t)n_ring * 4, cudaMemcpyHostToDevice, r.st));
+                k_dspark_mix_taps_ring_slots<<<n_ring, 256, 0, r.st>>>(
+                    taps[0], taps[1], taps[2], taps[3], fw, 3,
+                    (const float*)m.trunk_ptr("dspark.markov_head.dflare_norm.weight"),
+                    ms_f_rnn, ms_ing_slots, 0, ms_ing_pos, ms_frnn_cap, n_ring, ms_ing_rows);
+            }
+        }
     }
 
     // Compact selected rows `h_src_rows[0..n_tot-1]` from r.d_taps[0..3] and ingest into multi-slot DSpark!
@@ -1809,17 +1883,20 @@ struct InkDSpark {
     }
 
     // Batched Multi-Slot Block-8 Drafting: drafts k_draft (1..7) tokens for each of B concurrent slots (B <= 64)!
+    // Optional `out_probs_7` receives [B, 7] top-1 softmax probabilities over K_cand for adaptive confidence draft length.
     void draft_block8_batched(
         int B,
         const int32_t* h_slots,
         const int32_t* h_anchor_toks,
         const int32_t* h_apos,
         int32_t* out_drafts_7,
-        int k_draft = 7) {
+        int k_draft = 7,
+        float* out_probs_7 = nullptr) {
         if (df2) {
-            std::vector<float> conf((size_t)std::max(1, B) * 7);
+            std::vector<float> conf((size_t)std::max(1, B) * 7, 1.0f);
             if (B > 0 && !df2->draft(B, h_slots, h_anchor_toks, h_apos, out_drafts_7, conf.data()))
                 for (int i = 0; i < B * 7; ++i) out_drafts_7[i] = h_anchor_toks[i / 7];
+            if (out_probs_7 && B > 0) std::memcpy(out_probs_7, conf.data(), (size_t)B * 7 * sizeof(float));
             return;
         }
         if (!multislot_ready || B <= 0) return;
@@ -1839,8 +1916,10 @@ struct InkDSpark {
             (const float*)m.trunk_ptr("dspark.mask_embed"),
             ms_anchor_ids, ms_cur, B);
 
-        // 2. Run 3-layer Block-8 Transformer in chunks of B_ch = 32 slots (256 rows -> 2x fewer weight reads & full INT8 TC!)
-        constexpr int kBCh = 32;
+        // 2. Run 3-layer Block-8 Transformer in chunks capped by BOTH kBCh=32 AND actual r.d_x_bf16_elems scratch capacity!
+        // Down projection requires bc * 8 * kInkDsparkInter elements in r.d_x_bf16 (prevents OOB when max_batch < 256).
+        const int max_b_scr = std::max(1, (int)(r.d_x_bf16_elems / ((size_t)kInkDsparkBlock * (size_t)kInkDsparkInter)));
+        const int kBCh = std::min(32, max_b_scr);
         const int V = m.man.c.vocab_unpadded;
         for (int b0 = 0; b0 < B; b0 += kBCh) {
             const int bc = std::min(kBCh, B - b0);
@@ -1961,11 +2040,18 @@ struct InkDSpark {
                 m.unembed_screen.q8, m.unembed_screen.sc, ms_corr, ms_cand_ids, s, cand_stride, ms_k_cand, B, ms_cand_scores);
             }
             k_dspark_top1_reduce_slots<<<B, 256, 0, r.st>>>(
-                ms_cand_scores, ms_cand_ids, s, cand_stride, ms_k_cand, B, ms_prev_toks, ms_out_drafts);
+                ms_cand_scores, ms_cand_ids, s, cand_stride, ms_k_cand, B, ms_prev_toks, ms_out_drafts,
+                out_probs_7 ? ms_out_probs : nullptr);
         }
         INK_CK(cudaMemcpyAsync(h_ms_drafts, ms_out_drafts, (size_t)B * 7 * 4, cudaMemcpyDeviceToHost, r.st));
+        if (out_probs_7) {
+            INK_CK(cudaMemcpyAsync(h_ms_probs, ms_out_probs, (size_t)B * 7 * sizeof(float), cudaMemcpyDeviceToHost, r.st));
+        }
         INK_CK(cudaStreamSynchronize(r.st));
         std::memcpy(out_drafts_7, h_ms_drafts, (size_t)B * 7 * 4);
+        if (out_probs_7) {
+            std::memcpy(out_probs_7, h_ms_probs, (size_t)B * 7 * sizeof(float));
+        }
     }
 
     void free_multislot() {
@@ -1975,6 +2061,10 @@ struct InkDSpark {
         if (ms_vram_kv_slab) { cudaFree(ms_vram_kv_slab); ms_vram_kv_slab = nullptr; }
         ms_vram_cap = 0;
         for (int il = 0; il < 3; ++il) {
+            if (ms_ctx_in_vram) {
+                if (ms_ctx_k[il]) { cudaFree(ms_ctx_k[il]); ms_ctx_k[il] = nullptr; }
+                if (ms_ctx_v[il]) { cudaFree(ms_ctx_v[il]); ms_ctx_v[il] = nullptr; }
+            }
             if (ms_ctx_k_raw[il])    { cudaFreeHost(ms_ctx_k_raw[il]);    ms_ctx_k_raw[il]    = nullptr; }
             if (ms_ctx_v_raw[il])    { cudaFreeHost(ms_ctx_v_raw[il]);    ms_ctx_v_raw[il]    = nullptr; }
             if (ms_tail_k_raw[il])   { cudaFreeHost(ms_tail_k_raw[il]);   ms_tail_k_raw[il]   = nullptr; }
@@ -1984,14 +2074,16 @@ struct InkDSpark {
             ms_ctx_k[il] = nullptr; ms_ctx_v[il] = nullptr;
             ms_kv_desc[il] = {}; ms_host_tail[il] = 0;
         }
+        ms_ctx_in_vram = false;
         fr(ms_f_rnn); fr(ms_cur); fr(ms_h); fr(ms_q); fr(ms_k); fr(ms_v);
         fr(ms_qkv_fused); fr(ms_gu_fused); fr(ms_attn_out); fr(ms_proj); fr(ms_act);
         fr(ms_rnn_state); fr(ms_rnn_joint); fr(ms_rnn_proj); fr(ms_rnn_lat);
         fr(ms_corr); fr(ms_cand_scores); fr(ms_cand_ids); fr(ms_cand_base);
         fr(ms_slot_ids); fr(ms_apos); fr(ms_anchor_ids); fr(ms_pos);
-        fr(ms_prev_toks); fr(ms_out_drafts); fr(ms_ing_slots); fr(ms_ing_pos); fr(ms_ing_rows);
+        fr(ms_prev_toks); fr(ms_out_drafts); fr(ms_out_probs); fr(ms_ing_slots); fr(ms_ing_pos); fr(ms_ing_rows);
         for (int t = 0; t < 4; ++t) fr(ms_taps_comp[t]);
         if (h_ms_drafts)   { cudaFreeHost(h_ms_drafts);   h_ms_drafts   = nullptr; }
+        if (h_ms_probs)    { cudaFreeHost(h_ms_probs);    h_ms_probs    = nullptr; }
         if (h_ms_meta)     { cudaFreeHost(h_ms_meta);     h_ms_meta     = nullptr; }
         if (h_ms_ing_meta) { cudaFreeHost(h_ms_ing_meta); h_ms_ing_meta = nullptr; }
         fr(ms_h_q8); fr(ms_h_sc); fr(ms_tile_i32); fr(ms_top_tmp_ids); fr(ms_top_tmp_vals);

@@ -5,6 +5,14 @@
 // nearest even; E4M3 (OCP "fn": no infinities, max 448) decoded exactly, rounded to nearest even and saturated.
 #pragma once
 
+// Only the overflowing sm_86 tiles need extra registers. Raising the
+// budget for every tile would cost occupancy in the spill-free kernels.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#define DS4_ACCUM_BOUNDS(n, blocks) __launch_bounds__(n, int(blocks))
+#else
+#define DS4_ACCUM_BOUNDS(n, blocks) __launch_bounds__(n)
+#endif
+
 #include <cstdint>
 #include <cuda_runtime.h>
 #if !defined(STRATA_USE_HIP)

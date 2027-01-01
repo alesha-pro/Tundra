@@ -113,9 +113,11 @@ inline std::string kqp_find_strp_profile(const std::string& profile_hint, const 
     if (!exe_path.empty()) {
         auto ed = std::filesystem::path(exe_path).parent_path();
         dirs.push_back(ed);
+        dirs.push_back(ed / "terminal" / "data");
         dirs.push_back(ed.parent_path() / "terminal" / "data");
         dirs.push_back(ed.parent_path() / "src" / "terminal" / "data");
         dirs.push_back(ed.parent_path().parent_path() / "terminal" / "data");
+        dirs.push_back(ed.parent_path().parent_path().parent_path() / "terminal" / "data");
     }
     if (!pack_hint.empty()) {
         auto pd = std::filesystem::path(pack_hint);

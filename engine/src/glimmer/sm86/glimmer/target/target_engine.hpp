@@ -16,7 +16,7 @@ struct Config {
     const float* add_prefill_scale=nullptr;
     const float* add_decode_scales=nullptr;
     uint64_t add_layer_mask=0;
-    bool no_row_quant=false,no_quant=false,fused=false,wide_a8=false;
+    bool no_row_quant=false,no_quant=false,fused=false,wide_a8=false,gathered_tp=false,fast_swiglu=false;
     void* user=nullptr;
     bool (*residual)(void*,int,void*,int,void*)=nullptr;
 };
@@ -44,6 +44,9 @@ struct Workspace {
     int split8=0; // positions per split of global 8-bit attention, 0 for the BF16 kernels
     bool packed=false; // with split8, 4-bit global keys and values
     KvFormat kv_fmt=KvFormat::Q4; // global KV storage format when split8 == 0
+    void *shadow_keys[52]{},*shadow_values[52]{}; // staged tree KV per layer
+    void **d_keys=nullptr,**d_values=nullptr;     // device pointer tables [52]
+    void **d_shadow_keys=nullptr,**d_shadow_values=nullptr; // device pointer tables [52]
 };
 enum class Op { qkvg,o,gate_up,down,head };
 // Adapter enqueues only. Input x,z are compact [rows,width]. Write BF16 Q,K,V,
@@ -67,10 +70,15 @@ class Engine {
     Linear &linear;
 public:
     Engine(Config,Workspace,Linear&); // initialize outside capture
+    void set_bucket(int b) noexcept { if(b>=1&&b<=1048576) c.bucket=b; }
     // Caller supplies normalized embeddings in res. One shadow at a time.
     // Without output, 8-bit attention stops at the last keys and values:
     // taps are complete, but res and x are not, and there is no head.
-    void shadow(int rows,cudaStream_t,bool output=true,bool is_prefill=false);
+    void shadow(int rows,cudaStream_t,bool output=true,bool is_prefill=false,
+                const draft::TreePlan *tree=nullptr);
+    // Commit accepted non-contiguous tree KV entries from shadow buffers and advance pos.
+    void commit_tree(const int *committed_count,const int8_t *path_indices,
+                     const int *commit_k,cudaStream_t);
     // k = accepted guesses, plus one implicit anchor. Device k for graph replay.
     void commit(const int *k,cudaStream_t);
     void commit(int k,cudaStream_t);
@@ -94,4 +102,6 @@ public:
 // A failed begin poisons the state. Cache writes must not use invalid positions.
 void begin(State*,int rows,int bucket,cudaStream_t);
 void finish(State*,int k,const int *device_k,bool rollback,cudaStream_t);
+void steer_prefill_residual(int m,int layer,const Config&,B* res,const B* gain,
+                            B* out,Quant z,bool final_layer,cudaStream_t);
 }

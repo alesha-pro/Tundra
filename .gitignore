@@ -127,3 +127,7 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# Local private agent instructions (never commit)
+AGENTS.md
+AGENTS.local.md

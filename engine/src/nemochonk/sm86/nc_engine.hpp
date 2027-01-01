@@ -6,6 +6,7 @@
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
+#include "../nc_sampling.hpp"
 
 #include <tundra/core/additive_cvec.hpp>
 
@@ -16,10 +17,16 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
 namespace strata::nemochonk {
+
+enum class NcKvPlace : uint8_t {
+    VRAM = 0,
+    RAM  = 1,
+};
 
 // Borrowed for the callback only. Target is a trunk MoE ordinal, not a
 // checkpoint layer. Confidence is normalized sigmoid mass, not P(hit).
@@ -48,12 +55,24 @@ struct NcEngineOpts {
     std::string mmproj_path;
     std::string vision_mode = "auto";
     static constexpr int lookup_min_match = 0;
-    static constexpr bool mtp_sample = false;
+    bool mtp_sample = false;               // opt-in (or auto in --weights fast) stochastic MTP for T > 0
+    bool mtp_sample_explicit = false;
     std::string model_dir;
+    std::string weights_mode = "original"; // "original" (bit-accurate baseline) or "fast"
+    int fast_gdp = -1;                     // -1=auto from weights_mode, 0=off, 1=INT8 g128 on 32 GDP layers
+    NcKvPlace kv_place = NcKvPlace::VRAM;  // VRAM or RAM (pinned mapped host K/V, GPU indexer)
+    bool kv_place_explicit = false;        // true when user passed --kv-place explicitly
+    int tp_size = 0;                       // 0=auto, 1=single/split, 2|3|4=multi-GPU TP
+    int sparse_w2 = -1;                    // -1=auto from weights_mode, 0=off, 1=W2ColMXFP4 + W2ColI8 + W4A8 prefill
+    int fast_head = -1;                    // -1=auto from weights_mode, 0=off, 1=certified 4-bit LM head
+    int promote_live = -1;                 // -1=auto from weights_mode, 0=off, 1=live expert promotion
+    bool use_heat_prior = false;           // seed partial VRAM slots with static routing prior
     std::string dense_quant = "bf16";
+    bool dense_quant_explicit = false;
     std::string placement = "auto";
     bool tp_replicate_shared = true;
     std::string tp_wire = "fp32";
+    bool tp_wire_explicit = false;
     int tp_mx_q8 = -1;          // -1 follows q8all or Q6, 0 BF16 or 1 Q8 for routed decode and verification.
     bool tp_wy = true;
     bool tp_pack = true;
@@ -64,7 +83,9 @@ struct NcEngineOpts {
     bool tp_wide_verify = true;
     bool tp_measure_launch = false;
     bool tp_rsag = false;
+    bool tp_rsag_explicit = false;
     bool tp_pp_bf16 = false;     // Only the long prefill exchanges.
+    bool tp_pp_bf16_explicit = false;
     int tp_stripes = 32;
     bool graphs = false;
     bool stable = false;
@@ -96,6 +117,7 @@ struct NcEngineOpts {
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 262144;               // max KV context length
     int max_chunk = 256;                // max prefill chunk size
+    bool chunk_explicit = false;        // true when user passed --chunk explicitly
     NcKvType kv_type = NcKvType::BF16;  // one layout for K, V and index, including MTP
     double vram_reserve_gib = -1.0;     // auto: smaller reserve only on split-fast
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
@@ -115,6 +137,8 @@ struct NcEngineOpts {
     bool cvec_gate_explicit = false;
     int cvec_deadline = 0;
     bool cvec_deadline_explicit = false;
+    std::vector<std::pair<std::string, float>> lora_specs; // repeatable --lora path[:scale]
+    bool lora_serve_mode = false;                          // stage scale==0 adapters for dynamic HTTP lora_scales
     bool quiet = false;
 
     double effective_reserve_gib() const {
@@ -127,8 +151,27 @@ struct NcEngineOpts {
 #endif
     }
 
+    bool eff_fast_gdp() const {
+        return fast_gdp >= 0 ? (fast_gdp != 0) : (weights_mode == "fast");
+    }
+    bool eff_sparse_w2() const {
+        return sparse_w2 >= 0 ? (sparse_w2 != 0) : (weights_mode == "fast");
+    }
+    bool eff_fast_head() const {
+        return fast_head >= 0 ? (fast_head != 0) : (weights_mode == "fast");
+    }
+    bool eff_promote_live() const {
+        return !freeze_cache && (promote_live >= 0 ? (promote_live != 0) : (weights_mode == "fast"));
+    }
+    bool eff_heat_prior() const {
+        return use_heat_prior || (weights_mode == "fast" && expert_profile.empty());
+    }
+
     void resolve_freeze() {
-        if (freeze_cache) cache_budget = cache_warm = stage_warm = promote_thresh = 0;
+        if (freeze_cache) {
+            cache_budget = cache_warm = stage_warm = promote_thresh = 0;
+            promote_live = 0;
+        }
     }
 };
 
@@ -144,6 +187,7 @@ struct NcStats {
     uint64_t mtp_steps = 0;
     uint64_t cpu_groups = 0, draft_misses = 0, draft_lookups = 0, draft_calls = 0;
     uint64_t widths[4] = {}, reload_bytes = 0;
+    uint64_t graph_steps = 0, pipe_chunks = 0;   // recorded steps, prompt chunks that overlapped
     double draft_ms = 0, verify_ms = 0, hot_ms = 0, wait_ms = 0, draft_wait_ms = 0;
     uint64_t four_windows = 0, four_misses = 0, four_groups = 0;
     double four_hot_ms = 0, four_verify_ms = 0;
@@ -152,6 +196,12 @@ struct NcStats {
         *this = NcStats{};
     }
 };
+
+// Prompt tokens to hand over in one call. The GPUs only overlap within a call, so a pipelined
+// prompt goes eight chunks at a time. A stop request and the progress line wait for the call.
+inline int nc_prefill_span(const NcEngineOpts& o) {
+    return std::max(1, o.max_chunk) * (o.graphs && o.split_pipe ? 8 : 1);
+}
 
 struct NcPlacementSummary {
     int num_gpus = 1;
@@ -207,11 +257,17 @@ public:
     bool encode_image_url(const std::string&,std::vector<uint16_t>&,int&,std::string&) const;
     bool forward_embeddings_bf16(const uint16_t*,int,bool,std::vector<float>*,int*,std::string&);
     bool forward_and_sample(const int*,int,float,float,float,int,uint64_t,int*,std::string&);
+    bool forward_and_sample_rng(const int*,int,const NcSamplingParams&,std::mt19937_64&,int*,std::string&);
+    bool step_mtp_sample_impl(int last_token, int depth, const NcSamplingParams& sp,
+                              std::mt19937_64& rng, std::vector<int>& out_tokens,
+                              std::string& err, int max_drafts = -1,
+                              tundra::core::ReasoningGate* cvec_gate = nullptr);
     template<class Params, class RNG>
-    bool step_mtp_sample(int,int,const Params&,RNG&,std::vector<int>&,std::string& err,int = -1,
-                         tundra::core::ReasoningGate* = nullptr) {
-        err = "SM86 supports speculative decoding only for greedy generation";
-        return false;
+    bool step_mtp_sample(int last_token, int depth, const Params& sp, RNG& rng,
+                         std::vector<int>& out_tokens, std::string& err, int max_drafts = -1,
+                         tundra::core::ReasoningGate* cvec_gate = nullptr) {
+        NcSamplingParams p{sp.temp, sp.top_p, sp.min_p, sp.top_k};
+        return step_mtp_sample_impl(last_token, depth, p, rng, out_tokens, err, max_drafts, cvec_gate);
     }
 
     // Process a batch of tokens (prefill chunk or single decode token).
@@ -238,6 +294,13 @@ public:
     void set_additive_cvec_uniform_scale(float alpha);
     void set_cvec_cache_key(uint64_t key);
 
+    // Runtime GGUF LoRA controls (zero-impact bit-exact when unset or all scales == 0).
+    bool set_lora_scales(const std::vector<float>& scales, std::string& err);
+    std::size_t lora_loaded_count() const;
+    std::vector<float> lora_default_scales() const;
+    std::string info_lora_adapters() const;
+    uint64_t lora_digest() const;
+
     // Teacher-forced quality check. Run the actual draft+verify graph,
     // expose its first target distribution, and commit exactly one row.
     bool score_mtp(int token,int depth,std::vector<float>& logits,int& best,std::string& err);
@@ -248,6 +311,7 @@ public:
     void reset_stats() { stats_.reset(); }
     int cur_pos() const { return cur_pos_; }
     int max_chunk() const { return opts_.max_chunk; }
+    int prefill_span() const { return nc_prefill_span(opts_); }
     int max_ctx() const { return opts_.max_ctx; }
 
 private:
@@ -255,10 +319,15 @@ private:
     bool step_split(int token,int depth,std::vector<int>& out,std::string& err,
                     std::vector<float>* first_logits,
                     tundra::core::ReasoningGate* cvec_gate = nullptr);
+    bool step_split_sample(int token, int depth, const NcSamplingParams& sp,
+                           std::mt19937_64& rng, std::vector<int>& out, std::string& err,
+                           tundra::core::ReasoningGate* cvec_gate = nullptr);
     struct Tp;
     std::unique_ptr<Tp> tp_;
     struct Cvec;
-    bool load_local(const NcEngineOpts&,int,std::string&,const Cvec* shared_cvec=nullptr);
+    struct LoraData;
+    bool load_local(const NcEngineOpts&,int,std::string&,const Cvec* shared_cvec=nullptr,int tp_size=1,
+                    const LoraData* shared_lora=nullptr);
     struct Impl;
     std::unique_ptr<Impl> impl_;
     NcConfig cfg_;

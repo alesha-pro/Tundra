@@ -38,6 +38,10 @@ struct Options {
     int64_t max_context = 262144;
     cache::KvLayout kv;
     std::vector<int> gpus;            // empty: every visible GPU
+    int cards = 0;                    // first N visible GPUs, or validate --gpus
+    bool explicit_tp = false;
+    std::vector<int> layer_split;     // explicit layer counts, no tensor split
+    bool lazy_context = false;        // share unused compressed rows with hot experts
     std::string gpu_mode = "split";   // "split" (layer-split) or "peer" (GPU 0 dense/KV + GPU 1+ parallel expert tier)
     int64_t reserve_mib = 600;        // VRAM left free on each GPU
     bool vram_experts_auto = true;    // (Metal: no --vram-experts given: the share the anonymous-memory cap leaves - metal_expert_cap)
@@ -90,6 +94,10 @@ struct Options {
     // --parallel: conversations held at once (1-8), each its own state - its position, tokens, checkpoints, window rings,
     // the compressors' partial groups, the compressed KV and the index keys (a full context's each); 1: as before
     int seqs = 1;
+    // Native GGUF LoRA adapters ("path[:scale]"), repeatable.
+    std::vector<std::string> lora_specs;
+    // Keep zero-scale adapters staged in VRAM so --serve can activate them dynamically per request.
+    bool lora_serve_mode = false;
 };
 
 /// A picture in the prompt: its span's rows (every position of the span carries the image token), BF16 [span][dim]
@@ -301,6 +309,16 @@ public:
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.
     std::vector<std::string> info_lines() const;
+
+    // Runtime LoRA scale switching (per-request HTTP lora_scales).
+    bool preview_lora_scales(const std::vector<float>& scales, uint64_t& next_digest, std::string& err) const;
+    bool lora_scales_match(const std::vector<float>& scales) const;
+    bool set_lora_scales(const std::vector<float>& scales, std::string& err);
+    size_t lora_loaded_count() const;
+    std::vector<float> lora_default_scales() const;
+    std::vector<float> lora_active_scales() const;
+    std::string info_lora_adapters() const;
+    uint64_t lora_digest() const;
 
     struct Impl;
 

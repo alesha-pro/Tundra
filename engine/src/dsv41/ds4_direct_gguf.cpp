@@ -357,12 +357,14 @@ struct JsonCursor {
         if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) return false;
         uint64_t v = 0;
         while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+            if (v > (UINT64_MAX - uint64_t(s[i] - '0')) / 10) return false;
             v = v * 10 + static_cast<uint64_t>(s[i++] - '0');
         }
         out = v;
         return true;
     }
-    bool skip_val() {
+    bool skip_val(int depth = 0) {
+        if (depth > 32) return false;
         ws();
         if (i >= s.size()) return false;
         const char c = s[i];
@@ -372,7 +374,7 @@ struct JsonCursor {
             if (eat('}')) return true;
             for (;;) {
                 std::string k;
-                if (!str(k) || !eat(':') || !skip_val()) return false;
+                if (!str(k) || !eat(':') || !skip_val(depth + 1)) return false;
                 if (eat(',')) continue;
                 return eat('}');
             }
@@ -381,7 +383,7 @@ struct JsonCursor {
             ++i;
             if (eat(']')) return true;
             for (;;) {
-                if (!skip_val()) return false;
+                if (!skip_val(depth + 1)) return false;
                 if (eat(',')) continue;
                 return eat(']');
             }
@@ -1105,6 +1107,106 @@ bool load_engram_source(const std::string& engram_spec, const std::string& arch,
     return false;
 }
 
+// QEngine's DSpark-3 index (MIT, Copyright (c) 2026 Krzysztof Jagus).
+// Use the original native block bytes. Only the grouped output projection
+// needs new views; every other tensor already has a checkpoint name.
+bool load_dspark_index(fs::path index, int groups, DirectPackData& out, std::string& err) {
+    std::error_code ec;
+    if (fs::is_directory(index, ec)) {
+        const fs::path dir = index;
+        index = dir / "dspark.json";
+        if (!fs::is_regular_file(index, ec)) {
+            std::vector<fs::path> choices;
+            for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                auto p = it->path();
+                if (p.extension() != ".json" || p.filename().string().rfind("dspark-", 0) != 0) continue;
+                auto bin = p;
+                if (fs::is_regular_file(bin.replace_extension(".bin"), ec)) choices.push_back(p);
+            }
+            if (ec || choices.size() != 1) { err = "select one DSpark .json index explicitly"; return false; }
+            index = choices.front();
+        }
+    }
+    auto bin = fs::absolute(index, ec);
+    bin.replace_extension(".bin");
+    const auto size = fs::file_size(bin, ec);
+    if (ec || !size) { err = "missing or empty DSpark .bin"; return false; }
+    const auto len = fs::file_size(index, ec);
+    if (ec || !len || len > (16u << 20)) { err = "invalid DSpark index size"; return false; }
+    std::string text(size_t(len), '\0');
+    std::ifstream in(index, std::ios::binary);
+    if (!in.read(text.data(), std::streamsize(len))) { err = "short DSpark index"; return false; }
+    JsonCursor c{text};
+    const int fi = add_file_unique(out.files, bin.string());
+    bool found = false;
+    err = "invalid DSpark tensor index: " + index.string();
+    if (!c.eat('{')) return false;
+    do {
+        std::string key;
+        if (!c.str(key) || !c.eat(':')) return false;
+        if (key != "tensors") {
+            if (!c.skip_val()) return false;
+            continue;
+        }
+        if (found || !c.eat('[')) return false;
+        found = true;
+        do {
+            DirectTensor t;
+            t.file = fi;
+            std::string name;
+            if (!c.eat('[') || !c.str(name) || name.rfind("mtp.", 0) != 0 || !c.eat(',') ||
+                !c.str(t.dtype) || !c.eat(',') || !c.u64(t.off) || !c.eat(',') || !c.u64(t.bytes) ||
+                !c.eat(',') || !c.eat('[') || t.off > size || t.bytes > size - t.off) return false;
+            uint64_t count = 1;
+            do {
+                uint64_t n = 0;
+                if (!c.u64(n) || !n || n > INT32_MAX || t.shape.size() >= 4 || count > UINT64_MAX / n)
+                    return false;
+                t.shape.push_back(int64_t(n));
+                count *= n;
+            } while (c.eat(','));
+            if (!c.eat(']') || !c.eat(']')) return false;
+            const TypeDesc* td = nullptr;
+            for (int type : {0, 8, 16, 18, 21, 22, 30, 39})
+                if (t.dtype == gguf_type_desc(type)->name) td = gguf_type_desc(type);
+            if (!td || t.shape.back() % td->elems || t.bytes % td->bytes ||
+                t.bytes / td->bytes != count / td->elems) return false;
+            if (ends_with(name, ".attn.wo_a.weight")) {
+                if (groups <= 0 || groups > 64 || (t.shape.size() != 2 && t.shape.size() != 3) ||
+                    count % (uint64_t(groups) * t.shape.back())) return false;
+                name.resize(name.size() - 7);
+                t.shape = {int64_t(count / groups / t.shape.back()), t.shape.back()};
+                t.bytes /= groups;
+                for (int j = 0; j < groups; ++j) {
+                    if (!out.tensors.emplace(name + ".slice." + std::to_string(j) + ".weight", t).second)
+                        return false;
+                    t.off += t.bytes;
+                }
+            } else if (!out.tensors.emplace(name, std::move(t)).second) return false;
+        } while (c.eat(','));
+        if (!c.eat(']')) return false;
+    } while (c.eat(','));
+    if (!found || !c.eat('}')) return false;
+    c.ws();
+    if (c.i != text.size()) return false;
+    for (int layer = 0; layer < 3; ++layer) {
+        const auto pre = "mtp." + std::to_string(layer) + ".";
+        if (!out.tensors.count(pre + "attn.wq_a.weight")) return false;
+        for (int e = 0; e < 128; ++e)
+            for (const char* role : {"w1", "w2", "w3"}) {
+                const auto name = pre + "ffn.experts." + std::to_string(e) + "." + role + ".weight";
+                auto it = out.tensors.find(name);
+                if (it == out.tensors.end() || it->second.shape.size() != 2) {
+                    err = "missing or invalid DSpark matrix " + name;
+                    return false;
+                }
+            }
+    }
+    out.has_dspark = true;
+    err.clear();
+    return true;
+}
+
 bool load_dspark_gguf(const std::string& path, const std::string& arch, int o_groups,
                       std::unordered_map<std::string, GgufVal>& kv, DirectPackData& out, std::string& err) {
     GgufHeader dg;
@@ -1118,6 +1220,9 @@ bool load_dspark_gguf(const std::string& path, const std::string& arch, int o_gr
         {"expert_count", "expert_count"},
         {"expert_used_count", "expert_used_count"},
         {"target_layers", "target_layers"},
+        {"target_layers", "target_layer_ids"},
+        {"noise_token_id", "noise_token_id"},
+        {"markov_rank", "markov_rank"},
     };
     for (const auto& [dst, src] : kDsparkKeys) {
         if (auto it = dg.kv.find(std::string("dflash.") + src); it != dg.kv.end()) {
@@ -1345,9 +1450,14 @@ bool load_direct_gguf(const DirectLoadRequest& req, DirectPackData& out, std::st
         if (it != out.tensors.end()) out.engram_format = it->second.dtype;
     }
 
-    // Optional DSpark-3 GGUF (--dspark FILE.gguf)
+    // Explicit selection only: no automatic change to the default drafter.
+    bool index_draft = false;
     if (req.load_dspark && !req.dspark_path.empty()) {
-        if (!load_dspark_gguf(req.dspark_path, arch, o_groups, kv, out, err)) return false;
+        std::error_code ec;
+        index_draft = fs::path(req.dspark_path).extension() == ".json" || fs::is_directory(req.dspark_path, ec);
+        if (index_draft) {
+            if (!load_dspark_index(req.dspark_path, o_groups, out, err)) return false;
+        } else if (!load_dspark_gguf(req.dspark_path, arch, o_groups, kv, out, err)) return false;
     }
 
     // Optional Vision mmproj GGUF (--mmproj FILE.gguf)
@@ -1433,6 +1543,21 @@ bool load_direct_gguf(const DirectLoadRequest& req, DirectPackData& out, std::st
     set_iv("index_source_layer_ids", "attention.indexer.source_layers");
     set_iv("engram_layer_ids", "engram.layers");
     set_iv("dspark_target_layer_ids", "dspark.target_layers");
+    if (index_draft) {
+        const auto* ratios = kv_get_alias(kv, arch, "attention.compress_ratios");
+        if (out.kv["num_hidden_layers"] != "40" || !ratios ||
+            (ratios->iv.size() != 40 && ratios->iv.size() != 43)) {
+            err = "DSpark-3 index requires the 40-layer 1214 trunk";
+            return false;
+        }
+        if (ratios->iv.size() == 40) out.kv["compress_ratios"] += ",0,0,0";
+        out.kv["dspark_block_size"] = "5";
+        out.kv["dspark_noise_token_id"] = "128799";
+        out.kv["dspark_markov_rank"] = "256";
+        out.kv["dspark_n_routed_experts"] = "128";
+        out.kv["dspark_num_experts_per_tok"] = "3";
+        out.kv["dspark_target_layer_ids"] = "37,38,39";
+    }
 
     // Populate Engram hash tables in memory (same layout as engram.bin)
     const auto* eg_l = kv_get_alias(kv, arch, "engram.layers");

@@ -11,6 +11,7 @@ struct CliLaunch {
     std::vector<char*> argv;
     Settings settings;
     std::vector<tundra::core::ControlVecSpec> vectors;
+    std::vector<tundra::core::LoraSpec> loras;
 
     CliLaunch(int argc, char** raw) {
         using namespace tundra::core;
@@ -54,6 +55,8 @@ struct CliLaunch {
             else if (key == "--vision-shard") {
                 const auto file = value();
                 if (c.defaults.vision) c.vision_path = file;
+            } else if (key == "--engram-shard") {
+                args.insert(args.end(), {"--engram-shard", value()});
             } else if (key == "--expert-profile") c.expert_profile_path = value();
             else if (key == "--draft-model") c.drafter_path = value();
             else if (key == "--hy41-direct" || key == "--serve") continue;
@@ -86,6 +89,7 @@ struct CliLaunch {
         // Tool schemas and thinking templates belong to the text frontend.
         // This runner takes token IDs only, never templates or tool calls.
         vectors = std::move(c.control_vectors);
+        loras = c.lora_adapters;
         for (size_t i = 1; i < plan.args.size(); ++i) {
             const auto& key = plan.args[i];
             if (key == "--serve" && !serve) continue;
@@ -94,7 +98,7 @@ struct CliLaunch {
                 continue;
             }
             const auto& v = plan.args.at(++i);
-            if (std::find(args.begin(), args.end(), key) != args.end()) continue;
+            if (key != "--lora" && std::find(args.begin(), args.end(), key) != args.end()) continue;
             if (key == "--expert-vram" && launch_env("HY4_FLASH_EXPERT_VRAM_GIB")) continue;
             args.insert(args.end(), {key, v});
         }

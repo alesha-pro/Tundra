@@ -803,6 +803,7 @@ private:
         return n;
     }
     /// Free the graph of the largest window size other than `keep_t` (and the prelaunched one); `evicted`: there was one.
+    /// An ordinary window asks the optional split graphs (STRATA_TOPK_SPLIT_AT) of every size first.
     bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
     bool pipeline_pinned_ = false;      ///< mandatory base graphs prepared by capture_all() must never be evicted
@@ -1164,6 +1165,9 @@ private:
     float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
     float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
     float *cd_omega_ = nullptr;                                          // Looped adapter per-token LoopCD omega [T]
+#endif
+#ifdef TUNDRA_WITH_LORA
+    float *lora_ab_alpha_ = nullptr, *lora_ab_beta_ = nullptr;           // Runtime GGUF LoRA GDN a/b scratch
 #endif
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1

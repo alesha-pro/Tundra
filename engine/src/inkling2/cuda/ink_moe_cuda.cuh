@@ -104,6 +104,9 @@ struct InkMoeWorkspace {
     int      cap_M    = 0;
     bool     sm120_tc_smallm = false;  // the table row asks for the sm_120 NVFP4 TC from M >= 4 (OFF by default; set from the card decision)
     int      sm120_dev = -1;           // device ordinal whose table row supplies the MoE tile / variant choice
+    bool     fast_prefill = false;     // opt-in (--fast-prefill) W4A8 INT8 TC grouped MoE prefill on sm_80..sm_89
+    bool     ep_tier_filter = false;   // true under EP2/TP2 so M==1 skips single-GPU gsq_m1_iq_tc and uses tier-filtered verify_iq
+    bool     batch_invar = false;      // true in multi-slot (--parallel >= 2) batched/verify steps so M==1 matches M=2..7 bit-for-bit
 
     void alloc(int max_M, bool compact_sf4_only = false) {
         if (max_M <= cap_M && raw_buf) return;
@@ -111,7 +114,7 @@ struct InkMoeWorkspace {
         cap_M = max_M;
         const size_t M = (size_t)max_M;
         const size_t P = M * kInkTopK;
-        const size_t MT = (size_t)ink_moe_max_tiles(max_M);
+        const size_t MT = (size_t)ink_moe_max_tiles(max_M, 8);
         size_t off = 0;
         auto bump = [&](size_t bytes) -> size_t {
             size_t o = off;
@@ -4174,6 +4177,11 @@ __global__ void INK_AMPERE_BOUNDS(256, 4) k_ink_moe_wmma_f16_bk64(
 #endif
 }
 #endif  // __CUDACC__
+}  // namespace strata::ink
+
+#include "ink_prefill_w4a8.cuh"
+
+namespace strata::ink {
 
 // ============================================================================
 // 5. High-Level MoE Dispatcher (Auto-selects Blackwell sm_120a TC vs Exact FP16 TC vs INT8 TC vs WMMA sm_70/75 vs Decode!)
@@ -4389,11 +4397,16 @@ inline void launch_ink_moe_router(
     bool force_exact_dec = false,
     bool tail_ok = false,
     const InkExpertDev* tail_ex = nullptr) {
-    if (M <= 16) {
-        if (M == 1)      k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
-        else if (M <= 4) k_ink_router_gemv_smallM<4><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
-        else if (M <= 8) k_ink_router_gemv_smallM<8><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
-        else             k_ink_router_gemv_smallM<16><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
+    if (M <= 16 || force_exact_dec) {
+        for (int m0 = 0; m0 < M; m0 += 16) {
+            const int mc = std::min(16, M - m0);
+            const float* xp = x_f32 + (size_t)m0 * kInkHidden;
+            float* rp = ws.r_logits + (size_t)m0 * kInkExperts;
+            if (mc == 1 && !ws.batch_invar) k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(xp, gate_w, rp, mc);
+            else if (mc <= 4)               k_ink_router_gemv_smallM<4><<<kInkExperts, 256, 0, st>>>(xp, gate_w, rp, mc);
+            else if (mc <= 8) k_ink_router_gemv_smallM<8><<<kInkExperts, 256, 0, st>>>(xp, gate_w, rp, mc);
+            else              k_ink_router_gemv_smallM<16><<<kInkExperts, 256, 0, st>>>(xp, gate_w, rp, mc);
+        }
     } else {
         const float alpha = 1.0f, beta = 0.0f;
         INK_CUBLAS_CK(cublasGemmEx(
@@ -4420,19 +4433,34 @@ inline void launch_ink_moe_dispatch_only(
     InkMoeWorkspace& ws,
     bool force_exact_dec,
     bool quant_x_done = false) {
-    if (M == 1 && info.tc_iq && !ink_tail_cfg().on && gsq_m1_iq_tc(st, info, sec4_base, experts, ws, x_f32)) return;
+    if (M == 1 && !ws.batch_invar && info.tc_iq && !ws.ep_tier_filter && !ink_tail_cfg().on && gsq_m1_iq_tc(st, info, sec4_base, experts, ws, x_f32)) return;
     // For 128-expert Top-8 MoE, M<=16 (all spec verify trees) averages ~1..1.5 tok/active-expert (fast decode kernel);
     // M>=24 (c=32, c=64, prefill) gets 2x-3x speedup from Blackwell sm_120a / INT8 / FP16 Tensor Cores!
     const bool use_sm120_tc = ((!force_exact_dec && M >= 24) || (ws.sm120_tc_smallm && M >= 4)) && sm120::available();
-    const bool use_fp16_tc  = (!use_sm120_tc && M >= 24 && ink_has_int8_tc());
-    const bool use_wmma_tc  = (!use_sm120_tc && !use_fp16_tc && M >= 24 && ink_has_wmma_f16());
+    const bool use_fp16_tc  = (!force_exact_dec && !use_sm120_tc && M >= 24 && ink_has_int8_tc());
+    const bool use_wmma_tc  = (!force_exact_dec && !use_sm120_tc && !use_fp16_tc && M >= 24 && ink_has_wmma_f16());
     // Prefill chunks on sm_80..89: 64-token tiles per expert (the weight tile is decoded once per 64 tokens, not per 16); same arithmetic,
     // bit-identical results.  STRATA_INK_PF_TILE=0 keeps the 16-token kernel.
     static const bool pf_tile_env = [] { const char* e = std::getenv("STRATA_INK_PF_TILE"); return !(e && e[0] == '0'); }();
     const bool use_pf_tile = pf_tile_env && use_fp16_tc && M >= kInkPrefillTileMinM && (info.has_sf4 || info.has_mx8);
+    // Opt-in (--fast-prefill) Ampere/Ada (sm_80..sm_89) Grouped MoE Prefill (tile_rows=128, zero CPU syncs)
+    const bool use_fast_w4a8_gguf = (ws.fast_prefill && M >= 64 && !force_exact_dec && !use_sm120_tc && ink_has_int8_tc() &&
+                                     info.has_gguf && !info.has_sf4 && !info.has_mx8 && !info.has_sk &&
+                                     ws.xq_g32 != nullptr && ws.hq_g32 != nullptr &&
+                                     fastpf::w4a8_gguf_type_ok(info.gguf_gu_t) && fastpf::w4a8_gguf_type_ok(info.gguf_dn_t));
+    const bool use_fast_fp16_sf4  = (ws.fast_prefill && M >= 64 && !force_exact_dec && !use_sm120_tc && ink_has_int8_tc() &&
+                                     info.has_sf4 && !info.has_mx8 && !info.has_sk && !info.has_gguf &&
+                                     ws.xq_g32 != nullptr && ws.h_f32 != nullptr);
+    const bool use_fast_fp16_mx8  = (ws.fast_prefill && M >= 64 && !force_exact_dec && !use_sm120_tc && ink_has_int8_tc() &&
+                                     info.has_mx8 && !info.has_sf4 && !info.has_sk && !info.has_gguf &&
+                                     ws.xq_g32 != nullptr && ws.h_f32 != nullptr);
+    const bool use_verify_iq_tiled = (force_exact_dec && info.has_gguf && info.verify_iq && info.tc_iq &&
+                                      M > 8 && M <= 64 && ink_has_int8_tc());
     // The card's table row picks the tile size and the kernel variant for this batch range (RTX 50 fast mode); everything else is the shipped rule.
     const Sm120MoeSel sm_sel = (use_sm120_tc && ws.sm120_tc_smallm && ws.sm120_dev >= 0) ? sm120_moe_sel(sm120_cfg(ws.sm120_dev), M) : Sm120MoeSel{};
-    const int tile_rows = use_pf_tile ? kInkPrefillTileRows
+    const int tile_rows = (use_fast_w4a8_gguf || use_fast_fp16_sf4 || use_fast_fp16_mx8) ? 128
+                        : use_verify_iq_tiled ? 8
+                        : use_pf_tile ? kInkPrefillTileRows
                         : use_wmma_tc ? ((M <= 128) ? 16 : 64)
                         : sm_sel.active ? sm_sel.tile_rows
                                       : ((M <= 128 || use_fp16_tc) ? 16 : 64);
@@ -4446,6 +4474,50 @@ inline void launch_ink_moe_dispatch_only(
 
     const int P = M * kInkTopK;
     const int max_act = std::min(P, kInkExperts);
+
+    if (use_fast_w4a8_gguf) {
+        const int mt = ink_moe_max_tiles(M, 128);
+        int8_t* xq  = reinterpret_cast<int8_t*>(ws.xq_g32);
+        float*  xsc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(ws.xq_g32) + (size_t)M * kInkHidden);
+        int8_t* hq  = reinterpret_cast<int8_t*>(ws.hq_g32);
+        float*  hsc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(ws.hq_g32) + (size_t)P * kInkInter);
+        const size_t nblk_x = (size_t)M * (kInkHidden >> 5);
+        const size_t nblk_h = (size_t)P * (kInkInter >> 5);
+        if (!quant_x_done) {
+            fastpf::k_pf_quant_x_b32<<<(unsigned)((nblk_x + 7u) / 8u), 256, 0, st>>>(x_f32, xq, xsc, M, kInkHidden);
+        }
+        dim3 gr_gu(kInkInter / 64, mt);
+        dim3 gr_dn(kInkHidden / 128, mt);
+        fastpf::launch_moe_w4a8_gguf_one<true>(gr_gu, st, info.gguf_gu_t, sec4_base, experts, ws.tb, xq, xsc, nullptr, ws.h_f32);
+        ink_moe_mark(4);
+        fastpf::k_pf_quant_x_b32<<<(unsigned)((nblk_h + 7u) / 8u), 256, 0, st>>>(ws.h_f32, hq, hsc, P, kInkInter);
+        fastpf::launch_moe_w4a8_gguf_one<false>(gr_dn, st, info.gguf_dn_t, sec4_base, experts, ws.tb, hq, hsc, ws.topk_w, ws.y_pair);
+        ink_moe_mark(5);
+        return;
+    }
+    if (use_fast_fp16_sf4 || use_fast_fp16_mx8) {
+        const int mt = ink_moe_max_tiles(M, 128);
+        __half* x_f16 = reinterpret_cast<__half*>(ws.xq_g32);
+        __half* h_f16 = reinterpret_cast<__half*>(ws.h_f32);
+        const size_t nx = (size_t)M * kInkHidden;
+        if (!quant_x_done) {
+            fastpf::k_pf_f32_to_f16<<<(unsigned)((nx + 1023u) / 1024u), 256, 0, st>>>(x_f32, x_f16, nx);
+        }
+        dim3 gr_gu((2 * kInkInter) / 128, mt);
+        dim3 gr_dn(kInkHidden / 128, mt);
+        if (use_fast_fp16_sf4) {
+            fastpf::launch_pf_moe_fp16_sf4_mx8<0, true>(gr_gu, st, sec4_base, experts, ws.tb, x_f16, nullptr, h_f16, nullptr);
+            ink_moe_mark(2);
+            fastpf::launch_pf_moe_fp16_sf4_mx8<0, false>(gr_dn, st, sec4_base, experts, ws.tb, h_f16, ws.topk_w, nullptr, ws.y_pair);
+            ink_moe_mark(3);
+        } else {
+            fastpf::launch_pf_moe_fp16_sf4_mx8<1, true>(gr_gu, st, sec4_base, experts, ws.tb, x_f16, nullptr, h_f16, nullptr);
+            ink_moe_mark(2);
+            fastpf::launch_pf_moe_fp16_sf4_mx8<1, false>(gr_dn, st, sec4_base, experts, ws.tb, h_f16, ws.topk_w, nullptr, ws.y_pair);
+            ink_moe_mark(3);
+        }
+        return;
+    }
 
     // 2A. Volta sm_70 (V100) & Turing sm_75 (2080 Ti) Zero-Spill 4-CTA/SM WMMA FP16 Tensor Core path!
     if (use_wmma_tc && (info.has_sf4 || info.has_mx8 || info.has_sk)) {
@@ -4523,7 +4595,7 @@ inline void launch_ink_moe_dispatch_only(
             }
         } else {
             dim3 g16(kInkInter / 16, max_act);
-            if (M == 1) {
+            if (M == 1 && !ws.batch_invar) {
                 k_ink_moe_gu_sf4_mx8<1><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, x_f32, ws.h_f32);
                 ink_moe_mark(2);
                 k_ink_moe_dn_sf4_mx8<1><<<g16, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.h_f32, ws.topk_w, ws.y_pair);
@@ -4554,22 +4626,23 @@ inline void launch_ink_moe_dispatch_only(
             else                 k_ink_moe_sk_tc<false, 64><<<grid, 256, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_sk, ws.topk_w, ws.y_pair);
         } else {
             dim3 g32(kInkInter / 32, max_act);
-            if (M == 1)       launch_ink_moe_gu_sk_mask<1>(g32, st, info.sk_gu_mask, sec4_base, experts, ws.tb, ws.xq_sk, ws.h_f32);
-            else if (M <= 32) launch_ink_moe_gu_sk_mask<4>(g32, st, info.sk_gu_mask, sec4_base, experts, ws.tb, ws.xq_sk, ws.h_f32);
-            else              launch_ink_moe_gu_sk_mask<16>(g32, st, info.sk_gu_mask, sec4_base, experts, ws.tb, ws.xq_sk, ws.h_f32);
+            if (M == 1 && !ws.batch_invar) launch_ink_moe_gu_sk_mask<1>(g32, st, info.sk_gu_mask, sec4_base, experts, ws.tb, ws.xq_sk, ws.h_f32);
+            else if (M <= 32)              launch_ink_moe_gu_sk_mask<4>(g32, st, info.sk_gu_mask, sec4_base, experts, ws.tb, ws.xq_sk, ws.h_f32);
+            else                           launch_ink_moe_gu_sk_mask<16>(g32, st, info.sk_gu_mask, sec4_base, experts, ws.tb, ws.xq_sk, ws.h_f32);
             const int nblk_h = P * (kInkInter / 64);
             k_ink_quant_q8_1<<<(nblk_h + 7) / 8, 256, 0, st>>>(ws.h_f32, ws.hq_sk, P, kInkInter);
-            if (M == 1)       launch_ink_moe_dn_sk_mask<1>(g32, st, info.sk_dn_mask, sec4_base, experts, ws.tb, ws.hq_sk, ws.topk_w, ws.y_pair);
-            else if (M <= 32) launch_ink_moe_dn_sk_mask<4>(g32, st, info.sk_dn_mask, sec4_base, experts, ws.tb, ws.hq_sk, ws.topk_w, ws.y_pair);
-            else              launch_ink_moe_dn_sk_mask<16>(g32, st, info.sk_dn_mask, sec4_base, experts, ws.tb, ws.hq_sk, ws.topk_w, ws.y_pair);
+            if (M == 1 && !ws.batch_invar) launch_ink_moe_dn_sk_mask<1>(g32, st, info.sk_dn_mask, sec4_base, experts, ws.tb, ws.hq_sk, ws.topk_w, ws.y_pair);
+            else if (M <= 32)              launch_ink_moe_dn_sk_mask<4>(g32, st, info.sk_dn_mask, sec4_base, experts, ws.tb, ws.hq_sk, ws.topk_w, ws.y_pair);
+            else                           launch_ink_moe_dn_sk_mask<16>(g32, st, info.sk_dn_mask, sec4_base, experts, ws.tb, ws.hq_sk, ws.topk_w, ws.y_pair);
         }
     }
 
     // 2D. Dispatch native GGUF_RAW experts via vectorized DP4A + Q8_1_G32 multi-token activation reuse!
     // Covers Q4_K(12), Q5_K(13), Q6_K(14), Q8_0(8), IQ4_XS(23), IQ3_XXS(18), Q3_K(11), Q2_K(10), Q4_0(2), Q5_0(6), IQ4_NL(20), MXFP4(39), BF16, F16, F32!
     if (info.has_gguf) {
-        if (info.verify_iq && M <= 8 && ink_has_int8_tc() &&
-            verify_iq::launch(st, M, max_act, sec4_base, experts, info, x_f32, ws, quant_x_done)) {
+        if (info.verify_iq && (M <= 8 || use_verify_iq_tiled) && ink_has_int8_tc() &&
+            verify_iq::launch(st, M, use_verify_iq_tiled ? ink_moe_max_tiles(M, 8) : max_act,
+                              sec4_base, experts, info, x_f32, ws, quant_x_done)) {
             ink_moe_mark(5);
             return;
         }
@@ -4586,7 +4659,7 @@ inline void launch_ink_moe_dispatch_only(
         // four Q8_0 layers of a UD-Q4_K_XL file cost 14.1 ms per step at 64 slots on a 5090 (floor 2.4 ms), 30.9 ms on an A6000, 17.9 ms on a 4090;
         // 2 per group costs 8.0 / 19.9 / 12.7 ms. Equal at 8 slots. STRATA_INK_GGUF_MT = 1 / 2 / 4 / 8 / 16 forces a value.
         static const int gg_mt = [] { const char* e = std::getenv("STRATA_INK_GGUF_MT"); return e ? std::atoi(e) : 0; }();
-        const int gmt = (M == 1) ? 1 : (gg_mt > 0 ? gg_mt : (M <= 128 ? 2 : 16));
+        const int gmt = (M == 1 && !ws.batch_invar) ? 1 : (gg_mt > 0 ? gg_mt : (M <= 128 ? 2 : 16));
         // Q8_0 experts on the int8 tensor cores (k_ink_moe_q80_tc, bit for bit the dp4a kernels' results) from 256 tokens: a 2048-token prefill chunk of a
         // UD-Q4_K_XL file on an RTX 4090 goes from 2,805 to 3,370 ppts; below that (decode batches) the dp4a kernels are faster (8 slots 2.3 against
         // 4.6 ms, 64 slots 12.7 against 17.1 ms). STRATA_INK_Q80_TC = N: from N tokens, 0 = never.

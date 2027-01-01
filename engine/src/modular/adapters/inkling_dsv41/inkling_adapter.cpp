@@ -19,8 +19,9 @@ using namespace core;
 
 ModelCapabilities InklingAdapter::capabilities() const noexcept {
     ModelCapabilities caps{"inkling"};
-    // The native two-card path splits experts. A layer split is not TP.
-    caps.supports_tp = caps.supports_hybrid_parallel = false;
+    // Native two-card paths support both 2-way EP and 2-way TP (12Q/4KV sharded attention + 50/50 EP MoE).
+    caps.supports_tp = true;
+    caps.supports_hybrid_parallel = false;
     caps.supports_vision = true;
     caps.native_specdec = SpecDecKind::DSpark;
     return caps;
@@ -99,8 +100,14 @@ public:
         opts.gpu_ids = cfg.device_ids;
         opts.gpus = int(opts.gpu_ids.size());
         opts.gpu_index = opts.gpu_ids.front();
-        if (cfg.tp_degree != 1 || cfg.ep_degree > 2)
-            throw std::invalid_argument("Inkling CUDA currently implements single GPU and two-way expert parallelism, not tensor sharding");
+        if (cfg.tp_degree > 2 || cfg.ep_degree > 2)
+            throw std::invalid_argument("Inkling CUDA supports up to 2-way tensor or expert parallelism");
+        if (cfg.tp_degree == 2) {
+            opts.tp = 2;
+            if (opts.gpus < 2) opts.gpus = 2;
+            opts.ep_split = 0.5;
+            opts.layer_split = "tp2";
+        }
         opts.layer_hooks = hooks.layers();
         {
             const char* env_name = nullptr;

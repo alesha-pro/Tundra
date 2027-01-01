@@ -3,7 +3,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstddef>
+#include <cstdint>
 #include "kv_fp8_codec.cuh"
+#include "glimmer/draft/tree_plan.hpp"
 
 namespace glimmer::target {
 using B = __nv_bfloat16;
@@ -41,7 +43,7 @@ struct alignas(4) KV128Fp8 {
     }
 };
 static_assert(sizeof(KV128Fp8)==132);
-inline size_t kv_global_head_bytes(KvFormat fmt) noexcept {
+__host__ __device__ inline size_t kv_global_head_bytes(KvFormat fmt) noexcept {
     switch (fmt) {
         case KvFormat::Q4:   return 80;
         case KvFormat::Int8: return 144;
@@ -68,6 +70,8 @@ struct Cache {
     int stride=0; // records per row and head, 0 for the split count
     bool fine=false; // M=1 may use shorter splits, which round differently
     KvFormat fmt=KvFormat::Q4; // global KV storage format
+    void *shadow_k=nullptr,*shadow_v=nullptr; // staged tree KV [M, kv_heads]
+    const draft::TreePlan *tree=nullptr; // non-null during tree verification
     __host__ __device__ KvFormat resolved_fmt() const {
         return fmt != KvFormat::Q4 ? fmt : (wide ? KvFormat::Int8 : KvFormat::Q4);
     }
@@ -78,6 +82,12 @@ struct Cache {
 };
 // Gate logits remain BF16 until merge. q is normalized/rotated in place.
 void prepare(Cache,int rows,B *q,const B *k,const B *v,cudaStream_t);
+// Copy accepted non-contiguous tree KV entries from shadow buffers into the committed cache.
+void commit_tree_kv_regular(void *const *dst_k,void *const *dst_v,
+                            void *const *src_k,void *const *src_v,
+                            const int *target_pos,const int *target_error,
+                            const int *committed_count,const int8_t *path_indices,
+                            int kv_heads,KvFormat global_fmt,cudaStream_t);
 struct Quant {
     signed char *a;
     half *scale;

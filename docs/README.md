@@ -1,78 +1,37 @@
-# Strata guides
+# Tundra Documentation
 
-**New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.43.
+Start with [installation](../README.md#install), then choose a model guide for weights, launch commands and measured performance.
 
-## Use Strata
+## Start here for 0.3.1
 
-| I want to… | Guide |
-| --- | --- |
-| Install or update | [Desktop app and Terminal](INSTALL.md) |
-| Choose a model and check memory | [Models and quantizations](MODELS.md) |
-| See which model runs on which hardware | [Model and hardware table](CAPABILITIES.md) |
-| Start from the command line | [Terminal launch](TERMINAL_LAUNCH.md) |
-| Connect a coding tool | [Tool connections](TERMINAL_LAUNCH.md#connect-your-apps-strata-connect) |
-| Fix an install or startup problem | [Troubleshooting](TROUBLESHOOTING.md) |
-| Check privacy, downloads and network access | [Safety and privacy](SAFETY.md) |
+- [FROST on an RTX 3090](FROST.md) covers setup, the three weight options, context memory and accuracy.
+- [GPU memory and optional Linux driver changes](HARDWARE.md) covers 12 GB, 16 GB and 24 GB budgets.
+- [Serving](SERVING.md) covers adapters, CPU placement, multiple GPUs, Docker and client compatibility.
+- [Release highlights](../CHANGELOG.md) and [updates and rollback](UPDATING.md).
 
-## Hardware
+## Model Guides
 
-Use the guide for your GPU and operating system. Model and feature support can differ between backends.
+- [Qwen4-35B-A3B](models/qwen4-35b-a3b.md)
+- [Muse-Glimmer 1.5 30B](models/muse-glimmer-1.5-30b.md)
+- [Qwen3.8-Flash-Next](models/qwen3.8-flash-next.md)
+- [Ling-3.2-Air, source build](LING.md)
+- [Hy4.1-Flash](models/hy4.1-flash.md)
+- [Inkling 2 Mini](models/inkling-2-mini.md)
+- [Mistral 5 Nano 95B](models/mistral-5-nano-95b.md)
+- [DeepSeek-V4.1-Flash](models/deepseek-v4.1-flash.md)
 
-| Hardware | Guide |
-| --- | --- |
-| NVIDIA RTX 20 / 30 / 40 / 50 | [Install](INSTALL.md#what-you-need) |
-| AMD Radeon (RX and AI PRO R9700) | [AMD / HIP](AMD_HIP.md) |
-| AMD Ryzen AI Max / Strix Halo | [Strix Halo](STRIX_HALO.md), [on Windows](STRIX_HALO_WINDOWS.md) |
-| Intel Arc on Linux | [Intel Arc](INTEL_ARC.md) |
-| Apple Silicon | [Mac / Metal](MAC.md) |
-| More than one GPU | [Multiple GPUs](MULTI_GPU.md) |
-| Two cards: one reads the prompt, one makes the answer (opt-in) | [Split serving](SPLIT_SERVE.md) |
-| Older GPUs | [Experimental hardware](OLDER_GPUS.md) |
+## Research & Shipped Techniques
 
-## Developers and contributors
+[Research in Tundra](RESEARCH.md) explains which models support each technique, how to enable it and what the tests measured.
 
-- [Build or run from a source checkout](SOURCE_INSTALL.md)
-- [Docker](DOCKER.md)
-- [Contribution rules](../.github/CONTRIBUTING.md)
-- [Community benchmarks](COMMUNITY_BENCHMARKS.md) and the [standard benchmark protocol](BENCHMARK_PROTOCOL.md)
-- [How the engine works](HOW_IT_WORKS.md), [technical reference](DETAILS.md) and [Terminal reference](TERMINAL.md)
-- [KVA: approximate prompt processing for the late layers (experimental, opt-in)](KVA.md)
-- [App development](../app/host/README.md) and [packaging](../tools/packaging/README.md)
+## Architecture & Internals
 
-## AI tools and media
+- [Modular architecture](MODULAR_ARCHITECTURE.md)
+- [Ampere kernel attribution](AMPERE_HARVEST_ATTRIBUTION.md)
+- [Images in MCP](MCP_IMAGES.md)
 
-- [Install for a user](AI_SETUP.md)
-- [Verified facts, model availability and API reference](AI_REFERENCE.md)
-- [Articles and videos](MEDIA_KIT.md)
-- [Repository instructions for agents](../AGENTS.md)
+## Building, Hardware & Benchmarks
 
-## Which instructions apply?
-
-`strata launch` belongs to the installed Terminal. `START-HERE.bat`, `SETUP.bat`, `UPDATE.bat` and `setup.sh`
-belong to a **source checkout**. Raw engine commands are a third interface. Their flags are not interchangeable:
-Terminal launch uses `--gpu` and `--vision on|off`; source setup uses `--gpus` and `--vision yes|no`.
-
-Release notes, design proposals and benchmark reports describe their named versions and machines. They remain
-available as historical evidence; use the guides above for a new installation. A published result on one GPU
-does not establish support or speed on every GPU.
-
-## Writing a guide page
-
-- Installation steps live in [INSTALL.md](INSTALL.md), source steps in [SOURCE_INSTALL.md](SOURCE_INSTALL.md). The public READMEs stay short.
-- Check command examples against the parser and filenames against the release assets.
-- A guide describes the current release. Version history, fixed bugs and superseded settings go in a closing
-  **History / older measurements** section, in `docs/bench-results`, or in the release notes. Do not mix them into instructions.
-
-Every guide page has this shape:
-
-| Part | Content |
-| --- | --- |
-| Title | `# Name of the task or topic` |
-| Purpose | One to three lines: what the page is for and who it is for |
-| Quick start or Steps | The shortest working path, commands in code blocks |
-| Details | `##` sections; option and flag lists as tables; short paragraphs |
-| History / older measurements | Optional, last. Dated numbers only |
-
-Label every measurement the same way, directly above the number or table:
-
-> **Measured on:** hardware (GPU, CPU, RAM), model or set, Strata version, workload.
+- [Build from source](../downstream/docs/BUILDING.md)
+- [Check hardware support](../downstream/docs/HARDWARE.md)
+- [Compare benchmark results](../downstream/docs/BENCHMARKS.md)

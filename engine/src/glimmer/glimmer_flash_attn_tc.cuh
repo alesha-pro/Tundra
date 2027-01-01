@@ -20,6 +20,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -1964,20 +1965,28 @@ __global__ void __launch_bounds__(128) k_gqa_split_reduce_gated(
 
 } // namespace detail
 
-// Raises the dynamic SMEM limit of the BM=128 kernels to 64 KiB (once); false when the device rejects it.
+// Raises the dynamic SMEM limit of the BM=128 kernels to 64 KiB (once per device); false when the device rejects it.
 inline bool prefill_bm128_ready() {
-    static int state = 0; // 0=untried, 1=ok, -1=failed
-    if (state == 0) {
-        state = 1;
-        if (cudaFuncSetAttribute(detail::k_flash_prefill_gqa16_tc_bm128<false>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess ||
-            cudaFuncSetAttribute(detail::k_flash_prefill_gqa16_tc_bm128<true>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) != cudaSuccess) {
-            (void)cudaGetLastError();
-            state = -1;
-        }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
+        return false;
     }
-    return state == 1;
+    static std::atomic<int> state[64] = {}; // 0=untried, 1=ok, -1=failed
+    int cur = state[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
+        const bool ok =
+            cudaFuncSetAttribute(detail::k_flash_prefill_gqa16_tc_bm128<false>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess &&
+            cudaFuncSetAttribute(detail::k_flash_prefill_gqa16_tc_bm128<true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) == cudaSuccess;
+        if (!ok) {
+            (void)cudaGetLastError();
+        }
+        cur = ok ? 1 : -1;
+        state[dev].store(cur, std::memory_order_release);
+    }
+    return cur == 1;
 }
 
 // 1. Launch 419-TFLOPS FP16-accum FlashAttention-2 Prefill (SWA BN=32 FP16-accum; Global BN=64 FP32-outer-accum).

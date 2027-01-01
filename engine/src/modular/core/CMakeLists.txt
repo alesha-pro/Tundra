@@ -30,6 +30,10 @@ if(NOT TARGET tundra_core)
     $<$<CXX_COMPILER_ID:MSVC>:/W4;/permissive->)
 endif()
 
+if(TARGET strata AND TARGET tundra_core)
+  target_link_libraries(strata PRIVATE tundra_core)
+endif()
+
 if(TUNDRA_CORE_BUILD_TESTS AND NOT TARGET core_cli_test)
   find_package(Threads REQUIRED)
   add_executable(core_cli_test "${_tundra_engine_root}/tests/modular/core_cli_test.cpp")
@@ -46,4 +50,11 @@ if(TUNDRA_CORE_BUILD_TESTS AND NOT TARGET core_cli_test)
     $<$<CXX_COMPILER_ID:MSVC>:/W4;/permissive->)
   add_test(NAME additive_cvec_test COMMAND additive_cvec_test)
   set_tests_properties(additive_cvec_test PROPERTIES TIMEOUT 60)
+  add_executable(lora_gguf_test "${_tundra_engine_root}/tests/modular/lora_gguf_test.cpp")
+  target_link_libraries(lora_gguf_test PRIVATE tundra_core Threads::Threads)
+  target_compile_options(lora_gguf_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall;-Wextra;-Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4;/permissive->)
+  add_test(NAME lora_gguf_test COMMAND lora_gguf_test)
+  set_tests_properties(lora_gguf_test PROPERTIES TIMEOUT 60)
 endif()

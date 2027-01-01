@@ -372,6 +372,25 @@ __device__ __forceinline__ int mx_dot(const uint4& q, const int4& xa, const int4
     sum = __dp4a(v.y, xb.w, sum);
     return sum;
 }
+// Hoisted E2M1 dequantization (decoded once per weight block, reused across NE tokens in dense down groups)
+struct MxDeq {
+    int2 v0, v1, v2, v3;
+};
+__device__ __forceinline__ MxDeq mx_deq(const uint4& q) {
+    return {e2m1_x8(q.x), e2m1_x8(q.y), e2m1_x8(q.z), e2m1_x8(q.w)};
+}
+__device__ __forceinline__ int mx_dot_deq(const MxDeq& d, const int4& xa, const int4& xb) {
+    int sum = 0;
+    sum = __dp4a(d.v0.x, xa.x, sum);
+    sum = __dp4a(d.v0.y, xb.x, sum);
+    sum = __dp4a(d.v1.x, xa.y, sum);
+    sum = __dp4a(d.v1.y, xb.y, sum);
+    sum = __dp4a(d.v2.x, xa.z, sum);
+    sum = __dp4a(d.v2.y, xb.z, sum);
+    sum = __dp4a(d.v3.x, xa.w, sum);
+    sum = __dp4a(d.v3.y, xb.w, sum);
+    return sum;
+}
 // the warp copies the blocks [b0, b0 + nbk) of a row (BB bytes each; the row 4-byte aligned, nbk BB % 4 == 0) into its
 // stage in 4-byte words; every lane calls it
 template <int BB>
@@ -679,13 +698,24 @@ __global__ void __launch_bounds__(kThreads, 1) mx_down_kernel(const MxArgs a) {
             if (lane >= nbk) continue;
             uint4 q;
             const float dd = e8m0_half(ST ? mx_words_s(stage[wp], lane, q) : mx_words_g(d + (size_t) b * kMxBytes, q));
+            if constexpr (NE >= 8) {
+                const MxDeq dq = mx_deq(q);
 #pragma unroll
-            for (int i = 0; i < NE; ++i)
-                if (i < ne) {
-                    const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) b * kMxBlock);
-                    const int4 ha = hp[0], hb = hp[1];
-                    ad[i] = fmaf(dd * a.hd[(size_t) es[i] * nb + b], (float) mx_dot(q, ha, hb), ad[i]);
-                }
+                for (int i = 0; i < NE; ++i)
+                    if (i < ne) {
+                        const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) b * kMxBlock);
+                        const int4 ha = hp[0], hb = hp[1];
+                        ad[i] = fmaf(dd * a.hd[(size_t) es[i] * nb + b], (float) mx_dot_deq(dq, ha, hb), ad[i]);
+                    }
+            } else {
+#pragma unroll
+                for (int i = 0; i < NE; ++i)
+                    if (i < ne) {
+                        const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) b * kMxBlock);
+                        const int4 ha = hp[0], hb = hp[1];
+                        ad[i] = fmaf(dd * a.hd[(size_t) es[i] * nb + b], (float) mx_dot(q, ha, hb), ad[i]);
+                    }
+            }
         }
 #pragma unroll
         for (int i = 0; i < NE; ++i)

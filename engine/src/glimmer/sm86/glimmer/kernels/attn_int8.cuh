@@ -37,6 +37,8 @@ struct Attention {
     bool global;
     bool packed=false;    // KVPacked
     int first=0;          // first split of this launch
+    void* shadow_kv=nullptr; // staged [groups] KVBlock or KVPacked for tree verification
+    const draft::TreePlan* tree=nullptr; // non-null during tree verification
     __host__ __device__ int groups()const{return heads==32?2:1;}
     __host__ __device__ int size()const{return heads/groups();}
     __host__ __device__ int splits()const{
@@ -62,4 +64,8 @@ using Gather=std::function<bool(const Means&)>;
 // use.
 void attention8(Attention,int rows,B* q,const B* k,const B* v,const B* gate,B* out,
                 Mean*,int cells,cudaStream_t,const Gather& =nullptr);
+void commit_tree_kv_split8(void *const *dst_kv,void *const *src_kv,
+                           const int *target_pos,const int *target_error,
+                           const int *committed_count,const int8_t *path_indices,
+                           int groups,bool packed_global,cudaStream_t);
 }

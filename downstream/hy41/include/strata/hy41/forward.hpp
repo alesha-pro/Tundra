@@ -10,6 +10,7 @@
 #include "strata/hy41/round_state.hpp"
 
 namespace strata::tp { class ShardedHead; }
+namespace tundra::gpu_plugins { class LoraBankGPU; }
 namespace strata::hy41_flash {
 
 struct Geometry;
@@ -153,6 +154,8 @@ struct ForwardOptions {
     bool prompt_loan = false;
     int prompt_tile = 0; // selected independently of the logical transfer span
     bool native_draft = false;
+    const tundra::gpu_plugins::LoraBankGPU* lora = nullptr;
+    uint64_t lora_digest = 0;
     // Diagnostic only. Stream prompt logits without retaining a context-sized GPU head.
     std::function<bool(const float*, std::size_t)> prompt_rows;
 };
@@ -239,6 +242,7 @@ struct OffloadCounters {
 };
 struct DenseResidency {
     const Cvec* cvec = nullptr;  ///< Immutable device views owned by the engine.
+    const tundra::gpu_plugins::LoraBankGPU* lora = nullptr;
     struct Slot;
     /// Keep the model metadata and its backing mapping alive with the residency.
     struct Open;

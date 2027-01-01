@@ -91,6 +91,29 @@ def settled(environ=None):
     return config if config != shared.ModularConfig() else None
 
 
+def apply_serve_options(cfg, args):
+    """Apply the same choices to a CLI dry run and to the live server."""
+    if getattr(args, "replicas", None) is not None:
+        cfg["replicas"] = args.replicas
+    if getattr(args, "split", None) == "mixed" or cfg.get("split") == "mixed":
+        from serve.replicas import configure_mixed
+        configure_mixed(cfg)
+    gb = getattr(args, "kv_archive_gb", None)
+    mode = getattr(args, "vision_mode", None)
+    if gb is None and not mode:
+        return
+    if family_of(cfg) != "qwen4" or cfg.get("backend") not in (None, "cuda"):
+        raise ValueError("pinned KV and vision require a CUDA Qwen4 or Flash-Next profile")
+    if gb is not None:
+        if not 0 <= gb < (1 << 33):
+            raise ValueError("--kv-archive-gb needs a nonnegative integer within range")
+        cfg["args"] = [*cfg.get("args", []), "--kv-archive-gb", str(gb)]
+    if mode:
+        if not isinstance(cfg.get("vision"), dict) or not cfg["vision"].get("mmproj"):
+            raise ValueError("--vision-mode on-demand needs a vision reader and mmproj")
+        cfg["vision"] = {**cfg["vision"], "gpu": True, "elastic": False, "mode": mode}
+
+
 def family_of(cfg: dict) -> str:
     """The model family of a run config, a key of modular_flags.FAMILY_SUPPORT.  The order is the order serve picks the engine's arguments in."""
     from serve import dsv41_kind, hy4_kind, inkling_kind, ling32_kind, muse_kind, nemochonk_kind
@@ -276,6 +299,22 @@ def _hy41(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
                 if vec.layer_begin > HY41_LAST_LAYER or last > HY41_LAST_LAYER:
                     _refuse("--cvec-layers", label, f"its layers are 0..{HY41_LAST_LAYER}")
                 args.cfg["args"] += ["--cvec-layers", f"{vec.layer_begin}:{last}"]
+    if config.lora:
+        if any(item.scale != 0.0 for item in config.lora):
+            if args.has("--pack") and not args.has("--hy41-direct"):
+                _refuse("--lora", label, "legacy --pack mode does not take --lora; use direct GGUF (--hy41-direct)")
+            for deg_flag in ("--tp", "--ep"):
+                deg_val = args.value(deg_flag)
+                if deg_val is not None:
+                    try:
+                        if int(deg_val) > 1:
+                            _refuse("--lora", label, "multi-GPU TP/EP with active --lora is not supported yet (use --tp 1)")
+                    except ValueError:
+                        pass
+        args.drop("--lora")
+        for item in config.lora:
+            spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
+            args.cfg["args"] += ["--lora", spec]
     if not config.prompt_cache:
         env["STRATA_HY4_FLASH_NO_REUSE"] = "1"
 
@@ -360,7 +399,39 @@ def _peek_cvec_gguf(path: str) -> tuple[str, str]:
         return "", ""
 
 
+_QWEN4_LORA_ARCHS = frozenset({"qwen4exp", "qwen4exp_q4_lite", "qwen4_moe", "qwen4moe", "q4_lite", "flash_next"})
+
+
+def _is_confirmed_qwen4_lora_profile(args: _Args, cfg: dict) -> bool:
+    """True only when `cfg` is positively confirmed to be a Qwen4 or Flash-Next native run config (never by fallback)."""
+    from serve import qwen4_kind
+    if "arch" in cfg and cfg.get("arch") is not None:
+        arch = str(cfg.get("arch")).strip().lower()
+        if arch not in _QWEN4_LORA_ARCHS:
+            return False
+    else:
+        arch = ""
+    native = args.value("--native")
+    if not native:
+        return False
+    native_path = Path(str(native))
+    if native_path.is_file():
+        gguf_arch, _ = _peek_cvec_gguf(str(native_path))
+        return gguf_arch.strip().lower() in _QWEN4_LORA_ARCHS
+    lower_name = native_path.name.lower()
+    model_name = str(cfg.get("model_name") or "").strip().lower()
+    if any(tag in lower_name or tag in model_name for tag in ("qwen3.6", "qwen35", "ornith", "ling")):
+        return False
+    if arch in _QWEN4_LORA_ARCHS or qwen4_kind.is_qwen4(cfg):
+        return True
+    return args.has("--pack")
+
+
 def _qwen4(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
+    if config.lora and not _is_confirmed_qwen4_lora_profile(args, cfg):
+        shown = str(cfg.get("arch") or "").strip() or "this profile"
+        _refuse("--lora", f"{shown} is not supported in Phase 1",
+                "only confirmed Qwen4 / Flash-Next native GGUF profiles take --lora")
     if config.offload == "ram":
         args.drop("--mmap-experts", 0)
         args.put("--ple-io", "ram")
@@ -393,6 +464,11 @@ def _qwen4(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
             args.cfg["args"] += ["--cvec-gate", first.gate]
         if first.deadline is not None:
             args.cfg["args"] += ["--cvec-deadline", str(first.deadline)]
+    if config.lora:
+        args.drop("--lora")
+        for item in config.lora:
+            spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
+            args.cfg["args"] += ["--lora", spec]
     if config.looped_adapter:
         args.put("--loop-adapter", config.looped_adapter)
     if not config.prompt_cache:
@@ -433,7 +509,46 @@ def _native_vector(args, config, label, last, runner=None):
 
 
 def _glimmer(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
+    is_sm86 = args.has("--model-dir") or _program(cfg) == "tundra-glimmer-sm86"
+    if not is_sm86 and config.tp > 1:
+        _refuse(f"--tp {config.tp}", label + " does not take it",
+                "use tundra-glimmer-sm86, or set a layer split in the profile (--gpus 2)")
+    if is_sm86 and config.split_named():
+        args.drop("--gpus")
+        args.put("--tp", str(config.tp))
     _native_vector(args, config, label, 51, "tundra-glimmer-sm86")
+    if config.lora:
+        if any(item.scale != 0.0 for item in config.lora):
+            for deg_flag in ("--tp", "--gpus"):
+                deg_val = args.value(deg_flag)
+                if deg_val is not None:
+                    try:
+                        if int(deg_val) > 1:
+                            _refuse("--lora", label, "multi-GPU (--tp / --gpus > 1) does not support active --lora yet")
+                    except ValueError:
+                        pass
+            ids_val = args.value("--gpu-ids")
+            if ids_val is not None and len([p for p in ids_val.split(",") if p.strip()]) > 1:
+                _refuse("--lora", label, "multi-GPU (--gpu-ids) does not support active --lora yet")
+        args.drop("--lora")
+        for item in config.lora:
+            spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
+            args.cfg["args"] += ["--lora", spec]
+    elif config.tp > 1 and args.has("--lora"):
+        shared = flags()
+        if shared is not None:
+            for at, word in enumerate(args.words):
+                raw_lora = None
+                if word == "--lora" and at + 1 < len(args.words):
+                    raw_lora = args.words[at + 1]
+                elif word.startswith("--lora="):
+                    raw_lora = word[len("--lora="):]
+                if raw_lora is not None:
+                    try:
+                        if shared.parse_lora(raw_lora).scale != 0.0:
+                            _refuse("--lora", label, "multi-GPU (--tp > 1) does not support active --lora yet")
+                    except ValueError:
+                        pass
     if args.has("--model-dir"):
         if config.specdec == "off":
             args.drop("--draft-gguf")
@@ -453,6 +568,13 @@ def _glimmer(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
 
 def _nano(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
     _native_vector(args, config, label, 39, "tundra-nemochonk-sm86")
+    if config.lora:
+        if _program(cfg) != "tundra-nemochonk-sm86":
+            _refuse("--lora", label + " does not take it", "use tundra-nemochonk-sm86")
+        args.drop("--lora")
+        for item in config.lora:
+            spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
+            args.cfg["args"] += ["--lora", spec]
     if config.specdec == "off":
         cfg.pop("nemochonk_dmtp5", None)             # the drafter's key: a key that is gone means off (serve/nemochonk_kind.py)
         for flag in ("--dmtp5", "--spec-pack", "--mtp-dir", "--mtp-gguf"):
@@ -485,6 +607,11 @@ def _dsv41(args: _Args, config, cfg: dict, env: dict, label: str) -> None:
         args.put("--tp", str(config.tp))
     if config.offload != "vram":
         args.put("--mmap-experts", "on" if config.offload == "nvme" else "off")
+    if config.lora:
+        args.drop("--lora")
+        for item in config.lora:
+            spec = f"{item.path}:{_number(item.scale)}" if (item.scale_explicit or item.scale != 1.0) else item.path
+            args.cfg["args"] += ["--lora", spec]
     if config.specdec == "off":
         cfg["drafting"] = "off"                      # serve/dsv41_kind.py turns it into --dspark off
     elif config.specdec != "auto":
@@ -723,6 +850,8 @@ def apply(cfg: dict, environ=None, *, engine: bool = True) -> dict:
         del typed[typed.index(KV_FLAG):typed.index(KV_FLAG) + 2]
     mark = {"family": None, "disable": [name.replace("_", "-") for name in config.disabled()], "env": {}, "flags": typed,
             "kv": {"type": kv, "origin": origin, "source": source, "engine": [], "stored": kv, "flag": False}}
+    if config.agent():                               # for the server, not for the engine (serve/agent_template.py)
+        mark["agent"] = config.agent()
     if engine and isinstance(cfg.get("args"), list):
         family = family_of(cfg)
         rules = shared.FAMILY_SUPPORT[family]
@@ -742,6 +871,8 @@ def apply(cfg: dict, environ=None, *, engine: bool = True) -> dict:
         if not config.vision:
             _without_vision(args, out)
         mark["family"] = family
+    elif config.lora:
+        raise shared.ModularFlagError(["--lora: requires a supported native engine run config"])
     if not config.thinking:
         out["reasoning_effort"] = "none"             # the thinking level of a request that names none (#1641)
         if mark["family"] == "ling32":
@@ -750,6 +881,22 @@ def apply(cfg: dict, environ=None, *, engine: bool = True) -> dict:
         out.pop("mcp_servers", None)
     out[MARK] = mark
     return out
+
+
+def agent_settings(cfg: dict):
+    """--agent-template, --clock-inject and --reasoning-effort of this start (agent_template.Settings; all off by default)."""
+    from serve import agent_template
+    mark = cfg.get(MARK) if isinstance(cfg, dict) else None
+    return agent_template.Settings(**(mark.get("agent") or {})) if isinstance(mark, dict) else agent_template.OFF
+
+
+def agent_argv(cfg: dict) -> list:
+    """The same three settings as flags, for the frontend that serves the Glimmer SM86 runner."""
+    given = agent_settings(cfg)
+    argv = ["--agent-template", "on"] if given.template else []
+    if given.clock is not None:
+        argv += ["--clock-inject", "on" if given.clock else "off"]
+    return argv + (["--reasoning-effort", given.effort] if given.effort else [])
 
 
 def disabled(cfg: dict, name: str) -> bool:

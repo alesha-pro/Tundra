@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import socketserver
+import struct
 import sys
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -624,6 +625,62 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
 SPLIT_KEYS = ("split_fallback", "split_engine_note")
 
 
+_LORA_ASCII_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_LORA_FLOAT32_MAX = 3.4028234663852886e38
+
+
+def parse_lora_scale_value(value, label: str = "lora_scales") -> float:
+    """Parse one per-request LoRA scale strictly as a finite ASCII float32 (rejects bool, NaN, Inf, non-ASCII digits,
+    and non-zero float32 underflow)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{label}: scale must be a finite number, not a boolean")
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or not s.isascii() or not _LORA_ASCII_NUMBER.fullmatch(s):
+            raise ValueError(f"{label}: scale must be a finite ASCII number, got {value!r}")
+        sig = s.split("e", 1)[0].split("E", 1)[0]
+        has_nonzero = any("1" <= ch <= "9" for ch in sig)
+        try:
+            num = float(s)
+        except OverflowError as exc:
+            raise ValueError(f"{label}: scale must be a finite 32-bit float, got {value!r}") from exc
+        if not math.isfinite(num) or abs(num) > _LORA_FLOAT32_MAX:
+            raise ValueError(f"{label}: scale must be a finite 32-bit float, got {value!r}")
+        f32 = struct.unpack("<f", struct.pack("<f", num))[0]
+        if has_nonzero and f32 == 0.0:
+            raise ValueError(f"{label}: non-zero scale underflows 32-bit float to zero, got {value!r}")
+        return 0.0 if not has_nonzero else (num + 0.0)
+    if not isinstance(value, (int, float)):
+        raise ValueError(f"{label}: scale must be a finite number, got {type(value).__name__}")
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label}: scale must be a finite 32-bit float, got {value!r}") from exc
+    if not math.isfinite(num) or abs(num) > _LORA_FLOAT32_MAX:
+        raise ValueError(f"{label}: scale must be a finite 32-bit float, got {value!r}")
+    f32 = struct.unpack("<f", struct.pack("<f", num))[0]
+    if num != 0.0 and f32 == 0.0:
+        raise ValueError(f"{label}: non-zero scale underflows 32-bit float to zero, got {value!r}")
+    return 0.0 if num == 0.0 else (num + 0.0)
+
+
+def validate_lora_scales_shape(raw):
+    """Validate and normalize raw per-request `lora_scales` (dict or list of finite ASCII numbers).
+    Returns normalized dict/list, or None if omitted."""
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        return [parse_lora_scale_value(v, f"lora_scales[{i}]") for i, v in enumerate(raw)]
+    if isinstance(raw, dict):
+        out = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not k.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in k):
+                raise ValueError("lora_scales: object keys must be non-empty adapter names or indices")
+            out[k] = parse_lora_scale_value(v, f"lora_scales[{k!r}]")
+        return out
+    raise ValueError("lora_scales: expected a JSON object mapping adapter names/indices to numbers, or a list of numbers")
+
+
 def check_request_sampling(req) -> None:
     """A request's sampling field of the wrong JSON type ("temperature": "0.7", "top_k": 40.0, "seed": true) is a 400
     that names the field, as the same value is through POST /settings or the run config.  Unchecked, the value
@@ -665,6 +722,8 @@ def check_request_sampling(req) -> None:
     lct = (req or {}).get("loop_cd_thinking")
     if lct is not None and not isinstance(lct, bool):
         raise ValueError("loop_cd_thinking: true or false")
+    if isinstance(req, dict) and req.get("lora_scales") is not None:
+        req["lora_scales"] = validate_lora_scales_shape(req["lora_scales"])
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none

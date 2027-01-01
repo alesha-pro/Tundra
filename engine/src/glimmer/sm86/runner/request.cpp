@@ -6,6 +6,43 @@
 #include <numeric>
 
 namespace glimmer {
+namespace {
+bool extract_req_id_value(const nlohmann::json& v, std::string& out) noexcept {
+    try {
+        if (v.is_string()) {
+            out = v.get<std::string>();
+        } else if (v.is_number_unsigned()) {
+            out = std::to_string(v.get<uint64_t>());
+        } else if (v.is_number_integer()) {
+            out = std::to_string(v.get<int64_t>());
+        } else {
+            out.clear();
+            return false;
+        }
+        if (out.empty() || out.size() > 128) {
+            out.clear();
+            return false;
+        }
+        return true;
+    } catch (...) {
+        out.clear();
+        return false;
+    }
+}
+} // namespace
+
+bool extract_req_id_json(const std::string& line, std::string& out_req_id) noexcept {
+    out_req_id.clear();
+    try {
+        auto j = nlohmann::json::parse(line, nullptr, false);
+        if (!j.is_object() || !j.contains("req_id")) return false;
+        return extract_req_id_value(j["req_id"], out_req_id);
+    } catch (...) {
+        out_req_id.clear();
+        return false;
+    }
+}
+
 bool parse_request(const std::string& line,int capacity,int vocab,
                    std::vector<int>& ids,int& tokens,Options* options) {
     using json=nlohmann::json;
@@ -26,7 +63,7 @@ bool parse_request(const std::string& line,int capacity,int vocab,
             else if(key=="top_p" && v.is_number() && v>0 && v<=1)o.top_p=v;
             else if(key=="min_p" && v.is_number() && v>=0 && v<=1)o.min_p=v;
             else if(key=="top_k" && v.is_number_unsigned() && v.get<uint64_t>()<=uint64_t(vocab))o.top_k=v;
-            else if(key=="seed" && v.is_number_integer())o.rng.seed(v.get<uint64_t>());
+            else if(key=="seed" && v.is_number_integer()){o.seed=v.get<uint64_t>();o.rng.seed(o.seed);}
             else if(key=="cvec" && v.is_boolean()){o.has_cvec_enabled=true;o.cvec_enabled=v;}
             else if(key=="cvec_scale" && v.is_number() && std::isfinite(v.get<double>()) &&
                     std::fabs(v.get<double>())<=3.4028234663852886e38){
@@ -44,10 +81,13 @@ bool parse_request(const std::string& line,int capacity,int vocab,
             else if(key=="cvec_deadline" && v.is_number_unsigned() && v.get<uint64_t>()<=2147483647ULL){
                 o.has_cvec_deadline=true;o.cvec_deadline=v.get<int>();
             }
+            else if(key=="req_id" && extract_req_id_value(v, o.req_id)){
+                o.has_req_id=true;
+            }
             else return false;
         }
         if(o.feedback && !o.stream)return false;
-        if(o.temperature>0 && !j.contains("seed"))o.rng.seed(std::random_device{}());
+        if(o.temperature>0 && !j.contains("seed")){o.seed=std::random_device{}();o.rng.seed(o.seed);}
     }
     auto& input=j.at("ids");
     auto& limit=j.at("max_tokens");

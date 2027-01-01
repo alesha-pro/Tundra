@@ -29,6 +29,9 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char* n){nvtxRangePu
 namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #endif
 #include "strata/hy41/forward.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 #include "strata/hy41/dfly_tree.hpp"
 #include "strata/hy41/dfly.hpp"
 
@@ -916,7 +919,7 @@ struct ExpertSlices {
     Buf smart_tier;
     std::size_t smart_budget = 0, smart_capacity = 0;
     std::vector<smart::Weights> smart_host;
-    static constexpr int kMaxPools = 4;
+    static constexpr int kMaxPools = 48;
     struct TierPool {
         std::size_t stride_r[3] = {0, 0, 0};   ///< bytes between one expert and the next, per role
         std::size_t plane[3] = {0, 0, 0};      ///< absolute byte offset of each role's plane in `tier`
@@ -2252,11 +2255,12 @@ struct ExpertSlices {
         if (n_block <= 0 || experts <= 0 || k <= 0 || sizes.empty()) return;
         // Store gate, up and down separately so plane strides are whole quantization blocks.
         const auto round_up = [](std::size_t n, std::size_t m) { return m == 0 ? n : (n + m - 1) / m * m; };
-        // 144 covers Q4_K and 210 Q6_K; a size that is a whole number of neither rounds to the 5040 both
-        // divide, which is the old behaviour and still correct, only wasteful.
+        // 144 covers Q4_K, 210 Q6_K, and 256 covers 256-superblock low-bit experts with zero padding;
+        // anything else rounds to 5040.
         const auto align_for = [&](std::size_t bytes) -> std::size_t {
             if (bytes % 144 == 0) return 144;
             if (bytes % 210 == 0) return 210;
+            if (bytes % 256 == 0) return 256;
             return 5040;
         };
         // ---- group the routing blocks into pools by their three sizes
@@ -3947,7 +3951,11 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
 #ifdef STRATA_HY41_SM86_MOE
     const char* major=std::getenv("STRATA_HY4_FLASH_PREFILL_EXPERT_MAJOR");
     const char* borrow_flag=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");
-    const bool grouped=major ? std::atoi(major)!=0 : (!automatic || std::atoi(automatic)!=0);
+    // A small expert cache cannot use the fixed-size loan. Only allow a
+    // superblock if the planner can price both banks, scratch and the tail.
+    const bool compact_loan = opt.expert_vram_bytes == (size_t(2) << 30) && smart::enabled() &&
+        opt.dense && !opt.dense->peer_ranks && opt.dense->file;
+    const bool grouped=compact_loan || (major ? std::atoi(major)!=0 : (!automatic || std::atoi(automatic)!=0));
     const bool partial_pair=opt.dense && opt.dense->peer_ranks==2 && !opt.dense->peer_full;
     if ((smart::enabled() || partial_pair) && grouped && (!borrow_flag || std::atoi(borrow_flag)) &&
         tokens>=256 && opt.hy41_direct && opt.dense && opt.dense->work && opt.cache &&
@@ -3955,7 +3963,8 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !opt.poison_scratch &&
         !opt.exact_columns && !opt.decode_equivalent && !auto_chunk_on() && !hy41_split_enabled() &&
         (!opt.hooks || !opt.hooks->observes_routes()) &&
-        (partial_pair || (own::peer_device()<0 && !opt.dense->peer_ranks && opt.expert_vram_bytes>=(size_t(4)<<30)))) {
+        (partial_pair || (own::peer_device()<0 && !opt.dense->peer_ranks &&
+                          (compact_loan || opt.expert_vram_bytes>=(size_t(4)<<30))))) {
         const auto* cap=std::getenv("STRATA_HY4_FLASH_PREFILL_SUPERCHUNK");
         const auto* tile_env=std::getenv("STRATA_HY4_FLASH_PREFILL_CHUNK");
         const int tile=tile_env ? std::atoi(tile_env) : 2048;
@@ -3970,9 +3979,9 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
         const auto bytes=opt.dense->work->slices.smart_capacity;
         const auto gib=(bytes ? bytes : opt.expert_vram_bytes)>>30;
         const int max_block=gib>=14 ? 65536 : gib>=8 ? 32768 : gib>=6 ? 16384 : 4096;
-        opt.prompt_bank_width=tokens<=512 ? std::min(16,expert_major_width()) : expert_major_width();
+        opt.prompt_bank_width=(compact_loan || tokens<=512) ? (std::min)(16,expert_major_width()) : expert_major_width();
         opt.prompt_loan=true;
-        if (borrow_flag && std::atoi(borrow_flag)==3 && opt.dense->file) {
+        if (compact_loan || (borrow_flag && std::atoi(borrow_flag)==3 && opt.dense->file)) {
             auto& es=opt.dense->work->slices;
             auto& gg=opt.dense->file->gg;
             if (!es.slot_bytes) open_expert_tier(es,gg,g,opt);
@@ -3982,7 +3991,8 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
             const auto budget=es.smart_budget>es.tier_capacity ? es.smart_budget-es.tier_capacity : 0;
             const auto capacity=bytes ? bytes : std::min(available,budget);
             SmartPrice price{gg,g,*opt.cache,2*es.prefill_bank_size(opt.prompt_bank_width)};
-            const auto block=tp::SuperblockPrefill::plan(int(tokens),cap ? std::clamp(std::atoi(cap),tile,65536) : 57600,
+            const int limit=compact_loan ? 8192 : (cap ? std::clamp(std::atoi(cap),tile,65536) : 57600);
+            const auto block=tp::SuperblockPrefill::plan(int(tokens),limit,
                                                         tile,256,capacity,SmartPrice::bytes,&price);
             if (block.logical_rows) {
                 opt.prompt_tile=block.tile_rows;
@@ -3991,10 +4001,19 @@ int prefill_prompt_chunk(const Geometry& g, ForwardOptions& opt, std::size_t tok
                 return block.logical_rows;
             }
             opt.prompt_tile=0;
+            if (compact_loan) {
+                opt.prompt_bank_width=0;
+                opt.prompt_loan=false;
+                return (std::min)(tile,512);
+            }
         }
         return cap ? std::clamp(std::atoi(cap),tile,max_block) : std::min(max_block,32768);
     }
 #endif
+    if (opt.dense && !opt.dense->peer_ranks && opt.expert_vram_bytes > 0 &&
+        opt.expert_vram_bytes < (std::size_t(4) << 30)) {
+        return std::min(prefill_compute_chunk(), 512);
+    }
     if (!automatic || !std::atoi(automatic) || smart::enabled() || hy41_split_enabled() ||
         !opt.hy41_direct || tokens < 2048 || !opt.cache || !opt.dense ||
         !opt.dense->work || !opt.dense->file || opt.resident_experts || opt.host_reference ||
@@ -4672,7 +4691,7 @@ static bool prepare_dense_layers(Gguf& gg, int n_blocks, std::string& err,const 
             if (layer.attention!=Attention::Sliding || !(peer::attention_mode() & 128)) continue;
             const auto* gate=gg.info(b+"attn_gate.weight");
             const auto* out=gg.info(b+"attn_output.weight");
-            if (gate && out && own::mmvq_supported(int(gate->type)) && own::mmvq_supported(int(out->type))) {
+            if (gate && out && mat_window_supported(int(gate->type)) && mat_window_supported(int(out->type))) {
                 prefix(b+"attn_gate.weight");
                 // load_attention packs a separate input-column WO slice for rank zero.
                 prefix(b+"attn_output.weight",true);
@@ -4900,8 +4919,8 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                     if ((peer::attention_mode() & 128) && g.layers[il].attention == Attention::Sliding) {
                         const auto* gate=file.info(blk(il)+"attn_gate.weight");
                         const auto* out=file.info(blk(il)+"attn_output.weight");
-                        if (gate && out && own::mmvq_supported(int(gate->type)) &&
-                            own::mmvq_supported(int(out->type))) {
+                        if (gate && out && mat_window_supported(int(gate->type)) &&
+                            mat_window_supported(int(out->type))) {
                             layer.width=g.layers[il].n_heads*g.v_head_dim;
                             layer.gate_type=int(gate->type);
                             layer.out_type=int(out->type);
@@ -5183,7 +5202,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         opt.cache->len=original;
         return false;
     }
+    const bool low_vram_budget = opt.dense && !opt.dense->peer_ranks && opt.expert_vram_bytes > 0 &&
+                                 opt.expert_vram_bytes < (std::size_t(4) << 30);
     if (!opt.exact_columns && layer_major_on() && (!auto_chunk_on() || g_auto_dispatch) && !g_layer_major &&
+        !(low_vram_budget && !opt.prompt_loan) &&
         (tokens.size() > (std::size_t)prefill_compute_chunk() ||
          (allow_borrow && tokens.size() > ((smart::enabled() || ep_pair())?255u:(std::size_t)kGemmT)) ||
          (expert_major_on() && tokens.size() == (std::size_t)prefill_compute_chunk()))) {
@@ -5471,8 +5493,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if (res && !collecting_experts() && (smart::enabled() || wk.team) &&
         (wk.borrow_phase==1 || wk.release_short_prompt) &&
         !grouped_phase_transition(*res,g,opt,false,1,stream,err)) return false;
+    const std::size_t smart_short_cap = (low_vram_budget && !opt.prompt_loan) ? 512u : 255u;
     if (res && !g_layer_major && smart::enabled() && wk.slices.smart_cache && !wk.team &&
-        tokens.size()>kGemmT && tokens.size()<256 && opt.hy41_direct && opt.cache &&
+        tokens.size()>kGemmT && tokens.size()<=smart_short_cap && opt.hy41_direct && opt.cache &&
         opt.logits_last_only && !opt.hidden_all_rows && !opt.exact_columns && !opt.speculative &&
         !opt.decode_equivalent && !opt.host_reference && !opt.picture && !opt.poison_scratch &&
         !opt.teacher_state && !opt.on_attn && !opt.on_block && !opt.on_routing && !auto_chunk_on()) {
@@ -6738,9 +6761,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                          gg.host_plane("output.weight")))
             active_tp = &wk.sharded_head;
     }
+    const tundra::gpu_plugins::LoraBankGPU* active_lora = opt.lora ? opt.lora : (res ? res->lora : nullptr);
+    bool active_lora_has_head = false;
+#ifdef TUNDRA_WITH_LORA
+    if (active_lora) active_lora_has_head = active_lora->has_head();
+#endif
     // A caller consuming complete logit rows must never see a candidate mask.
-    const bool screen_greedy = !teacher_fp32 && !opt.prompt_rows && opt.greedy_candidates > 0 &&
-                               head_screen_mode != own::HeadScreenMode::Off;
+    const bool screen_greedy = !active_lora_has_head && !teacher_fp32 && !opt.prompt_rows &&
+                               opt.greedy_candidates > 0 && head_screen_mode != own::HeadScreenMode::Off;
     const int tp_candidates = active_tp && screen_greedy ? head_screen_topk : 0;
     if (!active_tp && !tp_team && screen_greedy && res && opt.want_logits &&
         logit_rows >= 1 && logit_rows <= DenseResidency::Work::kPersistentMaxM) {
@@ -6835,6 +6863,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                opt.dfly ? opt.dfly->sel_cap : 0};
         if (opt.dfly != nullptr) shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
         addresses.push_back(tree_mask);
+        addresses.push_back(active_lora);
         if (addresses != wk.persistent_addresses || shape != wk.persistent_shape ||
             wk.persistent_scratch_generation != sc_pool.generation) {
             wk.invalidate_persistent_graphs();
@@ -6900,6 +6929,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for (const auto& b : wk.async_engram_rows) addresses.push_back(b.p);
         for (const auto& b : wk.async_engram_valid) addresses.push_back(b.p);
         addresses.push_back(tree_mask);
+        addresses.push_back(active_lora);
         std::vector<int> shape{kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows, head_screen_topk, tp_candidates,
                               opt.dfly->sel_cap, opt.dfly->n_embd, opt.dfly->key_dim, opt.dfly->kpool};
         shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
@@ -7001,14 +7031,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     float* pending_y = nullptr;
     const float* pending_norm = nullptr;
     const float* pending_shared = nullptr;
-    auto consume_transition = [&](const W& fn, const W& scale, const W& base, const W& weight, void* q8) {
+    auto consume_transition = [&](const W& fn, const W& scale, const W& base, const W& weight, void* q8,
+                                  bool skip_fused_hc = false) {
         if (!pending_y) return false;
         float* y = pending_y;
         const float* output_norm = pending_norm;
         const float* shared = pending_shared;
         pending_y = nullptr;
         pending_norm = pending_shared = nullptr;
-        if (fn.type == 0 && own::hc_transition(y, next.as<float>(), post.as<float>(), fn.as<float>(),
+        if (!skip_fused_hc && fn.type == 0 && own::hc_transition(y, next.as<float>(), post.as<float>(), fn.as<float>(),
                 scale.as<float>(), base.as<float>(), weight.as<float>(), nt, rms_eps, hc_eps, magnitude,
                 state.as<float>(), nullptr, mixes.as<float>(), reduced.as<float>(), q8, stream,
                 output_norm, shared, pending_cv))
@@ -7095,7 +7126,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             ew.hc_scale = e_hs.as<float>();
             if (profile::active) profile::start("engram", stream, 0, 4ull * nt * head_dim * columns);
             engram_layer(state.as<float>(), d_rows.as<float>(), d_valid.as<float>(), ew, n_embd, hc, head_dim,
-                         columns, nt, next.as<float>(), e_sc.p, stream, mc);
+                         columns, nt, next.as<float>(), e_sc.p, stream, mc, active_lora, il);
             // The stream orders the kernels across the host pointer swap.
             std::swap(state, next);
             if (profile::active) profile::stop(stream);
@@ -7229,18 +7260,26 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             profile::start("ihc_pre", stream, 0, 4ull * n_embd * hc * nt);
         }
         S cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
+        bool has_hc_attn_lora = false;
+        int hc_attn_target = -1;
+#ifdef TUNDRA_WITH_LORA
+        if (active_lora && active_lora->has(il, tundra::core::LoraTarget::HcAttnFn)) {
+            has_hc_attn_lora = true;
+            hc_attn_target = static_cast<int>(tundra::core::LoraTarget::HcAttnFn);
+        }
+#endif
         if (own::fused_glue_enabled()) {
-            if (!consume_transition(hcfn, hcs, hcb, anorm, cur_q8.p)) {
+            if (!consume_transition(hcfn, hcs, hcb, anorm, cur_q8.p, has_hc_attn_lora)) {
                 hc_pre_fused_norm_q8(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), anorm.as<float>(),
                                      n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(),
                                      pre.as<float>(), post.as<float>(), reduced.as<float>(), cur_q8.p, stream, mc,
-                                     hcfn.type, hc_pre_staged && !capturing);
+                                     hcfn.type, hc_pre_staged && !capturing, active_lora, il, hc_attn_target);
             }
             hc_pre_staged = false;
         } else {
             hc_pre(state.as<float>(), hcfn.p, hcs.as<float>(), hcb.as<float>(), n_embd, hc, nt, 2 * hc, rms_eps,
                    hc_eps, magnitude, scratch_hc.p, mixes.as<float>(), pre.as<float>(), post.as<float>(),
-                   reduced.as<float>(), stream, mc, hcfn.type);
+                   reduced.as<float>(), stream, mc, hcfn.type, active_lora, il, hc_attn_target);
             // The norm and the one Q8 of it that the whole half shares. `reduced` stays F32:
             // mla_output and the router read it as floats.
             own::rms_norm_weighted_wide(reduced.as<float>(), anorm.as<float>(), nt, n_embd, rms_eps, stream);
@@ -7331,7 +7370,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // A sharded SWA gate consumes the local projection. Forking a
         // second full gate here would also fault in the host fallback.
         const bool local_gate = sliding && strata::tp::enabled() && (peer::attention_mode() & 128);
-        const bool gate_fork = gate_fork_env && !local_gate && opt.exact_columns && nt > 1 &&
+        bool has_attn_gate_lora = false;
+#ifdef TUNDRA_WITH_LORA
+        if (active_lora) has_attn_gate_lora = active_lora->has(il, tundra::core::LoraTarget::AttnGate);
+#endif
+        const bool gate_fork = gate_fork_env && !has_attn_gate_lora && !local_gate && opt.exact_columns && nt > 1 &&
                                cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, nt);
         if (gate_fork) {
             gg.expand(blk(il)+"attn_gate.weight",agate.p);
@@ -7430,7 +7473,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     query_pos, rms_eps, rope_base, p_sc.p, pj, cur_in, stream, opt.picture ? opt.picture->rope : ImageRope{},
                     opt.ragged ? nullptr : opt.cache, il, d_len.as<int32_t>(),
                     !shard_heads && !teacher_fp32 && (pq_merged || nt == 1) && own::mmvq_supported(kb.type)
-                        ? a_sc.p : nullptr);
+                        ? a_sc.p : nullptr,
+                    active_lora);
         probe("mla_project");
         if (shard_heads) {
             // Each rank absorbs only the heads it will score below.
@@ -7477,6 +7521,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         indexer_scratch_bytes(g.idx_heads, g.idx_key_dim, g.idx_kpool, 1, ix.max_pool, max_sel));
                     auto rows = sc_pool.get(Scratch::kIndexerSel, size_t(max_sel) * sizeof(int32_t));
                     IndexerWeights iw{};
+                    iw.block = il;
+                    iw.lora = active_lora;
                     iw.attn_k = ix_k.p; iw.attn_k_type = ix_k.type;
                     iw.attn_q_b = ix_qb.p; iw.attn_q_b_type = ix_qb.type;
                     iw.proj = ix_pr.p; iw.proj_type = ix_pr.type;
@@ -7561,6 +7607,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     return false;
                 }
                 IndexerWeights iw{};
+                iw.block = il;
+                iw.lora = active_lora;
                 if (peer_scores) iw.query_team = wk.team.get();
                 iw.attn_k = ix_k.p;            iw.attn_k_type = ix_k.type;
                 iw.attn_q_b = ix_qb.p;         iw.attn_q_b_type = ix_qb.type;
@@ -7972,7 +8020,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             gg.expand(blk(il)+"attn_output.weight",wo.p);
             mla_output(kqv.as<float>(), reduced.as<float>(), agate.p, agate.type, wo.p, wo.type, pan.as<float>(), n_embd,
                        v_head * n_head, nt, rms_eps, attn_out.as<float>(), o_sc.p, stream, cur_in, gate_join,
-                       wk.team.get(), il, defer_attn_norm);
+                       wk.team.get(), il, defer_attn_norm, active_lora);
         }
         if (profile) profile->out.mark(stream);
         probe("mla_output");
@@ -8058,18 +8106,26 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         W pfn = take(gg, rs, budget, blk(il) + "post_ffw_norm.weight");
         if (profile::active) profile::start("ihc_pre", stream, 0, 4ull * n_embd * hc * nt);
         S f_cur_q8 = sc_pool.get(Scratch::kCurQ8, own::act_size(n_embd, nt));
+        bool has_hc_ffn_lora = false;
+        int hc_ffn_target = -1;
+#ifdef TUNDRA_WITH_LORA
+        if (active_lora && active_lora->has(il, tundra::core::LoraTarget::HcFfnFn)) {
+            has_hc_ffn_lora = true;
+            hc_ffn_target = static_cast<int>(tundra::core::LoraTarget::HcFfnFn);
+        }
+#endif
         if (own::fused_glue_enabled()) {
-            if (!consume_transition(hcffn, hcfs, hcfb, fnorm, f_cur_q8.p)) {
+            if (!consume_transition(hcffn, hcfs, hcfb, fnorm, f_cur_q8.p, has_hc_ffn_lora)) {
                 hc_pre_fused_norm_q8(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), fnorm.as<float>(),
                                      n_embd, hc, nt, 2 * hc, rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(),
                                      pre.as<float>(), post.as<float>(), reduced.as<float>(), f_cur_q8.p, stream, mc,
-                                     hcffn.type, hc_pre_staged);
+                                     hcffn.type, hc_pre_staged, active_lora, il, hc_ffn_target);
             }
             hc_pre_staged = false;
         } else {
             hc_pre(state.as<float>(), hcffn.p, hcfs.as<float>(), hcfb.as<float>(), n_embd, hc, nt, 2 * hc,
                    rms_eps, hc_eps, magnitude, scratch_hc.p, mixes.as<float>(), pre.as<float>(),
-                   post.as<float>(), reduced.as<float>(), stream, mc, hcffn.type);
+                   post.as<float>(), reduced.as<float>(), stream, mc, hcffn.type, active_lora, il, hc_ffn_target);
             // And the same for this half: the router and the shared expert read one normed hidden and one Q8.
             own::rms_norm_weighted_wide(reduced.as<float>(), fnorm.as<float>(), nt, n_embd, rms_eps, stream);
             own::quantize_act(reduced.as<float>(), f_cur_q8.p, n_embd, nt, stream);
@@ -8124,7 +8180,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 own::rms_norm_weighted_wide(ffn_out.as<float>(),pfn.as<float>(),nt,n_embd,rms_eps,stream);
             else
                 dense_ffn(reduced.as<float>(), fg.p, fg.type, fu.p, fu.type, fd.p, fd.type, pfn.as<float>(), n_embd, n_ff,
-                          nt, rms_eps, ffn_out.as<float>(), f_sc.p, stream, f_cur_in);
+                          nt, rms_eps, ffn_out.as<float>(), f_sc.p, stream, f_cur_in, active_lora, il);
             if (trace_dumper != nullptr) {
                 const uint32_t phase = (base_pos == 0) ? 0u : (nt == 1 ? 1u : 2u);
                 trace_dumper->record_block(il, base_pos, tokens.data(), nt, phase,
@@ -8196,6 +8252,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             LatentMoeWeights mw{};
             mw.hooks = opt.hooks;
             mw.block = il;
+            mw.lora = active_lora;
             mw.position = base_pos;
             // The resident stripes for every verify window, MTP's and Dfly's: the same per-entry arithmetic
             // as the token loop, one launch a stage. An explicit DFLY_MOE_WINDOW/WIDE request keeps the loop
@@ -8716,7 +8773,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     if (mc) mat_pass_begin(mc);
                     output_head(x + std::size_t(i) * n_embd * hc, hfn.p, hfn.type, hcs.as<float>(),
                                 hcb.as<float>(), on.as<float>(), ow.p, ow.type, n_embd, hc, vocab,
-                                rows, rms_eps, hc_eps, gpu_rows.as<float>(), head_tmp.p, stream, mc);
+                                rows, rms_eps, hc_eps, gpu_rows.as<float>(), head_tmp.p, stream, mc,
+                                nullptr, -1, nullptr, 0, nullptr, 1, nullptr, 0, nullptr, active_lora);
                     const auto values = std::size_t(rows) * vocab;
                     if (cudaMemcpyAsync(host_rows.data(), gpu_rows.p, values * sizeof(float),
                                         cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
@@ -8744,7 +8802,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     opt.dfly != nullptr ? (float*) opt.dfly->hidden : nullptr,
                     opt.dfly == nullptr ? 0
                         : (opt.dfly->mode == DflyCapture::Mode::prefill_tail ? 1 : nt),
-                    active_head_screen, head_screen_topk, active_tp, tp_candidates, tp_team);
+                    active_head_screen, head_screen_topk, active_tp, tp_candidates, tp_team, active_lora);
         if (profile::active) profile::stop(stream);
     }
     }

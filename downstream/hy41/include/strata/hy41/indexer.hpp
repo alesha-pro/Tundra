@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+namespace tundra::gpu_plugins { class LoraBankGPU; }
 namespace strata::hy41_flash {
 
 struct MatCtx;
@@ -26,6 +27,8 @@ struct IndexerWeights {
     const float* compressor_norm = nullptr;  ///< [key_dim]
     const float* ape = nullptr;            ///< [key_dim, kpool]
     peer::Team* query_team = nullptr;      ///< Prefill only. The team supplies score storage.
+    int block = -1;
+    const tundra::gpu_plugins::LoraBankGPU* lora = nullptr;
 };
 
 /// Storage format for cached pooled indexer keys (`IndexerCache::pooled`).

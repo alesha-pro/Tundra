@@ -32,8 +32,42 @@ int main() try {
     };
     for(auto s:{R"("stream":1)", R"("feedback":true)", R"("temperature":-1)",
                 R"("top_k":5)", R"("top_k":-1)", R"("seed":2.5)", R"("min_p":1.1)",
-                R"("reuse":0)", R"("top_p":0)", R"("unknown":false)"}){
+                R"("reuse":0)", R"("top_p":0)", R"("unknown":false)",
+                R"("req_id":"")", R"("req_id":[])", R"("req_id":true)"}){
         if(opts(s))throw std::runtime_error("invalid option accepted");
+    }
+    if(!opts(R"("req_id":"slot-7")") || !options.has_req_id || options.req_id!="slot-7")
+        throw std::runtime_error("string req_id");
+    if(!opts(R"("req_id":42)") || !options.has_req_id || options.req_id!="42")
+        throw std::runtime_error("integer req_id");
+    {
+        std::string extracted;
+        if(!glimmer::extract_req_id_json(R"({"ids":[1],"req_id":"abc-9"})",extracted) || extracted!="abc-9")
+            throw std::runtime_error("extract string req_id");
+        if(!glimmer::extract_req_id_json(R"({"ids":[1],"req_id":-17})",extracted) || extracted!="-17")
+            throw std::runtime_error("extract signed req_id");
+        if(!glimmer::extract_req_id_json(R"({"ids":[1],"req_id":18446744073709551615})",extracted)
+           || extracted!="18446744073709551615")
+            throw std::runtime_error("extract unsigned req_id");
+        const std::string too_long = R"({"req_id":")" + std::string(129,'x') + R"("})";
+        for(const std::string& bad:{
+            std::string{},
+            std::string{"not-json"},
+            std::string{"[1,2,3]"},
+            std::string{R"({"ids":[1]})"},
+            std::string{R"({"ids":[1],"req_id":[]})"},
+            std::string{R"({"ids":[1],"req_id":{}})"},
+            std::string{R"({"ids":[1],"req_id":null})"},
+            std::string{R"({"ids":[1],"req_id":true})"},
+            std::string{R"({"ids":[1],"req_id":false})"},
+            std::string{R"({"ids":[1],"req_id":1.5})"},
+            std::string{R"({"ids":[1],"req_id":""})"},
+            too_long
+        }){
+            extracted="sentinel";
+            if(glimmer::extract_req_id_json(bad,extracted) || !extracted.empty())
+                throw std::runtime_error("extract_req_id_json accepted invalid req_id");
+        }
     }
     if(!opts(R"("stream":true,"feedback":true,"reuse":false,"temperature":1,"seed":-1,"top_k":1)")
        || !options.feedback || options.reuse || options.sample({1,2,5,4})!=2)
@@ -49,11 +83,87 @@ int main() try {
     v.load("","0.25","51:51");
     if(v.first!=51 || v.last!=51 || v.scale!=0.25f || !v.directions.empty())
         throw std::runtime_error("control settings");
-    for(auto range:{"0:1","51:52","2:1","1","1:1:1","1:"}){
+    v.load("","0.25","0:1");
+    if(v.first!=0 || v.last!=1)
+        throw std::runtime_error("layer 0 control range");
+    for(auto range:{"-1:1","51:52","2:1","1","1:1:1","1:"}){
         try { v.load("","1",range); }
         catch(const std::runtime_error&) { continue; }
         throw std::runtime_error("invalid layer range accepted");
     }
+
+    // Tight paged KV pool page-requirement and reservation boundaries (512 tokens/page).
+    if(glimmer::paged_kv_required_pages(1,1)!=1 ||
+       glimmer::paged_kv_required_pages(512,1)!=1 ||
+       glimmer::paged_kv_required_pages(512,2)!=2 ||
+       glimmer::paged_kv_required_pages(4600,8)!=9 ||
+       glimmer::paged_kv_required_pages(4601,8)!=9 ||
+       glimmer::paged_kv_required_pages(4602,8)!=10 ||
+       glimmer::paged_kv_required_pages(4605,8)!=10 ||
+       glimmer::paged_kv_required_pages(4607,8)!=10 ||
+       glimmer::paged_kv_required_pages(4608,8)!=10 ||
+       glimmer::paged_kv_required_pages(4608,1)!=9 ||
+       glimmer::paged_kv_required_pages(2600,8)!=6)
+        throw std::runtime_error("paged_kv_required_pages boundary mismatch");
+
+    using Adm = glimmer::PagedKvAdmission;
+    if(glimmer::classify_paged_kv_admission(9,9,0,false,glimmer::paged_kv_required_pages(4607,8))!=Adm::Reject ||
+       glimmer::classify_paged_kv_admission(9,9,0,true,glimmer::paged_kv_required_pages(4605,8))!=Adm::Reject ||
+       glimmer::classify_paged_kv_admission(9,9,0,false,glimmer::paged_kv_required_pages(4608,8))!=Adm::Reject ||
+       glimmer::classify_paged_kv_admission(9,9,0,false,glimmer::paged_kv_required_pages(4601,8))!=Adm::Admit ||
+       glimmer::classify_paged_kv_admission(9,3,0,true,glimmer::paged_kv_required_pages(2600,8))!=Adm::Wait ||
+       glimmer::classify_paged_kv_admission(9,4,1,true,glimmer::paged_kv_required_pages(2559,8))!=Adm::Wait ||
+       glimmer::classify_paged_kv_admission(9,3,0,false,glimmer::paged_kv_required_pages(2600,8))!=Adm::Reject)
+        throw std::runtime_error("classify_paged_kv_admission boundary mismatch");
+
+    // Unified per-rank multi-slot VRAM ledger consistency across preflight, KV pool, and W4 cache.
+    {
+        constexpr std::size_t kMiB = 1ULL << 20;
+        constexpr std::size_t kPageBytes = 13312ULL * 1024ULL;
+        glimmer::MultiSlotRankVramLedger base{};
+        base.arena_bytes = 8300ULL * kMiB + 321000ULL;
+        base.fast_fixed_bytes = glimmer::kMultiSlotFastPrefillFixedBytes;
+
+        const std::size_t min_req = base.min_required_bytes(4, kPageBytes);
+        const std::size_t exact_min_mib = (min_req + kMiB - 1) / kMiB;
+        const std::size_t exact_min_budget = exact_min_mib * kMiB;
+        if (exact_min_budget < min_req ||
+            base.effective_headroom(16000ULL * kMiB, exact_min_budget) / kPageBytes < 4) {
+            throw std::runtime_error("preflight minimum budget does not afford min_pages post-upload");
+        }
+
+        glimmer::MultiSlotRankVramLedger tp_host = base;
+        glimmer::MultiSlotRankVramLedger tp_peer = base;
+        tp_peer.tp_peer_bytes = glimmer::kMultiSlotTpPeerBytes;
+        if (tp_peer.min_required_bytes(4, kPageBytes) - tp_host.min_required_bytes(4, kPageBytes) !=
+            glimmer::kMultiSlotTpPeerBytes) {
+            throw std::runtime_error("TP peer transport bytes omitted from ledger");
+        }
+
+        const std::size_t budget_12g = 12288ULL * kMiB;
+        const std::size_t lora_416m = 416ULL * kMiB + 262144ULL;
+        glimmer::MultiSlotRankVramLedger with_lora = base;
+        with_lora.lora_bytes = lora_416m;
+        const std::size_t pages_base = base.effective_headroom(20000ULL * kMiB, budget_12g) / kPageBytes;
+        const std::size_t pages_lora = with_lora.effective_headroom(20000ULL * kMiB, budget_12g) / kPageBytes;
+        if (pages_lora >= pages_base ||
+            with_lora.total_used() + pages_lora * kPageBytes > budget_12g) {
+            throw std::runtime_error("LoRA bytes omitted from KV page pool headroom");
+        }
+
+        // Simulate post-KV W4 cache sizing at cap=4096 (32 pages) with 416 MiB LoRA.
+        glimmer::MultiSlotRankVramLedger post_kv_base = base;
+        post_kv_base.arena_bytes += 32ULL * kPageBytes;
+        glimmer::MultiSlotRankVramLedger post_kv_lora = with_lora;
+        post_kv_lora.arena_bytes += 32ULL * kPageBytes;
+        const std::size_t w4_base = post_kv_base.effective_headroom(20000ULL * kMiB, budget_12g);
+        const std::size_t w4_lora = post_kv_lora.effective_headroom(20000ULL * kMiB, budget_12g);
+        if (w4_base - w4_lora != lora_416m ||
+            post_kv_lora.total_used() + w4_lora > budget_12g) {
+            throw std::runtime_error("LoRA bytes omitted from FastPrefill W4 cache budget");
+        }
+    }
+
     std::cout<<"request tests passed\n";
     return 0;
 } catch(const std::exception& e) {

@@ -135,7 +135,7 @@ static int cmd_selfcheck(const std::string& model_path, bool force_cpu, bool ver
     return 0;
 }
 
-static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark) {
+static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark, float temp = 0.0f, uint64_t seed = 42) {
     InkModelFile mf;
     std::string err;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) {
@@ -232,16 +232,25 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         }
     }
     double pf_s = now_s() - t_pf0;
+    SampleOpts b_so;
+    b_so.temperature = temp;
+    b_so.top_k = 40;
+    b_so.top_p = 0.95f;
+    std::vector<std::mt19937_64> rngs(P);
+    std::vector<int32_t> empty_hist;
     for (int s = 0; s < P; ++s) {
-        const float* lg = logits.data() + static_cast<size_t>(s) * V;
-        int32_t best = 0;
-        for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
-        next_tok[s] = best;
+        rngs[s].seed(seed + static_cast<uint64_t>(s) * 1009ULL);
+        float* lg = logits.data() + static_cast<size_t>(s) * V;
+        next_tok[s] = b_so.greedy() ? [&] {
+            int32_t best = 0;
+            for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+            return best;
+        }() : sample_logits(lg, V, b_so, empty_hist, rngs[s]);
     }
 
     double t_dec0 = now_s();
     int total_gen = 0;
-    if (use_dspark && P == 1) {
+    if (use_dspark && P == 1 && b_so.greedy()) {
         int cur_pos = prompt_len;
         while (total_gen < gen_len && cur_pos < eff_ctx) {
             const int rem = std::min(gen_len - total_gen, eff_ctx - cur_pos);
@@ -270,7 +279,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             next_tok[0] = best;
             ++total_gen;
         }
-    } else if (use_dspark && P >= 2 && backend->supports_batched_dspark()) {
+    } else if (use_dspark && P >= 2 && b_so.greedy() && backend->supports_batched_dspark()) {
         // One multi-user drafting hook for every RTX 50 card (ink_backend.h): C2..C64 batched speculative decode, then the tail one token at a time.
         std::vector<int32_t> slot_pos(P, prompt_len), slot_gen(P, 0);
         while (true) {
@@ -343,6 +352,90 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 ++total_gen;
             }
         }
+    } else if (use_dspark && !b_so.greedy() && backend->supports_batched_dspark_sampled()) {
+        // Exact-coupled multi-slot sampled speculative benchmark (T > 0, fixed seed per slot)!
+        std::vector<int32_t> slot_pos(P, prompt_len), slot_gen(P, 0);
+        while (true) {
+            std::vector<int> b_slots, b_pos, b_rem;
+            std::vector<int32_t> b_toks;
+            for (int s = 0; s < P; ++s) {
+                const int rem = std::min(gen_len - slot_gen[s], eff_ctx - slot_pos[s] - 12);
+                if (rem >= 2) {
+                    b_slots.push_back(s);
+                    b_toks.push_back(next_tok[s]);
+                    b_pos.push_back(slot_pos[s]);
+                    b_rem.push_back(rem);
+                }
+            }
+            if (b_slots.empty()) break;
+            const int B = static_cast<int>(b_slots.size());
+            int max_kd = 7;
+            for (int bi = 0; bi < B; ++bi) max_kd = std::min(max_kd, std::max(1, b_rem[bi] - 1));
+            int K_ver = 0;
+            std::vector<int32_t> drafts_7;
+            CandRows cand_ms;
+            if (backend->dspark_spec_draft_verify_batched_cand(
+                    B, b_slots.data(), b_toks.data(), b_pos.data(), max_kd, K_ver, drafts_7, cand_ms, err) && K_ver >= 2) {
+                const int K_d = K_ver - 1;
+                std::vector<int> n_acc(B, 1);
+                std::vector<int32_t> acc_toks((size_t)B * 8, 0);
+                for (int bi = 0; bi < B; ++bi) {
+                    const int s = b_slots[bi];
+                    const int cap = std::min(K_ver, b_rem[bi]);
+                    int ne = 0;
+                    for (int k = 0; k < cap; ++k) {
+                        const int row = bi * K_ver + k;
+                        const float* cv = cand_ms.val.data() + (size_t)row * InkBackend::kInkCandidates;
+                        const int32_t* ci = cand_ms.idx.data() + (size_t)row * InkBackend::kInkCandidates;
+                        const int32_t tok = sample_candidates(cv, ci, cand_ms.k, b_so, rngs[s]);
+                        acc_toks[(size_t)bi * 8 + ne] = tok;
+                        ++ne;
+                        if (k < K_d && tok == drafts_7[(size_t)bi * 7 + k]) continue;
+                        break;
+                    }
+                    n_acc[bi] = ne;
+                    next_tok[s] = acc_toks[(size_t)bi * 8 + ne - 1];
+                    slot_pos[s] += ne;
+                    slot_gen[s] += ne;
+                    total_gen += ne;
+                }
+                (void)backend->dspark_spec_commit_batched(B, b_slots.data(), b_pos.data(), n_acc.data(), K_ver, acc_toks.data(), 8, err);
+                continue;
+            }
+            batch.clear();
+            batch.capture_taps = true;
+            for (int bi = 0; bi < B; ++bi) batch.push(b_slots[bi], slot_pos[b_slots[bi]], next_tok[b_slots[bi]], true);
+            if (!backend->forward_batch(batch, logits.data(), nullptr, err)) { fprintf(stderr, "bench decode err: %s\n", err.c_str()); return 1; }
+            for (int bi = 0; bi < B; ++bi) {
+                const int s = b_slots[bi];
+                float* lg = logits.data() + static_cast<size_t>(bi) * V;
+                next_tok[s] = sample_logits(lg, V, b_so, empty_hist, rngs[s]);
+                ++slot_pos[s];
+                ++slot_gen[s];
+                ++total_gen;
+            }
+        }
+        for (;;) {
+            batch.clear();
+            batch.capture_taps = false;
+            std::vector<int> tail_s;
+            for (int s = 0; s < P; ++s) {
+                if (slot_gen[s] < gen_len && slot_pos[s] < eff_ctx) {
+                    batch.push(s, slot_pos[s], next_tok[s], true);
+                    tail_s.push_back(s);
+                }
+            }
+            if (tail_s.empty()) break;
+            if (!backend->forward_batch(batch, logits.data(), nullptr, err)) { fprintf(stderr, "bench decode err: %s\n", err.c_str()); return 1; }
+            for (size_t bi = 0; bi < tail_s.size(); ++bi) {
+                const int s = tail_s[bi];
+                float* lg = logits.data() + bi * V;
+                next_tok[s] = sample_logits(lg, V, b_so, empty_hist, rngs[s]);
+                ++slot_pos[s];
+                ++slot_gen[s];
+                ++total_gen;
+            }
+        }
     } else {
         // The shipped decode loop. On a card whose table row asks for it (fast mode), the 128 best candidates per row come back instead of the full
         // vocab-wide logits (what --serve does; 64 rows are 51 MB a step otherwise). The backend decides, there is no environment read here.
@@ -358,7 +451,13 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                     return 1;
                 }
                 for (int s = 0; s < P; ++s) {
-                    next_tok[s] = cand.idx[static_cast<size_t>(s) * InkBackend::kInkCandidates];
+                    if (b_so.greedy()) {
+                        next_tok[s] = cand.idx[static_cast<size_t>(s) * InkBackend::kInkCandidates];
+                    } else {
+                        const float* cv = cand.val.data() + static_cast<size_t>(s) * InkBackend::kInkCandidates;
+                        const int32_t* ci = cand.idx.data() + static_cast<size_t>(s) * InkBackend::kInkCandidates;
+                        next_tok[s] = sample_candidates(cv, ci, cand.k, b_so, rngs[s]);
+                    }
                     ++total_gen;
                 }
                 continue;
@@ -368,10 +467,14 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 return 1;
             }
             for (int s = 0; s < P; ++s) {
-                const float* lg = logits.data() + static_cast<size_t>(s) * V;
-                int32_t best = 0;
-                for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
-                next_tok[s] = best;
+                float* lg = logits.data() + static_cast<size_t>(s) * V;
+                if (b_so.greedy()) {
+                    int32_t best = 0;
+                    for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+                    next_tok[s] = best;
+                } else {
+                    next_tok[s] = sample_logits(lg, V, b_so, empty_hist, rngs[s]);
+                }
                 ++total_gen;
             }
         }
@@ -828,20 +931,199 @@ static int32_t argmax_f32(const float* lg, int V) {
     return best;
 }
 static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopts, bool force_cpu,
-                          const std::vector<int32_t>& ids, int n_gen) {
+                          const std::vector<int32_t>& ids, int n_gen, float temp = 0.0f, uint64_t seed = 42) {
     InkModelFile mf;
     std::string err;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) { fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     BackendOpts bo = bopts;
     bo.enable_dspark = true;
-    bo.parallel = 1;
+    const int n_slots = std::max(1, bo.parallel);
     if (static_cast<int>(ids.size()) + n_gen + 64 > bo.max_ctx) bo.max_ctx = static_cast<int>(ids.size()) + n_gen + 64;
     auto backend = make_default_backend(force_cpu, &bo);
     if (!backend->init(mf, bo, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
     const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bo.max_ctx;
-    if (!backend->alloc_slot(0, eff_ctx, bo.kv_dtype, err)) { fprintf(stderr, "alloc_slot: %s\n", err.c_str()); return 1; }
+    for (int s = 0; s < n_slots; ++s) {
+        if (!backend->alloc_slot(s, eff_ctx, bo.kv_dtype, err)) { fprintf(stderr, "alloc_slot %d: %s\n", s, err.c_str()); return 1; }
+    }
     const int V = mf.m.c.vocab_unpadded;
     const int P = static_cast<int>(ids.size());
+
+    // Multi-slot (or sampled T > 0) exact per-slot token parity check across ALL slots 0..n_slots-1!
+    if (n_slots >= 2 || temp > 0.0f) {
+        SampleOpts so;
+        so.temperature = temp;
+        so.top_k = 40;
+        so.top_p = 0.95f;
+        std::vector<int32_t> empty_hist;
+        std::vector<std::vector<int32_t>> prompts(n_slots, ids);
+        for (int s = 1; s < n_slots; ++s) {
+            for (int i = 0; i < P; ++i) prompts[s][i] = ids[(i + s * 37) % P];
+        }
+        auto prefill_all = [&](std::vector<float>& lg_all) -> bool {
+            lg_all.assign((size_t)n_slots * V, 0.0f);
+            StepBatch batch;
+            for (int s = 0; s < n_slots; ++s) {
+                backend->reset_slot(s);
+                for (int p0 = 0; p0 < P; p0 += bo.chunk) {
+                    const int len = std::min(bo.chunk, P - p0);
+                    batch.clear();
+                    batch.capture_taps = true;
+                    for (int k = 0; k < len; ++k) batch.push(s, p0 + k, prompts[s][p0 + k], p0 + k == P - 1);
+                    if (!backend->forward_batch(batch, (p0 + len == P) ? (lg_all.data() + (size_t)s * V) : nullptr, nullptr, err)) {
+                        fprintf(stderr, "prefill slot %d: %s\n", s, err.c_str());
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        // (a) Plain decode (DSpark OFF) on all n_slots concurrent slots
+        std::vector<float> lg_all;
+        if (!prefill_all(lg_all)) return 1;
+        std::vector<std::mt19937_64> rng_plain(n_slots);
+        std::vector<std::vector<int32_t>> out_plain(n_slots);
+        std::vector<int32_t> next_p(n_slots);
+        for (int s = 0; s < n_slots; ++s) {
+            rng_plain[s].seed(seed + static_cast<uint64_t>(s) * 1009ULL);
+            float* lg = lg_all.data() + (size_t)s * V;
+            next_p[s] = so.greedy() ? argmax_f32(lg, V) : sample_logits(lg, V, so, empty_hist, rng_plain[s]);
+            out_plain[s].push_back(next_p[s]);
+        }
+        const double tp0 = now_s();
+        StepBatch batch;
+        for (int g = 1; g < n_gen; ++g) {
+            batch.clear();
+            batch.capture_taps = false;
+            for (int s = 0; s < n_slots; ++s) batch.push(s, P + g - 1, next_p[s], true);
+            if (!backend->forward_batch(batch, lg_all.data(), nullptr, err)) { fprintf(stderr, "plain decode: %s\n", err.c_str()); return 1; }
+            for (int s = 0; s < n_slots; ++s) {
+                float* lg = lg_all.data() + (size_t)s * V;
+                next_p[s] = so.greedy() ? argmax_f32(lg, V) : sample_logits(lg, V, so, empty_hist, rng_plain[s]);
+                out_plain[s].push_back(next_p[s]);
+            }
+        }
+        const double plain_s = now_s() - tp0;
+
+        // (b) Multi-slot DSpark decode (DSpark ON) on all n_slots concurrent slots
+        if (!prefill_all(lg_all)) return 1;
+        std::vector<std::mt19937_64> rng_spec(n_slots);
+        std::vector<std::vector<int32_t>> out_spec(n_slots);
+        std::vector<int32_t> next_s(n_slots);
+        std::vector<int> pos_s(n_slots, P);
+        for (int s = 0; s < n_slots; ++s) {
+            rng_spec[s].seed(seed + static_cast<uint64_t>(s) * 1009ULL);
+            float* lg = lg_all.data() + (size_t)s * V;
+            next_s[s] = so.greedy() ? argmax_f32(lg, V) : sample_logits(lg, V, so, empty_hist, rng_spec[s]);
+            out_spec[s].push_back(next_s[s]);
+        }
+        const double ts0 = now_s();
+        long spec_steps = 0, plain_steps = 0, drafted_tot = 0, acc_tot = 0;
+        while (true) {
+            std::vector<int> bs, bp, br;
+            std::vector<int32_t> ba;
+            for (int s = 0; s < n_slots; ++s) {
+                const int rem = n_gen - static_cast<int>(out_spec[s].size());
+                if (rem > 0) { bs.push_back(s); ba.push_back(next_s[s]); bp.push_back(pos_s[s]); br.push_back(rem); }
+            }
+            if (bs.empty()) break;
+            const int B = static_cast<int>(bs.size());
+            int min_rem = br[0];
+            for (int r : br) min_rem = std::min(min_rem, r);
+            if (min_rem >= 2 && so.greedy() && backend->supports_batched_dspark()) {
+                std::vector<int32_t> em((size_t)B * 8, 0);
+                std::vector<int> ne(B, 0), dr(B, 0);
+                const int tot = backend->dspark_spec_step_batched_greedy(
+                    B, bs.data(), ba.data(), bp.data(), br.data(), 8, em.data(), ne.data(), dr.data(), err);
+                if (tot < 0) { fprintf(stderr, "spec greedy: %s\n", err.c_str()); return 1; }
+                if (tot > 0) {
+                    ++spec_steps;
+                    for (int bi = 0; bi < B; ++bi) {
+                        const int s = bs[bi];
+                        drafted_tot += dr[bi];
+                        acc_tot += std::max(0, ne[bi] - 1);
+                        for (int k = 0; k < ne[bi]; ++k) out_spec[s].push_back(em[(size_t)bi * 8 + k]);
+                        next_s[s] = em[(size_t)bi * 8 + ne[bi] - 1];
+                        pos_s[s] += ne[bi];
+                    }
+                    continue;
+                }
+            } else if (min_rem >= 2 && !so.greedy() && backend->supports_batched_dspark_sampled()) {
+                int max_kd = std::min(7, min_rem - 1);
+                int K_ver = 0;
+                std::vector<int32_t> drafts_7;
+                CandRows cand_ms;
+                if (backend->dspark_spec_draft_verify_batched_cand(
+                        B, bs.data(), ba.data(), bp.data(), max_kd, K_ver, drafts_7, cand_ms, err) && K_ver >= 2) {
+                    ++spec_steps;
+                    const int K_d = K_ver - 1;
+                    std::vector<int> n_acc(B, 1);
+                    std::vector<int32_t> acc_toks((size_t)B * 8, 0);
+                    for (int bi = 0; bi < B; ++bi) {
+                        const int s = bs[bi];
+                        drafted_tot += K_d;
+                        const int cap = std::min(K_ver, br[bi]);
+                        int ne = 0;
+                        for (int k = 0; k < cap; ++k) {
+                            const int row = bi * K_ver + k;
+                            const float* cv = cand_ms.val.data() + (size_t)row * InkBackend::kInkCandidates;
+                            const int32_t* ci = cand_ms.idx.data() + (size_t)row * InkBackend::kInkCandidates;
+                            const int32_t tok = sample_candidates(cv, ci, cand_ms.k, so, rng_spec[s]);
+                            acc_toks[(size_t)bi * 8 + ne] = tok;
+                            out_spec[s].push_back(tok);
+                            ++ne;
+                            if (k < K_d && tok == drafts_7[(size_t)bi * 7 + k]) { ++acc_tot; continue; }
+                            break;
+                        }
+                        n_acc[bi] = ne;
+                        next_s[s] = acc_toks[(size_t)bi * 8 + ne - 1];
+                        pos_s[s] += ne;
+                    }
+                    (void)backend->dspark_spec_commit_batched(B, bs.data(), bp.data(), n_acc.data(), K_ver, acc_toks.data(), 8, err);
+                    continue;
+                }
+            }
+            ++plain_steps;
+            batch.clear();
+            batch.capture_taps = true;
+            for (int bi = 0; bi < B; ++bi) batch.push(bs[bi], bp[bi], ba[bi], true);
+            if (!backend->forward_batch(batch, lg_all.data(), nullptr, err)) { fprintf(stderr, "spec fallback: %s\n", err.c_str()); return 1; }
+            for (int bi = 0; bi < B; ++bi) {
+                const int s = bs[bi];
+                float* lg = lg_all.data() + (size_t)bi * V;
+                const int32_t tok = so.greedy() ? argmax_f32(lg, V) : sample_logits(lg, V, so, empty_hist, rng_spec[s]);
+                out_spec[s].push_back(tok);
+                next_s[s] = tok;
+                ++pos_s[s];
+            }
+        }
+        const double spec_s = now_s() - ts0;
+
+        int rc = 0;
+        for (int s = 0; s < n_slots; ++s) {
+            size_t first = 0;
+            while (first < out_plain[s].size() && first < out_spec[s].size() && out_plain[s][first] == out_spec[s][first]) ++first;
+            const bool same = (first == out_plain[s].size() && out_plain[s].size() == out_spec[s].size());
+            printf("[spec-check] slot %d (%zu toks, T=%.2f, seed=%llu): %s",
+                   s, out_spec[s].size(), temp, (unsigned long long)(seed + (uint64_t)s * 1009ULL),
+                   same ? "IDENTICAL" : "DIFFER");
+            if (!same) {
+                printf(" (first diff at tok %zu: plain=%d spec=%d)", first,
+                       first < out_plain[s].size() ? out_plain[s][first] : -1,
+                       first < out_spec[s].size() ? out_spec[s][first] : -1);
+                rc = 1;
+            }
+            printf("\n");
+        }
+        const double plain_tps = (double)(n_slots * (n_gen - 1)) / std::max(plain_s, 1e-9);
+        const double spec_tps  = (double)(n_slots * (n_gen - 1)) / std::max(spec_s, 1e-9);
+        printf("[spec-check] multi-slot P=%d T=%.2f | spec_steps=%ld plain_steps=%ld drafted=%ld accepted=%ld (%.1f%%) | plain=%.1f tps vs dspark=%.1f tps (%.2fx)\n",
+               n_slots, temp, spec_steps, plain_steps, drafted_tot, acc_tot,
+               drafted_tot > 0 ? (100.0 * acc_tot / drafted_tot) : 0.0,
+               plain_tps, spec_tps, spec_tps / std::max(plain_tps, 1e-9));
+        printf("[spec-check] RESULT: %s\n", rc ? "DIFFERS" : "identical");
+        return rc;
+    }
     std::vector<float> logits(static_cast<size_t>(V) * 9);
     StepBatch batch;
     auto prefill = [&]() -> bool {
@@ -1082,6 +1364,7 @@ int main(int argc, char** argv) {
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
     float cli_temp = 0.0f;
+    uint64_t cli_seed = 42;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1128,6 +1411,15 @@ int main(int argc, char** argv) {
             turbo_preset = "turbo-max";
         } else if (a == "--fast-kernels") {
             fast_kernels_flag = true;
+        } else if (a == "--fast-prefill") {
+            cfg.bopts.fast_prefill = true;
+        } else if (a == "--tp") {
+            const int tp_v = std::atoi(next().c_str());
+            if (tp_v != 1 && tp_v != 2) {
+                fprintf(stderr, "unsupported --tp %d (supported: 1, 2)\n", tp_v);
+                return 2;
+            }
+            cfg.bopts.tp = tp_v;
         } else if (a == "--tail-calib") {
             tkl_calib = next();
         } else if (a == "--tail-only") {
@@ -1333,6 +1625,8 @@ int main(int argc, char** argv) {
             ring_check_stride = std::atoi(next().c_str());
         } else if (a == "--temp") {
             cli_temp = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--seed") {
+            cli_seed = std::strtoull(next().c_str(), nullptr, 10);
         } else if (a == "--no-anti-loop") {
             cfg.anti_loop = false;
         } else if (a == "--help" || a == "-h") {
@@ -1341,7 +1635,9 @@ int main(int argc, char** argv) {
                    "  --info PATH [--vision VISION] [--dspark PATH]\n"
                    "  --export-tokenizer PATH OUT_DIR\n"
                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv-type|--kv auto|fp16|bf16|fp8|q8|q4|k8v8|k8v4]\n"
-                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv-type|--kv auto|fp16|bf16|fp8|q8|q4|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off] [--prompt-len N] [--gen N]\n"
+                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--tp 1|2] [--fast-prefill] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv-type|--kv auto|fp16|bf16|fp8|q8|q4|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off] [--prompt-len N] [--gen N]\n"
+                   "  --fast-prefill   opt-in Ampere/Ada W4A8/W8A8 INT8 Tensor Core prefill + 12-warp GQA-3 FlashAttention-2 (TUNDRA_INK_FAST_PREFILL=1)\n"
+                   "  --tp 1|2         2-card Tensor Parallel (12Q/4KV sharded attention + 50/50 EP MoE) with P2P and pinned host-RAM fallback (TUNDRA_INK_TP=2, TUNDRA_INK_TP_NO_P2P=1)\n"
                    "  --turbo | --turbo-max   opt-in speed presets (answers differ slightly; CUDA, HIP, Intel Arc B-series; see docs/INKLING_TURBO.md)\n"
                    "  --fast-kernels   this GPU's opt-in fast kernel set, the faster mode (answers differ slightly; STRATA_INK_FAST_KERNELS=1). HIP Radeon AI PRO R9700: Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, candidate rows. The default keeps the 0.2.23 answers with 512-token prompt steps above 4 slots or when VRAM is short. Any other GPU: one line, nothing changes\n"
                    "  --kld-eval REF.bin --native PATH\n"
@@ -1427,6 +1723,23 @@ int main(int argc, char** argv) {
         setenv("STRATA_INK_FAST_KERNELS", "1", 1);
 #endif
     }
+    // --fast-prefill / TUNDRA_INK_FAST_PREFILL=1 / STRATA_INK_FAST_PREFILL=1 (opt-in W4A8/W8A8 INT8 TC prefill)
+    if (!cfg.bopts.fast_prefill) {
+        const char* fpe = std::getenv("TUNDRA_INK_FAST_PREFILL");
+        if (!fpe || !fpe[0]) fpe = std::getenv("STRATA_INK_FAST_PREFILL");
+        if (fpe && (fpe[0] == '1' || fpe[0] == 'y' || fpe[0] == 'Y' || fpe[0] == 't' || fpe[0] == 'T')) {
+            cfg.bopts.fast_prefill = true;
+        }
+    }
+    // --tp N / TUNDRA_INK_TP=N (opt-in 2-card Tensor Parallel)
+    if (cfg.bopts.tp <= 1) {
+        if (const char* tpe = std::getenv("TUNDRA_INK_TP"); tpe && *tpe) {
+            cfg.bopts.tp = std::max(1, std::atoi(tpe));
+        }
+    }
+    if (cfg.bopts.tp == 2 && cfg.bopts.gpus < 2 && cfg.bopts.gpu_ids.size() < 2) {
+        cfg.bopts.gpus = 2;
+    }
 
     // `--kv auto` is decided by each backend (strata/core/ink_kv_rule.hpp): CUDA FP8, HIP the 0.2.23 rule (FP16; FP8 from 16 slots on a card of 36 GiB or less), Metal FP16, SYCL see its backend;
     // each prints the [kv] start-up line. (This function used to set FP8 here at 16 slots for every backend, which also made a Mac and an Intel card take FP8 by the back door.)
@@ -1444,6 +1757,12 @@ int main(int argc, char** argv) {
     }
 
 #ifdef TUNDRA_NATIVE_ENTRY
+    if (modular.tp_degree == 2 && cfg.bopts.tp <= 1) {
+        cfg.bopts.tp = 2;
+    } else if (modular.tp_degree > 2) {
+        fprintf(stderr, "unsupported --tp %d (supported: 1, 2)\n", modular.tp_degree);
+        return 2;
+    }
     std::unique_ptr<tundra::adapters::detail::SessionHooks> steering;
     if (!modular.control_vectors.empty()) {
         using tundra::adapters::InklingAdapter;
@@ -1501,10 +1820,22 @@ int main(int argc, char** argv) {
     }
 
 #ifdef INKLING_ENABLE_CUDA
+    if (cfg.bopts.tp == 1) {
+        if (const char* tpe = std::getenv("TUNDRA_INK_TP"); tpe && *tpe) {
+            const int tv = std::atoi(tpe);
+            if (tv == 2) cfg.bopts.tp = 2;
+        }
+    }
+    if (cfg.bopts.tp == 2) {
+        if (cfg.bopts.gpus < 2 && cfg.bopts.gpu_ids.size() < 2) cfg.bopts.gpus = 2;
+        cfg.bopts.ep_split = 0.5;
+        cfg.bopts.layer_split = "tp2";
+    }
     // One CUDA GPU (sm_80 or newer: the int8 tensor-core GEMM): a GGUF's Q8_0 dense matrices stay as stored (half the bytes of rounded BF16, the file's own weights).
-    ink2::gguf_detail::allow_prefold = !cfg.force_cpu && cfg.bopts.gpus == 1 && cfg.bopts.layer_split.empty();
+    const bool cuda_compact_ok = !cfg.force_cpu && ((cfg.bopts.gpus == 1 && cfg.bopts.layer_split.empty()) || cfg.bopts.tp == 2);
+    ink2::gguf_detail::allow_prefold = cuda_compact_ok;
     // STRATA_INK_Q8_0_DENSE=0 goes back to BF16 (for A/B runs). Several GPUs and the CPU backend keep BF16.
-    if (!cfg.force_cpu && cfg.bopts.gpus == 1 && cfg.bopts.layer_split.empty() && ink2::ink_cuda_q8f_supported(cfg.bopts.gpu_index)) {
+    if (cuda_compact_ok && ink2::ink_cuda_q8f_supported(cfg.bopts.gpu_index)) {
         const char* q8e = std::getenv("STRATA_INK_Q8_0_DENSE");
         ink2::gguf_detail::keep_q8_0_dense() = !(q8e && q8e[0] == '0');
     }
@@ -1606,9 +1937,9 @@ int main(int argc, char** argv) {
             fprintf(stderr, "--spec-check needs --prompt-ids (a list or @file)%s%s\n", sc_err.empty() ? "" : ": ", sc_err.c_str());
             return 2;
         }
-        return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
+        return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n, cli_temp, cli_seed);
     }
-    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark);
+    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, cli_temp, cli_seed);
 
     if (cfg.model_path.empty()) {
         fprintf(stderr, "error: --native <model.strata|hf_dir|model.gguf> is required\n");

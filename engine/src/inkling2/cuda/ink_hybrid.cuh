@@ -2966,11 +2966,16 @@ inline void launch_ink_moe_hybrid(
     float route_scale = kInkRouteScale,
     bool force_exact_dec = false) {
     // 1. Exact Top-8 / 128 sigmoid router
-    if (M <= 16) {
-        if (M == 1)      k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
-        else if (M <= 4) k_ink_router_gemv_smallM<4><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
-        else if (M <= 8) k_ink_router_gemv_smallM<8><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
-        else             k_ink_router_gemv_smallM<16><<<kInkExperts, 256, 0, st>>>(x_f32, gate_w, ws.r_logits, M);
+    if (M <= 16 || (force_exact_dec && ws.batch_invar)) {
+        for (int m0 = 0; m0 < M; m0 += 16) {
+            const int mc = std::min(16, M - m0);
+            const float* xp = x_f32 + (size_t)m0 * kInkHidden;
+            float* rp = ws.r_logits + (size_t)m0 * kInkExperts;
+            if (mc == 1 && !ws.batch_invar) k_ink_router_gemv_smallM<1><<<kInkExperts, 256, 0, st>>>(xp, gate_w, rp, mc);
+            else if (mc <= 4)               k_ink_router_gemv_smallM<4><<<kInkExperts, 256, 0, st>>>(xp, gate_w, rp, mc);
+            else if (mc <= 8)               k_ink_router_gemv_smallM<8><<<kInkExperts, 256, 0, st>>>(xp, gate_w, rp, mc);
+            else                            k_ink_router_gemv_smallM<16><<<kInkExperts, 256, 0, st>>>(xp, gate_w, rp, mc);
+        }
     } else {
         const float alpha = 1.0f, beta = 0.0f;
         INK_CUBLAS_CK(cublasGemmEx(
@@ -2983,14 +2988,14 @@ inline void launch_ink_moe_hybrid(
     k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, ink_tail_args_now(ws.y_pair, experts));   // opt-in tail skip: a dropped slot has id < 0
     ink_heat_launch(st, ws.topk_idx, M);
 
-    if (M == 1 && hyb.exact_mode && hyb.exact_graph) {
+    if (M == 1 && !ws.batch_invar && hyb.exact_mode && hyb.exact_graph) {
         // exact mode: the card copies the cold experts in and computes them itself (see k_ink_stage_plan)
         k_ink_stage_plan<<<1, 32, 0, st>>>(ip, const_cast<InkExpertDev*>(experts), ws.topk_idx, hyb.d_key_bytes, hyb.d_stage, hyb.stage_slot_bytes,
                                             sec4_base, hyb.d_stage_state, hyb.d_use_cnt, hyb.d_stat);
         k_ink_stage_copy<<<dim3((unsigned)((hyb.stage_slot_bytes + 65535u) / 65536u), kInkTopK), 256, 0, st>>>(hyb.d_stage_state, hyb.h_sec4_pinned, hyb.d_stage, hyb.stage_slot_bytes);
         launch_ink_moe_dispatch_only(st, sec4_base, experts, info, x_f32, 1, ws, force_exact_dec, false);
         k_ink_stage_restore<<<1, 32, 0, st>>>(const_cast<InkExpertDev*>(experts), hyb.d_stage_state);
-    } else if (M == 1 && !hyb.exact_mode) {
+    } else if (M == 1 && !ws.batch_invar && !hyb.exact_mode) {
         // Zero-sync CUDA-Graph-capturable Doorbell: CPU DDR5 computes tier==2 experts IN PARALLEL with GPU tier==0!
         k_ink_doorbell_ring<<<1, 256, 0, st>>>(
             ip, experts, ws.topk_idx, x_f32,
@@ -3050,13 +3055,19 @@ inline void launch_ink_moe_hybrid(
             }
             // Zero-cliff small-spill fast path: when <= 6 cold experts miss (~2-6 MB) and PCIe staging is ready,
             // stream ALL of them asynchronously over PCIe H2D to GPU Tensor Cores (< 0.15 ms, zero x_f32 D2H, zero CPU wait!)
-            const bool stream_all_pcie = !hyb.rtx5060ti_opt && (hyb.dec_pcie_share < 0.0) && (host_list.size() <= 6) &&
-                                         (hyb.d_pf_stage[0] != nullptr) && (hyb.pf_stage_bytes > 0);
-            const double share = (hyb.dec_pcie_share >= 0.0) ? hyb.dec_pcie_share
-                               : (stream_all_pcie ? 1.0
-                                  : (hyb.auto_pcie_share >= 0.0 ? hyb.auto_pcie_share
-                                     : (hyb.rtx5060ti_opt ? (double)hyb.rtx5060ti_pcie_share
-                                                          : (hyb.sec4_is_pinned ? 0.65 : 0.55))));
+            // Under multi-slot batch invariance (P >= 2), keep all cold experts on GPU so M<=16 matches M>16 bit-for-bit,
+            // while leaving single-slot P=1 (including mode 2 legacy verification) on the original CPU/PCIe share policy.
+            const bool exact_all_gpu = ws.batch_invar &&
+                                       (hyb.d_pf_stage[0] != nullptr) && (hyb.pf_stage_bytes > 0);
+            const bool stream_all_pcie = exact_all_gpu ||
+                                         (!hyb.rtx5060ti_opt && (hyb.dec_pcie_share < 0.0) && (host_list.size() <= 6) &&
+                                          (hyb.d_pf_stage[0] != nullptr) && (hyb.pf_stage_bytes > 0));
+            const double share = exact_all_gpu ? 1.0
+                               : ((hyb.dec_pcie_share >= 0.0) ? hyb.dec_pcie_share
+                                  : (stream_all_pcie ? 1.0
+                                     : (hyb.auto_pcie_share >= 0.0 ? hyb.auto_pcie_share
+                                        : (hyb.rtx5060ti_opt ? (double)hyb.rtx5060ti_pcie_share
+                                                             : (hyb.sec4_is_pinned ? 0.65 : 0.55)))));
             if (hyb.active && hyb.h_v_x && hyb.h_v_y && host_list.size() >= 2 && share < 0.999) {
                 std::sort(host_list.begin(), host_list.end(), [&](int a, int b) { return ecnt[a] > ecnt[b]; });
                 int w_tot = 0;

@@ -2,6 +2,7 @@
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/home_cpus.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_asym.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
@@ -528,9 +529,8 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
 
     std::vector<int> allowed;
     std::vector<unsigned long> allowed_mask;
-    if (detail::get_thread_affinity(allowed_mask, &allowed) != 0) {
-        for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) allowed.push_back((int) i);
-    }
+    // An unreadable launch mask gives us no safe CPU numbers to pin to.
+    if (detail::get_thread_affinity(allowed_mask, &allowed) != 0) return topo;
 
     struct CoreLinux {
         int cpu = -1;
@@ -899,6 +899,12 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     else if (cpu_gov)
         spin_before_sleep_ = std::chrono::microseconds(50);   // opt-in gaming governor: yield quickly between layers
+    else if (strata::platform::gpu_cpu_partitioned()) {
+        // A sparse CPU miss every few milliseconds would keep every worker spinning indefinitely.
+        // Keep nearby row phases hot, then use the existing late-wake protocol.
+        spin_before_sleep_ = std::chrono::milliseconds(1);
+        std::fprintf(stderr, "strata cpu pool: per-GPU CPU partition, idle spin 1000 us (TUNDRA_POOL_SPIN_US overrides)\n");
+    }
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.

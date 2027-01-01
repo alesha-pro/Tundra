@@ -653,6 +653,30 @@ def engram_token_map(model):
     return None
 
 
+def frost_views(model: Model) -> None:
+    """Index the 40-layer trunk directly in a FROST shard, without copying the weights."""
+    from dataclasses import replace
+    from qwen4_split_gguf import merged_splits
+
+    splits = merged_splits(model.files[0].metadata)
+    for name, (g, t, mm, path) in list(model.where.items()):
+        if name.startswith("blk.40."):
+            del model.where[name]
+        elif name in splits:
+            del model.where[name]
+            stride = t.expected_bytes() // t.shape[1]
+            if t.shape[1] != splits[name][-1][2]:
+                raise ValueError(name)
+            for part, lo, hi in splits[name]:
+                view = replace(
+                    t,
+                    name=part,
+                    shape=[t.shape[0], hi - lo],
+                    offset=t.offset + lo * stride,
+                )
+                model.where[part] = (g, view, mm, path)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
@@ -664,6 +688,7 @@ def main() -> int:
                          "(rounds weights; leaves experts and the PLE table unchanged)")
     ap.add_argument("--experts-bin", action="store_true",
                     help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
+    ap.add_argument("--frost", choices=("frost3", "frost3.5", "frost4"), help="index a native Qwen4 FROST trunk")
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
@@ -681,6 +706,10 @@ def main() -> int:
     g = G.GGUFFile(src)
     mm = np.memmap(src, dtype=np.uint8, mode="r")
     model = Model(src)
+    if a.frost:
+        if g.metadata.get("tundra.frost.profile") != a.frost:
+            ap.error(f"Expected {a.frost} metadata in {src.name}")
+        frost_views(model)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes

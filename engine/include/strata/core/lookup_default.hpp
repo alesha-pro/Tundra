@@ -9,6 +9,7 @@ namespace strata::core {
 struct LookupDefaultIn {
     bool env_off = false;         ///< STRATA_LOOKUP_MAX_T=0
     bool narrow_window = false;   ///< kVerifyMaxT == kVerifyNarrowT (the 8-row build)
+    bool cuda_wide_window = false; ///< CUDA build with STRATA_WINDOW_MAX_T >= 12 (keeps HIP 16-row behavior unchanged)
     bool metal_build = false;     ///< STRATA_GPU_METAL
     bool serve = false;
     bool multi_gpu = false;
@@ -21,8 +22,9 @@ struct LookupDefaultIn {
 };
 
 inline int default_lookup_max_t(const LookupDefaultIn& in) {
-    return !in.env_off && in.narrow_window && !in.metal_build && in.serve && !in.multi_gpu && !in.layer_split && !in.batch &&
-                   !in.dflash2 && !in.lookup_chain && in.suffix_draft && in.spec_at_least_2
+    return !in.env_off && (in.narrow_window || in.cuda_wide_window) && !in.metal_build && in.serve && !in.multi_gpu &&
+                   !in.layer_split && !in.batch && !in.dflash2 && !in.lookup_chain && in.suffix_draft &&
+                   in.spec_at_least_2
                ? 12
                : 0;
 }

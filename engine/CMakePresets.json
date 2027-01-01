@@ -6,6 +6,7 @@
     {"name": "ampere-86", "inherits": "ampere-first"},
     {"name": "ampere-pair", "inherits": "cuda-compile", "cacheVariables": {"CMAKE_PROJECT_strata_INCLUDE": "${sourceDir}/../downstream/cmake/overlay.cmake", "AMPERE_PROFILE": "AMPERE_PAIR", "STRATA_BUILD_TESTS": "OFF", "STRATA_BUILD_CONVERSATION_TESTS": "OFF", "CMAKE_CUDA_ARCHITECTURES": "86-real;80-real", "STRATA_GEOMETRY": "q4_lite", "STRATA_BUILD_NEMOCHONK": "ON", "STRATA_BUILD_DSV41": "ON", "STRATA_BUILD_GLIMMER": "ON"}},
     {"name": "ampere-80", "inherits": "cuda-compile", "cacheVariables": {"CMAKE_PROJECT_strata_INCLUDE": "${sourceDir}/../downstream/cmake/overlay.cmake", "AMPERE_PROFILE": "AMPERE_80", "STRATA_BUILD_TESTS": "OFF", "STRATA_BUILD_CONVERSATION_TESTS": "OFF", "CMAKE_CUDA_ARCHITECTURES": "80-real", "STRATA_GEOMETRY": "q4_lite", "STRATA_BUILD_NEMOCHONK": "ON", "STRATA_BUILD_DSV41": "ON", "STRATA_BUILD_GLIMMER": "ON"}},
+    {"name": "ada-89", "inherits": "cuda-compile", "cacheVariables": {"CMAKE_PROJECT_strata_INCLUDE": "${sourceDir}/../downstream/cmake/overlay.cmake", "STRATA_BUILD_TESTS": "OFF", "STRATA_BUILD_CONVERSATION_TESTS": "OFF", "CMAKE_CUDA_ARCHITECTURES": "89-real", "STRATA_GEOMETRY": "q4_lite", "STRATA_WINDOW_MAX_T": "16", "STRATA_PORTABLE": "OFF", "STRATA_Q6K_EXPERTS": "ON", "STRATA_BUILD_NEMOCHONK": "ON", "STRATA_BUILD_DSV41": "ON", "STRATA_BUILD_GLIMMER": "ON"}},
     {"name": "ampere-cpu-only", "inherits": "cpu-check", "cacheVariables": {"CMAKE_PROJECT_strata_INCLUDE": "${sourceDir}/../downstream/cmake/overlay.cmake", "AMPERE_PROFILE": "AMPERE_CPU_ONLY", "STRATA_BUILD_TESTS": "OFF", "STRATA_BUILD_CONVERSATION_TESTS": "OFF"}},
     {
       "name": "cpu-check",
@@ -70,6 +71,7 @@
     { "name": "cpu-check", "configurePreset": "cpu-check", "jobs": 0 },
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
+    { "name": "ada-89", "configurePreset": "ada-89", "targets": ["strata", "strata-nemochonk", "strata-dsv41", "strata-glimmer"], "jobs": 0 },
     { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [

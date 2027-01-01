@@ -52,3 +52,34 @@ def test_prepare_from_source_build(tmp_path, monkeypatch):
             assert prepare.prepare("glimmer") == cfg
     with pytest.raises(ValueError, match="Multiple Ampere"):
         prepare.prepare("glimmer")
+
+    (root / "Muse-IQ2_S.gguf").touch()
+    with pytest.raises(ValueError) as exc:
+        prepare.prepare("glimmer", build)
+    assert str(exc.value).endswith("found 2: Muse-IQ2_S.gguf, Muse-IQ3_XXS.gguf")
+
+
+def test_parallel_rejects_draft_gguf(tmp_path):
+    import subprocess
+    import sys
+
+    serve = Path(__file__).resolve().parents[2] / "engine/src/glimmer/sm86/glimmer_serve.py"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(serve),
+            "serve",
+            "--model-dir",
+            str(tmp_path),
+            "--gguf",
+            str(tmp_path / "target.gguf"),
+            "--draft-gguf",
+            str(tmp_path / "draft.gguf"),
+            "--parallel",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 2
+    assert "--draft-gguf is not supported with --parallel > 1" in res.stderr

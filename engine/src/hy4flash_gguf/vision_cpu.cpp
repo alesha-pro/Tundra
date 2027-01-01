@@ -62,7 +62,7 @@ inline float fp16_to_f32(uint16_t h) {
 
 struct MatrixView {
     const uint8_t* data = nullptr;
-    uint32_t type = 0;   // 0=F32, 1=F16, 30=BF16
+    uint32_t type = 0;   // 0=F32, 1=F16, 8=Q8_0, 30=BF16
     int in_dim = 0;
     int out_dim = 0;
 };
@@ -101,12 +101,12 @@ struct CpuWeights {
         auto tensor = [&](const std::string& name, std::vector<uint64_t> dims, bool matrix = false,
                           int in_d = 0, int out_d = 0) {
             auto t = file.find(name);
-            if (!t || t->shape != dims || (t->type != 0 && !(matrix && (t->type == 1 || t->type == 30))))
+            const bool valid_type = t && (t->type == 0 || (matrix && (t->type == 1 || t->type == 8 || t->type == 30)));
+            if (!t || t->shape != dims || !valid_type || (t->type == 8 && (in_d % 32) != 0))
                 throw std::runtime_error("missing or incompatible mmproj tensor: " + name);
-            const size_t n = static_cast<size_t>(t->elements());
-            const size_t bytes = n * (t->type == 0 ? 4u : 2u);
+            const size_t bytes = static_cast<size_t>(tensor_payload_bytes(*t));
             const auto start = file.data_start(), size = file.file_size();
-            if (start > size || t->offset > size - start || bytes > size - start - t->offset)
+            if (bytes == 0 || start > size || t->offset > size - start || bytes > size - start - t->offset)
                 throw std::runtime_error("truncated mmproj tensor: " + name);
             const uint8_t* src = file.tensor_data(*t);
             if (!matrix) {
@@ -237,6 +237,21 @@ inline float dot_f32_f16(const float* x, const uint16_t* w, int k) {
     return sum;
 }
 
+inline float dot_f32_q8_0(const float* x, const uint8_t* w, int k) {
+    float sum = 0.0f;
+    const int nb = k / 32;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w + static_cast<size_t>(b) * 34;
+        const float d = fp16_to_f32(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
+        const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
+        const float* xb = x + b * 32;
+        float acc = 0.0f;
+        for (int j = 0; j < 32; ++j) acc += xb[j] * static_cast<float>(qs[j]);
+        sum += d * acc;
+    }
+    return sum;
+}
+
 template <class Fn>
 void parallel_for(int count, int n_threads, Fn&& fn) {
     if (count <= 0) return;
@@ -297,6 +312,13 @@ void cpu_linear(const CpuWeights& w, const std::string& name, const float* x, fl
                         if (residual) v += yr[o];
                         yr[o] = apply_act(v, act);
                     }
+                } else if (mv.type == 8) {
+                    const size_t rb = static_cast<size_t>(in_d / 32) * 34;
+                    for (int o = 0; o < out_d; ++o) {
+                        float v = dot_f32_q8_0(xr, mv.data + static_cast<size_t>(o) * rb, in_d) + bias[o];
+                        if (residual) v += yr[o];
+                        yr[o] = apply_act(v, act);
+                    }
                 } else {
                     const auto* wt = reinterpret_cast<const float*>(mv.data);
                     for (int o = 0; o < out_d; ++o) {
@@ -323,6 +345,13 @@ void cpu_linear(const CpuWeights& w, const std::string& name, const float* x, fl
                     const auto* wt = reinterpret_cast<const uint16_t*>(mv.data);
                     for (int o = o0; o < o1; ++o) {
                         float v = dot_f32_f16(xr, wt + static_cast<size_t>(o) * in_d, in_d) + bias[o];
+                        if (residual) v += yr[o];
+                        yr[o] = apply_act(v, act);
+                    }
+                } else if (mv.type == 8) {
+                    const size_t rb = static_cast<size_t>(in_d / 32) * 34;
+                    for (int o = o0; o < o1; ++o) {
+                        float v = dot_f32_q8_0(xr, mv.data + static_cast<size_t>(o) * rb, in_d) + bias[o];
                         if (residual) v += yr[o];
                         yr[o] = apply_act(v, act);
                     }

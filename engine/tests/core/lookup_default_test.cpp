@@ -20,6 +20,13 @@ int main() {
     wide.narrow_window = false;
     assert(default_lookup_max_t(wide) == 0);
 
+    LookupDefaultIn cuda_wide = cuda;   // CUDA with STRATA_WINDOW_MAX_T >= 12 keeps the 12-token lookup default
+    cuda_wide.narrow_window = false;
+    cuda_wide.cuda_wide_window = true;
+    assert(default_lookup_max_t(cuda_wide) == 12);
+    cuda_wide.dflash2 = true;
+    assert(default_lookup_max_t(cuda_wide) == 0);
+
     // every other condition turns it off on its own
     bool LookupDefaultIn::*off_when_true[] = {&LookupDefaultIn::env_off, &LookupDefaultIn::multi_gpu, &LookupDefaultIn::layer_split,
                                               &LookupDefaultIn::batch, &LookupDefaultIn::dflash2, &LookupDefaultIn::lookup_chain};

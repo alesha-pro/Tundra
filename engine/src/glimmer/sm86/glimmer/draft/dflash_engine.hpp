@@ -1,7 +1,9 @@
 #pragma once
+#include <cstdint>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include "glimmer/runtime/graph.cuh"
+#include "glimmer/draft/tree_plan.hpp"
 
 namespace glimmer::draft {
 using B=__nv_bfloat16;
@@ -10,6 +12,7 @@ constexpr int tap_layers[5]={1,13,25,37,49};
 struct Candidate {float score;int id;};
 struct State {
     int anchor,pos,committed_count,remaining,stopped,commit_k;
+    int8_t path_indices[M]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
 };
 struct RoundOutput {
     int count,emitted_ids[M],stop_flag,pos,reserved;
@@ -38,7 +41,9 @@ struct Scratch {
     B q[M*Q],k[M*K],v[M*K],attention[M*Q],gate[M*I],up[M*I],projected[15*256];
     Candidate candidates[15*16];
     float lattice[15*16*16];
-    int ids[M],target[M];
+    float logp[15*16*16];
+    TreePlan plan;
+    int ids[M],target[MAX_TREE_N];
 };
 // Callbacks enqueue on the supplied stream, with stable device addresses.
 // embed returns raw shared embeddings (no target tok_norm). head uses scale 1, no softcap,
@@ -62,13 +67,16 @@ struct Ops {
 void project(const B*,const B*,B*,int,int,cudaStream_t);
 void convolve(const B*,const B*,const B*,B*,int,cudaStream_t);
 void select(const Selector&,const State*,const Candidate*,const B*,B*,float*,int*,cudaStream_t);
+void build_pastree(const State*,const Candidate*,const float* lattice,float* logp,TreePlan* plan,int tree_n,cudaStream_t);
+void select_pastree(const Selector&,const State*,const Candidate*,const B*,B*,float* lattice,float* logp,TreePlan* plan,int tree_n,cudaStream_t);
 void commit(State*,const int*,const int*,RoundOutput*,cudaStream_t);
+void commit_tree(State*,const TreePlan*,const int*,RoundOutput*,cudaStream_t);
 void attention(const State*,const Cache*,const B*,const B*,const B*,B*,cudaStream_t,int heads=32);
 // taps may alias verify output. Populate the last W committed positions before
 // decode (append successive chunks <=16 with state.pos at their end).
 cudaError_t prefix(const Model&,const Ops&,State*,const B*,Cache*,int,B*,B*,B*,B*,B*,cudaStream_t);
 cudaError_t append(const Model&,const Ops&,State*,const B*,Cache*,Scratch*,cudaStream_t);
-cudaError_t draft16(const Model&,const Ops&,State*,Cache*,Scratch*,cudaStream_t);
+cudaError_t draft16(const Model&,const Ops&,State*,Cache*,Scratch*,cudaStream_t,bool pastree=false);
 class Round {
     Graph graph;
 public:

@@ -36,7 +36,8 @@ __global__ void prep(Cache c,B *q,const B *k,const B *v){
     int r=blockIdx.y,l=threadIdx.x%32,warp=threadIdx.x/32;
     int h=4*blockIdx.x+warp;
     if(c.error&&*c.error)return;
-    int t=*c.pos+r;
+    const bool is_tree=c.tree!=nullptr;
+    int t=*c.pos+(is_tree?int(c.tree->depth[r]):r);
     // Each global KV warp packs exactly one group. Share the four
     // squares per lane, preserving the 64,32,... reduction order.
     if constexpr(Global){
@@ -50,21 +51,22 @@ __global__ void prep(Cache c,B *q,const B *k,const B *v){
             float z=(squares[l]+squares[l+64])+(squares[l+32]+squares[l+96]);
             #pragma unroll
             for(int d=16;d;d>>=1)z+=__shfl_xor_sync(~0u,z,d);
-            int dst=c.index(t,i)*4+warp;
+            void* dk_base=is_tree?c.shadow_k:c.k;
+            void* dv_base=is_tree?c.shadow_v:c.v;
+            int head_idx=is_tree?(r*c.kv()+i):c.index(t,i);
+            int dst=head_idx*4+warp;
             float key=float(B(x*(1.f/sqrtf(z*(1.f/128)+1e-5f)))),value=float(v[src]);
             const KvFormat fmt=c.resolved_fmt();
             if(fmt==KvFormat::Bf16){
-                int head_idx=c.index(t,i);
-                static_cast<B*>(c.k)[head_idx*128+threadIdx.x]=B(key);
-                static_cast<B*>(c.v)[head_idx*128+threadIdx.x]=v[src];
+                static_cast<B*>(dk_base)[head_idx*128+threadIdx.x]=B(key);
+                static_cast<B*>(dv_base)[head_idx*128+threadIdx.x]=v[src];
             }else if(fmt==KvFormat::Fp16){
-                int head_idx=c.index(t,i);
                 auto sat_f16=[](float v)->half{
                     if(!(v==v))return __float2half_rn(v);
                     return __float2half_rn(fmaxf(-65504.f,fminf(65504.f,v)));
                 };
-                static_cast<half*>(c.k)[head_idx*128+threadIdx.x]=sat_f16(key);
-                static_cast<half*>(c.v)[head_idx*128+threadIdx.x]=sat_f16(value);
+                static_cast<half*>(dk_base)[head_idx*128+threadIdx.x]=sat_f16(key);
+                static_cast<half*>(dv_base)[head_idx*128+threadIdx.x]=sat_f16(value);
             }else if(fmt==KvFormat::Fp8){
                 __syncthreads();
                 constexpr float kBf16Max=3.38953139e38f;
@@ -88,18 +90,17 @@ __global__ void prep(Cache c,B *q,const B *k,const B *v){
                 float vs=fmaxf(vm*(1.f/glimmer::kFp8E4M3Max),1e-30f);
                 if(!isfinite(ks))ks=kBf16Max*(1.f/glimmer::kFp8E4M3Max);
                 if(!isfinite(vs))vs=kBf16Max*(1.f/glimmer::kFp8E4M3Max);
-                int head_idx=c.index(t,i);
-                auto& dk=static_cast<KV128Fp8*>(c.k)[head_idx];
-                auto& dv=static_cast<KV128Fp8*>(c.v)[head_idx];
+                auto& dk=static_cast<KV128Fp8*>(dk_base)[head_idx];
+                auto& dv=static_cast<KV128Fp8*>(dv_base)[head_idx];
                 dk.bits[threadIdx.x]=glimmer::fp8_e4m3_from_f32(__fdiv_rn(k_clean,ks));
                 dv.bits[threadIdx.x]=glimmer::fp8_e4m3_from_f32(__fdiv_rn(v_clean,vs));
                 if(!threadIdx.x){dk.scale=ks;dv.scale=vs;}
             }else if(fmt==KvFormat::Int8){
-                pack(((KV32x8*)c.k)[dst],key);
-                pack(((KV32x8*)c.v)[dst],value);
+                pack(((KV32x8*)dk_base)[dst],key);
+                pack(((KV32x8*)dv_base)[dst],value);
             }else{
-                pack(((KV32*)c.k)[dst],key);
-                pack(((KV32*)c.v)[dst],value);
+                pack(((KV32*)dk_base)[dst],key);
+                pack(((KV32*)dv_base)[dst],value);
             }
             return;
         }
@@ -137,17 +138,54 @@ __global__ void prep(Cache c,B *q,const B *k,const B *v){
         #pragma unroll
         for(int j=0;j<4;j++)q[qi+32*j]=B(a[j]);
     }else{
-        int dst=c.index(t,h-c.heads);
+        B* dk_base=static_cast<B*>(is_tree?c.shadow_k:c.k);
+        B* dv_base=static_cast<B*>(is_tree?c.shadow_v:c.v);
+        int dst=is_tree?(r*c.kv()+h-c.heads):c.index(t,h-c.heads);
         #pragma unroll
         for(int j=0;j<4;j++){
-            ((B*)c.k)[dst*128+l+32*j]=B(a[j]);
-            ((B*)c.v)[dst*128+l+32*j]=v[idx+32*j];
+            dk_base[dst*128+l+32*j]=B(a[j]);
+            dv_base[dst*128+l+32*j]=v[idx+32*j];
         }
+    }
+}
+__global__ void commit_tree_kv_regular_kernel(
+    void *const *dst_k,void *const *dst_v,
+    void *const *src_k,void *const *src_v,
+    const int *target_pos,const int *target_error,
+    const int *committed_count,const int8_t *path_indices,
+    int kv_heads,KvFormat global_fmt){
+    if((target_error&&*target_error)||!committed_count)return;
+    const int count=*committed_count;
+    if(count<=0)return;
+    const int layer=blockIdx.x;
+    const bool is_global=(layer%4==3);
+    const size_t head_bytes=is_global?kv_global_head_bytes(global_fmt):size_t(256);
+    const size_t row_words=(size_t(kv_heads)*head_bytes)>>2;
+    const int p0=*target_pos;
+    const int tid=threadIdx.x;
+    const bool is_v=tid>=128;
+    const int w=is_v?(tid-128):tid;
+    if(size_t(w)>=row_words)return;
+    auto* dst=static_cast<uint32_t*>(is_v?dst_v[layer]:dst_k[layer]);
+    const auto* src=static_cast<const uint32_t*>(is_v?src_v[layer]:src_k[layer]);
+    for(int k=0;k<count;++k){
+        const int src_r=int(path_indices[k]);
+        const int dst_slot=is_global?(p0+k):((p0+k)%ring);
+        dst[size_t(dst_slot)*row_words+w]=src[size_t(src_r)*row_words+w];
     }
 }
 void prepare(Cache c,int rows,B *q,const B *k,const B *v,cudaStream_t stream){
     dim3 grid(c.heads/4+(c.global?c.kv():1),rows);
     if(c.global)prep<true><<<grid,128,0,stream>>>(c,q,k,v);
     else prep<false><<<grid,128,0,stream>>>(c,q,k,v);
+}
+void commit_tree_kv_regular(void *const *dst_k,void *const *dst_v,
+                            void *const *src_k,void *const *src_v,
+                            const int *target_pos,const int *target_error,
+                            const int *committed_count,const int8_t *path_indices,
+                            int kv_heads,KvFormat global_fmt,cudaStream_t stream){
+    commit_tree_kv_regular_kernel<<<52,256,0,stream>>>(
+        dst_k,dst_v,src_k,src_v,target_pos,target_error,
+        committed_count,path_indices,kv_heads,global_fmt);
 }
 }

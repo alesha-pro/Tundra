@@ -222,12 +222,71 @@ def workflow(text, release):
             require(cmd in commands, "missing " + cmd)
 
 
+def nightly_workflow(text):
+    data = yaml.load(text, Loader=yaml.BaseLoader)
+    require(set(data["on"]) == {"schedule", "workflow_dispatch"}, "nightly events")
+    require(set(data["jobs"]) == {"plan", "linux", "docker-smoke", "publish"}, "nightly jobs")
+    require(data["permissions"] == {"contents": "read"}, "nightly permissions")
+    require(data.get("env", {}).get("CUDA_VISIBLE_DEVICES") == "", "nightly CPU build")
+
+    plan = data["jobs"]["plan"]
+    require(plan["runs-on"] == "ubuntu-24.04", "nightly plan runner")
+    plan_cmds = "\n".join(s.get("run", "") for s in plan["steps"])
+    for token in ("q4_lite", "flash_next", "full_pair", "GITHUB_OUTPUT"):
+        require(token in plan_cmds, "nightly plan missing " + token)
+
+    linux = data["jobs"]["linux"]
+    require(linux["runs-on"] == "ubuntu-24.04", "nightly linux runner")
+    require(linux["container"] == "nvidia/cuda:12.8.1-devel-ubuntu22.04", "nightly container")
+    require("matrix." not in str(linux.get("if", "")), "nightly job-level matrix if is invalid")
+    steps = linux["steps"]
+    require(all(bool(s.get("run")) != bool(s.get("uses")) for s in steps), "nightly invalid step")
+    require(any(s.get("uses") == "actions/checkout@v4" for s in steps), "nightly checkout")
+    require(steps[-1]["uses"] == "actions/upload-artifact@v4", "nightly artifacts")
+    commands = "\n".join(s.get("run", "") for s in steps)
+    for cmd in ("SpillGate", "--ceiling 2.34", "--channel nightly", "package.py --scan", "SHA256SUMS", "tokenizers=="):
+        require(cmd in commands, "nightly missing " + cmd)
+    require("--ceiling 2.35" not in commands, "nightly loose ABI ceiling")
+
+    smoke = data["jobs"]["docker-smoke"]
+    require(smoke["runs-on"] == "ubuntu-24.04", "nightly smoke runner")
+    smoke_cmds = "\n".join(s.get("run", "") for s in smoke["steps"])
+    require("docker_smoke_linux.sh" in smoke_cmds, "nightly missing docker_smoke_linux.sh")
+
+    publish = data["jobs"]["publish"]
+    require(publish["runs-on"] == "ubuntu-24.04", "nightly publish runner")
+    require(publish.get("permissions") == {"contents": "write"}, "nightly publish permissions")
+    require("full_pair == 'true'" in str(publish.get("if", "")), "nightly publish must require full pair")
+    pub_conc = publish.get("concurrency") or {}
+    require(
+        isinstance(pub_conc, dict)
+        and pub_conc.get("group") == "tundra-nightly-publish"
+        and pub_conc.get("cancel-in-progress") in (False, "false"),
+        "nightly publish single concurrency group",
+    )
+    pub_env = publish.get("env") or {}
+    require("GH_REPO" in pub_env and "GH_TOKEN" in pub_env, "nightly publish explicit repo env")
+    pub_cmds = "\n".join(s.get("run", "") for s in publish["steps"])
+    for token in (
+        "SHA256SUMS",
+        "publish_nightly.sh",
+        "tundra-${NIGHTLY_VERSION}-${geom}-linux-x86_64-cuda12.8.tar.gz",
+    ):
+        require(token in pub_cmds, "nightly publish missing " + token)
+    pub_script = (HERE / "publish_nightly.sh").read_text(encoding="utf-8")
+    for token in ("--prerelease", '-R "$GH_REPO"', "git/refs/tags/", "delete-asset", "rollback_update", "--draft"):
+        require(token in pub_script, "publish_nightly.sh missing " + token)
+
+
 def main():
     for key in DIMS:
         artwork((ASSETS / f"tundra-{key}.svg").read_text(), key)
     for name in ("ci", "release"):
         workflow((HERE / f"tundra-{name}.yml").read_text(), name == "release")
         print(name, "OK")
+    nightly = HERE.parents[1] / ".github/workflows/nightly.yml"
+    nightly_workflow(nightly.read_text(encoding="utf-8"))
+    print("nightly OK")
 
 
 if __name__ == "__main__":

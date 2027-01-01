@@ -269,6 +269,34 @@ class ServeParityTest(unittest.TestCase):
         qwen_derived = R.derive_config(qwen_base, S.LaunchSettings(), bool_flags=tune_knobs.BOOL_FLAGS)
         self.assertIn("--prompt-cache-spread", qwen_derived["args"])
 
+    def test_parallel_propagates_to_engine_args(self):
+        cfg_par = {
+            "arch": "muse-glimmer",
+            "parallel": 4,
+            "args": ["--model", "Muse-Glimmer.gguf", "--ctx", "131072"],
+        }
+        self.assertEqual(K.engine_args(cfg_par), ["--model", "Muse-Glimmer.gguf", "--ctx", "131072", "--parallel", "4"])
+        cfg_one = {**cfg_par, "parallel": 1}
+        self.assertEqual(K.engine_args(cfg_one), ["--model", "Muse-Glimmer.gguf", "--ctx", "131072"])
+        cfg_cap = {**cfg_par, "parallel": 128}
+        self.assertEqual(K.engine_args(cfg_cap), ["--model", "Muse-Glimmer.gguf", "--ctx", "131072", "--parallel", "64"])
+
+        # Inline --parallel=8 in user_args is normalized cleanly, and strip_parallel_flags lets CLI --parallel 4 or 1 override it.
+        cfg_inline = {
+            "arch": "muse-glimmer",
+            "args": ["--model-dir", "/m", "--parallel", "2"],
+            "user_args": ["--parallel=8"],
+        }
+        self.assertEqual(K.engine_args(cfg_inline), ["--model-dir", "/m", "--parallel", "8"])
+        cfg_override_4 = dict(cfg_inline)
+        K.strip_parallel_flags(cfg_override_4)
+        cfg_override_4["parallel"] = 4
+        self.assertEqual(K.engine_args(cfg_override_4), ["--model-dir", "/m", "--parallel", "4"])
+        cfg_override_1 = dict(cfg_inline)
+        K.strip_parallel_flags(cfg_override_1)
+        cfg_override_1["parallel"] = 1
+        self.assertEqual(K.engine_args(cfg_override_1), ["--model-dir", "/m"])
+
     def test_encode_path_handles_spaces_and_percent_signs(self):
         # #11021: glimmer_main.cpp splits GEN/BGEN on whitespace and percent-decodes image=.
         from serve import glimmer_kind

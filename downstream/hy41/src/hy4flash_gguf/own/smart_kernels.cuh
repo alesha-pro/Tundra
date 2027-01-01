@@ -167,12 +167,21 @@ __global__ void repeat_input(float* y, const float* x) {
 }
 
 template<int T>
-__device__ inline float accumulate(const uint8_t* p,int g,int i,int dot,float d,
+__device__ inline float accumulate(const uint8_t* p,int g,int i,int dot,int h,float d,
                                    const float* scales,int group,float acc) {
     if constexpr (T==40) {
         return __fmaf_rn(float(dot),__fmul_rn(lowbit::nv_scale(p,g,i/4),scales[group]),acc);
     }
+    if constexpr (T==41) {
+        const float dq=__half2float(__ushort_as_half(lowbit::q1_d(p,g)));
+        return __fmaf_rn(float(dot),__fmul_rn(dq,scales[group]),acc);
+    }
     acc=__fmaf_rn(float(dot*lowbit::scale<T>(p,g,i/4)),__fmul_rn(d,scales[group]),acc);
+    if constexpr (T==10) {
+        const int qsum=__dp4a(0x01010101,h,0);
+        const float dmin=__half2float(__ushort_as_half(lowbit::u16(p+82)));
+        acc=__fmaf_rn(float(-qsum*lowbit::q2_min(p,g,i/4)),__fmul_rn(dmin,scales[group]),acc);
+    }
     if constexpr (T==13) if (!i) {
         float bias=-__half2float(__ushort_as_half(lowbit::u16(p+2)))*lowbit::q5_min(p,g);
         acc=__fmaf_rn(bias,scales[width/32+group],acc);
@@ -200,12 +209,12 @@ __global__ void indexed(const uint8_t* a, const uint8_t* b, size_t stride,
             const int group=8*sb+g;
             const int h=reinterpret_cast<const int*>(act)[group*8+i];
             const int dot=__dp4a(int(lowbit::word<T>(p,g,i)),h,0);
-            v=accumulate<T>(p,g,i,dot,d,scales,group,v);
+            v=accumulate<T>(p,g,i,dot,h,d,scales,group,v);
             if constexpr (Pair) {
                 const auto* p2=b+offset+sb*lowbit::bytes(T);
                 const float d2=__half2float(__ushort_as_half(lowbit::d<T>(p2)))*lowbit::unit<T>();
                 const int dot2=__dp4a(int(lowbit::word<T>(p2,g,i)),h,0);
-                u=accumulate<T>(p2,g,i,dot2,d2,scales,group,u);
+                u=accumulate<T>(p2,g,i,dot2,h,d2,scales,group,u);
             }
         }
     }
@@ -235,6 +244,7 @@ static void rows_gpu(int type, const void* a, const void* b, size_t stride, cons
 #define HY4_SMART_DOT(T) case T: indexed<T,Pair><<<blocks,threads,0,s>>>( \
     static_cast<const uint8_t*>(a),static_cast<const uint8_t*>(b),stride,q,y,z,index); break
     switch (type) {
+        HY4_SMART_DOT(10);
         HY4_SMART_DOT(11);
         HY4_SMART_DOT(16);
         HY4_SMART_DOT(17);
@@ -244,6 +254,7 @@ static void rows_gpu(int type, const void* a, const void* b, size_t stride, cons
         HY4_SMART_DOT(13);
         HY4_SMART_DOT(23);
         HY4_SMART_DOT(40);
+        HY4_SMART_DOT(41);
         default: throw std::runtime_error("unsupported smart expert dtype");
     }
 #undef HY4_SMART_DOT

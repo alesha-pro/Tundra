@@ -1,5 +1,6 @@
 // Own dequantisation kernels and the dense fp16 GEMM (see dense_gemm.hpp). Clean-room, from FORMAT-SPEC.md.
 #include "dense_gemm.hpp"
+#include "../own/lowbit.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -11,16 +12,24 @@ namespace strata::hy41_flash::pgemm {
 
 namespace {
 
-constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ4_K = 12, kQ6_K = 14, kBF16 = 30;
+constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14,
+              kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23,
+              kBF16 = 30, kQ1_0 = 41;
 
 constexpr __host__ __device__ int block_elems(int t) { return t == kQ8_0 ? 32 : 256; }
-constexpr __host__ __device__ int block_bytes(int t) { return t == kQ8_0 ? 34 : (t == kQ4_K ? 144 : 210); }
-
-__device__ __forceinline__ float h2f(const std::uint8_t* p) {
-    return __half2float(__ushort_as_half(static_cast<unsigned short>(p[0] | (p[1] << 8))));
+constexpr __host__ __device__ int block_bytes(int t) {
+    return t == kQ8_0 ? 34 : t == kQ4_K ? 144 : t == kQ6_K ? 210 : lowbit::bytes(t);
 }
 
-/// The elements of one unit of a row: Q8_0 block (32), Q4_K sub-block (32), Q6_K sub-block (16), as float32.
+__device__ __forceinline__ float h2f_u16(std::uint16_t u) {
+    return __half2float(__ushort_as_half(u));
+}
+
+__device__ __forceinline__ float h2f(const std::uint8_t* p) {
+    return h2f_u16(static_cast<std::uint16_t>(p[0] | (p[1] << 8)));
+}
+
+/// The elements of one unit of a row: Q8_0 block (32), Q6_K sub-block (16), or 32-value sub-block of a 256-superblock format.
 template <int TYPE>
 __device__ __forceinline__ void decode_unit(const std::uint8_t* rowp, long u, float* v) {
     if constexpr (TYPE == kQ8_0) {
@@ -48,7 +57,7 @@ __device__ __forceinline__ void decode_unit(const std::uint8_t* rowp, long u, fl
             const int q = h == 0 ? (qs[l] & 15) : (qs[l] >> 4);
             v[l] = __fsub_rn(__fmul_rn(ds, static_cast<float>(q)), mm);
         }
-    } else {
+    } else if constexpr (TYPE == kQ6_K) {
         const std::uint8_t* b = rowp + (u >> 4) * 210;
         const int s16 = static_cast<int>(u & 15), n = s16 >> 3, p = (s16 & 7) >> 1, hh = s16 & 1;
         const float d = h2f(b + 208);
@@ -59,6 +68,25 @@ __device__ __forceinline__ void decode_unit(const std::uint8_t* rowp, long u, fl
             const int lo = p < 2 ? (b[64 * n + 32 * (p & 1) + l] & 15) : (b[64 * n + 32 * (p & 1) + l] >> 4);
             const int hi = (b[128 + 32 * n + l] >> (2 * p)) & 3;
             v[i] = __fmul_rn(ds, static_cast<float>(lo + 16 * hi - 32));
+        }
+    } else {
+        const std::uint8_t* b = rowp + (u >> 3) * lowbit::bytes(TYPE);
+        const int g = static_cast<int>(u & 7);
+        const float d = TYPE == kQ1_0 ? h2f_u16(lowbit::q1_d(b, g))
+                                      : __fmul_rn(h2f_u16(lowbit::d<TYPE>(b)), lowbit::unit<TYPE>());
+        const float dmin = TYPE == kQ2_K ? h2f(b + 82) : TYPE == kQ5_K ? h2f(b + 2) : 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const std::uint32_t w = lowbit::word<TYPE>(b, g, i);
+            const float ds = __fmul_rn(d, static_cast<float>(lowbit::scale<TYPE>(b, g, i >> 2)));
+            const float bias = TYPE == kQ2_K ? __fmul_rn(dmin, static_cast<float>(lowbit::q2_min(b, g, i >> 2)))
+                             : TYPE == kQ5_K ? __fmul_rn(dmin, static_cast<float>(lowbit::q5_min(b, g)))
+                                             : 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int q = static_cast<int>(static_cast<std::int8_t>(w >> (8 * j)));
+                v[4 * i + j] = __fsub_rn(__fmul_rn(ds, static_cast<float>(q)), bias);
+            }
         }
     }
 }
@@ -136,8 +164,18 @@ bool dequant_dispatch(int type, const void* w, long row0, long rows, long cols, 
     if (rows <= 0 || cols <= 0 || w == nullptr || dst == nullptr) return false;
     switch (type) {
         case kQ8_0: return launch_q<kQ8_0, HALF>(w, row0, rows, cols, dst, st);
+        case kQ2_K: return launch_q<kQ2_K, HALF>(w, row0, rows, cols, dst, st);
+        case kQ3_K: return launch_q<kQ3_K, HALF>(w, row0, rows, cols, dst, st);
         case kQ4_K: return launch_q<kQ4_K, HALF>(w, row0, rows, cols, dst, st);
+        case kQ5_K: return launch_q<kQ5_K, HALF>(w, row0, rows, cols, dst, st);
         case kQ6_K: return launch_q<kQ6_K, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ2_XXS: return launch_q<kIQ2_XXS, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ2_XS: return launch_q<kIQ2_XS, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ3_XXS: return launch_q<kIQ3_XXS, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ3_S: return launch_q<kIQ3_S, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ2_S: return launch_q<kIQ2_S, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ4_XS: return launch_q<kIQ4_XS, HALF>(w, row0, rows, cols, dst, st);
+        case kQ1_0: return launch_q<kQ1_0, HALF>(w, row0, rows, cols, dst, st);
         case kF32: return launch_simple<kF32, HALF>(w, row0, rows, cols, dst, st);
         case kF16: return launch_simple<kF16, HALF>(w, row0, rows, cols, dst, st);
         case kBF16: return launch_simple<kBF16, HALF>(w, row0, rows, cols, dst, st);
@@ -148,7 +186,8 @@ bool dequant_dispatch(int type, const void* w, long row0, long rows, long cols, 
 }  // namespace
 
 bool dequant_supported(int type) {
-    return type == kQ8_0 || type == kQ4_K || type == kQ6_K || type == kF32 || type == kF16 || type == kBF16;
+    return type == kQ8_0 || type == kQ4_K || type == kQ6_K || type == kF32 || type == kF16 || type == kBF16 ||
+           (type != 40 && lowbit::bytes(type) != 0);
 }
 
 bool dequant_f32(int type, const void* w, std::int64_t row0, std::int64_t rows, std::int64_t cols, float* dst, void* stream) {

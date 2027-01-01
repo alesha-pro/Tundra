@@ -398,10 +398,10 @@ __device__ __forceinline__ IqDownStep iq_down_step_load(const uint8_t* a, const 
     const uint8_t* bp = b + (size_t) k * 18;
     return {ld2_a2(ap), ld2_a2(bp), ld4_a2(ap + 2 + 4 * t), ld4_a2(bp + 2 + 4 * t)};
 }
-// Grouped verify-window IQ / Q2_0 expert kernels (T = 2..8): share iq_superblock_mma and the exact same SPLIT and
-// reduction order as the T = 1 instantiation, so every member's h and y match the one-token path bit-for-bit while
-// reading each expert's weights once for all members in its group.
-template <int TY, int SPLIT, int NT, bool Single = false>
+// Grouped verify-window IQ / Q2_0 expert kernels (T = 2..8, or T = 9..32 via 8-row tiles): share iq_superblock_mma
+// and the exact same SPLIT and reduction order as the T = 1 instantiation, so every member's h and y match
+// the one-token path bit-for-bit while reading each expert's weights once for all members in its group/tile.
+template <int TY, int SPLIT, int NT, bool Single = false, bool Tiled = false>
 __global__ void __launch_bounds__(SPLIT * 32)
 experts_block_gu_iq_kernel(const uint8_t* base, const InkExpertDev* experts, InkMoeTables tb,
                            const uint16_t* limbs, uint16_t* h) {
@@ -409,8 +409,20 @@ experts_block_gu_iq_kernel(const uint8_t* base, const InkExpertDev* experts, Ink
     constexpr size_t off_up = F * (C/256) * iq_gu_block_bytes<TY>();
     static_assert(!Single || NT == 1);
     __shared__ float2 part[SPLIT][NT][Single ? 8 : 32];
-    if (blockIdx.y >= *tb.nact) return;
-    const int e=tb.active[blockIdx.y], beg=tb.off[e], n=tb.cnt[e];
+    int e, beg, n;
+    if constexpr (Tiled) {
+        if ((int)blockIdx.y >= *tb.n_tiles) return;
+        const int2 tl = tb.tiles[blockIdx.y];
+        e = tl.x;
+        beg = tl.y;
+        const int rem = tb.off[e] + tb.cnt[e] - beg;
+        n = rem < 8 ? rem : 8;
+    } else {
+        if ((int)blockIdx.y >= *tb.nact) return;
+        e = tb.active[blockIdx.y];
+        beg = tb.off[e];
+        n = tb.cnt[e];
+    }
     if (n <= 0) return;
     const uint8_t* body=base+experts[e].body_off;
     const auto* hdr=(const InkGgufExpertHeader*)body;
@@ -452,14 +464,26 @@ experts_block_gu_iq_kernel(const uint8_t* base, const InkExpertDev* experts, Ink
     }
 }
 
-template <int SPLIT, bool Single = false>
+template <int SPLIT, bool Single = false, bool Tiled = false>
 __global__ void __launch_bounds__(SPLIT * 32)
 experts_block_down_iq4nl_kernel(const uint8_t* base, const InkExpertDev* experts, InkMoeTables tb,
                            const uint16_t* h, const float* weight, float* y) {
     constexpr int C=kInkHidden, F=kInkInter;
     __shared__ float4 part[SPLIT][32];
-    if (blockIdx.y >= *tb.nact) return;
-    const int e=tb.active[blockIdx.y], beg=tb.off[e], n=tb.cnt[e];
+    int e, beg, n;
+    if constexpr (Tiled) {
+        if ((int)blockIdx.y >= *tb.n_tiles) return;
+        const int2 tl = tb.tiles[blockIdx.y];
+        e = tl.x;
+        beg = tl.y;
+        const int rem = tb.off[e] + tb.cnt[e] - beg;
+        n = rem < 8 ? rem : 8;
+    } else {
+        if ((int)blockIdx.y >= *tb.nact) return;
+        e = tb.active[blockIdx.y];
+        beg = tb.off[e];
+        n = tb.cnt[e];
+    }
     if (n <= 0) return;
     const uint8_t* body=base+experts[e].body_off;
     const auto* hdr=(const InkGgufExpertHeader*)body;
@@ -512,14 +536,26 @@ experts_block_down_iq4nl_kernel(const uint8_t* base, const InkExpertDev* experts
     }
 }
 
-template <int SPLIT, bool Single = false>
+template <int SPLIT, bool Single = false, bool Tiled = false>
 __global__ void __launch_bounds__(SPLIT * 32)
 experts_block_down_q2_kernel(const uint8_t* base, const InkExpertDev* experts, InkMoeTables tb,
                            const uint16_t* h, const float* weight, float* y) {
     constexpr int C=kInkHidden, F=kInkInter;
     __shared__ float4 part[SPLIT][32];
-    if (blockIdx.y >= *tb.nact) return;
-    const int e=tb.active[blockIdx.y], beg=tb.off[e], n=tb.cnt[e];
+    int e, beg, n;
+    if constexpr (Tiled) {
+        if ((int)blockIdx.y >= *tb.n_tiles) return;
+        const int2 tl = tb.tiles[blockIdx.y];
+        e = tl.x;
+        beg = tl.y;
+        const int rem = tb.off[e] + tb.cnt[e] - beg;
+        n = rem < 8 ? rem : 8;
+    } else {
+        if ((int)blockIdx.y >= *tb.nact) return;
+        e = tb.active[blockIdx.y];
+        beg = tb.off[e];
+        n = tb.cnt[e];
+    }
     if (n <= 0) return;
     const uint8_t* body=base+experts[e].body_off;
     const auto* hdr=(const InkGgufExpertHeader*)body;
@@ -582,8 +618,9 @@ inline bool requested(const char* flag, unsigned gu, unsigned down) {
 
 inline bool launch_fp16(cudaStream_t st, int T, int groups, const uint8_t* base, const InkExpertDev* ex,
                    const InkLayerMoeInfo& info, const float* x, InkMoeWorkspace& ws) {
-    if (T<1 || T>8 || !info.verify_iq) return false;
+    if (T<1 || T>64 || !info.verify_iq) return false;
     const unsigned ty=info.gguf_gu_t;
+    const bool tiled = (T > 8);
     // The ordinary G32 and float intermediate buffers are idle on this path.
     static_assert(kInkTopK * (kInkInter/32) * sizeof(InkQ8_1_G32) >= 4*kInkHidden);
     auto* limbs=reinterpret_cast<uint16_t*>(ws.hq_g32);
@@ -593,42 +630,54 @@ inline bool launch_fp16(cudaStream_t st, int T, int groups, const uint8_t* base,
     // Nine 256-element superblocks. Keep the same reduction for decode and verify.
     switch(ty) {
     case 16:
-        if (T==1) experts_block_gu_iq_kernel<16,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        if (tiled) experts_block_gu_iq_kernel<16,9,2,false,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        else if (T==1 && !ws.batch_invar) experts_block_gu_iq_kernel<16,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else if (T<=4) experts_block_gu_iq_kernel<16,9,1><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else experts_block_gu_iq_kernel<16,9,2><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         break;
     case 17:
-        if (T==1) experts_block_gu_iq_kernel<17,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        if (tiled) experts_block_gu_iq_kernel<17,9,2,false,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        else if (T==1 && !ws.batch_invar) experts_block_gu_iq_kernel<17,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else if (T<=4) experts_block_gu_iq_kernel<17,9,1><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else experts_block_gu_iq_kernel<17,9,2><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         break;
     case 18:
-        if (T==1) experts_block_gu_iq_kernel<18,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        if (tiled) experts_block_gu_iq_kernel<18,9,2,false,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        else if (T==1 && !ws.batch_invar) experts_block_gu_iq_kernel<18,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else if (T<=4) experts_block_gu_iq_kernel<18,9,1><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else experts_block_gu_iq_kernel<18,9,2><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         break;
     case 19:
-        if (T==1) experts_block_gu_iq_kernel<19,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        if (tiled) experts_block_gu_iq_kernel<19,9,2,false,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        else if (T==1 && !ws.batch_invar) experts_block_gu_iq_kernel<19,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else if (T<=4) experts_block_gu_iq_kernel<19,9,1><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else experts_block_gu_iq_kernel<19,9,2><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         break;
     case 21:
-        if (T==1) experts_block_gu_iq_kernel<21,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        if (tiled) experts_block_gu_iq_kernel<21,9,2,false,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        else if (T==1 && !ws.batch_invar) experts_block_gu_iq_kernel<21,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else if (T<=4) experts_block_gu_iq_kernel<21,9,1><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else experts_block_gu_iq_kernel<21,9,2><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         break;
     case 22:
-        if (T==1) experts_block_gu_iq_kernel<22,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        if (tiled) experts_block_gu_iq_kernel<22,9,2,false,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        else if (T==1 && !ws.batch_invar) experts_block_gu_iq_kernel<22,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else if (T<=4) experts_block_gu_iq_kernel<22,9,1><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else experts_block_gu_iq_kernel<22,9,2><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         break;
     case 29:
-        if (T==1) experts_block_gu_iq_kernel<29,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        if (tiled) experts_block_gu_iq_kernel<29,9,2,false,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
+        else if (T==1 && !ws.batch_invar) experts_block_gu_iq_kernel<29,9,1,true><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else if (T<=4) experts_block_gu_iq_kernel<29,9,1><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         else experts_block_gu_iq_kernel<29,9,2><<<g,288,0,st>>>(base,ex,ws.tb,limbs,h);
         break;
     }
-    if (T==1) {
+    if (tiled) {
+        if (info.gguf_dn_t==20)
+            experts_block_down_iq4nl_kernel<8,false,true><<<d,256,0,st>>>(base,ex,ws.tb,h,ws.topk_w,ws.y_pair);
+        else
+            experts_block_down_q2_kernel<4,false,true><<<d,128,0,st>>>(base,ex,ws.tb,h,ws.topk_w,ws.y_pair);
+    } else if (T==1 && !ws.batch_invar) {
         if (info.gguf_dn_t==20)
             experts_block_down_iq4nl_kernel<8,true><<<d,256,0,st>>>(base,ex,ws.tb,h,ws.topk_w,ws.y_pair);
         else

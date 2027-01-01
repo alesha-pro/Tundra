@@ -342,7 +342,10 @@ def _lead_card(cfg: dict, amd: bool = False) -> dict | None:
 
 def _gpu_indices(cfg: dict) -> list[int]:
     raw = cfg.get("gpu")
-    raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [0])
+    if isinstance(raw, str):
+        raw = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        raw = raw if isinstance(raw, (list, tuple)) else ([raw] if raw is not None else [0])
     out = []
     for v in raw:
         try:
@@ -482,6 +485,52 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
+    # Derive child-local --gpus N from resolved GPU selection (server.py sets CUDA_VISIBLE_DEVICES
+    # to the selected host ordinals, remapping them to local 0..N-1). When a hand-edited config
+    # names explicit --gpus, --gpu-ids, or --tp, verify it fits the visible GPU count before spawn.
+    def _opt_val(argv: list[str], flag: str) -> str | None:
+        prefix = flag + "="
+        for idx, tok in enumerate(argv):
+            if tok == flag and idx + 1 < len(argv):
+                return argv[idx + 1]
+            if tok.startswith(prefix):
+                return tok[len(prefix):]
+        return None
+
+    cards = _gpu_indices(cfg)
+    has_peer = any(a == "--peer-device" or a.startswith("--peer-device=") for a in out)
+    if not has_peer:
+        tp_val = _opt_val(out, "--tp")
+        ids_val = _opt_val(out, "--gpu-ids")
+        gpus_val = _opt_val(out, "--gpus")
+        explicit_selection = cfg.get("gpu") is not None
+        if tp_val is not None:
+            if explicit_selection and tp_val.isdigit() and int(tp_val) > len(cards):
+                raise ValueError(
+                    f"--tp {tp_val} requires {tp_val} visible GPUs, but only {len(cards)} selected "
+                    f"({','.join(str(i) for i in cards)})"
+                )
+        if ids_val is not None:
+            if explicit_selection:
+                parsed = [p.strip() for p in ids_val.split(",") if p.strip()]
+                if (
+                    not parsed
+                    or not all(p.isdigit() for p in parsed)
+                    or len(parsed) > len(cards)
+                    or any(int(p) >= len(cards) for p in parsed)
+                ):
+                    raise ValueError(
+                        f"--gpu-ids {ids_val} is incompatible with {len(cards)} visible GPU(s) "
+                        f"({','.join(str(i) for i in cards)})"
+                    )
+        if gpus_val is not None:
+            if explicit_selection and gpus_val.isdigit() and int(gpus_val) > len(cards):
+                raise ValueError(
+                    f"--gpus {gpus_val} exceeds {len(cards)} visible GPU(s) "
+                    f"({','.join(str(i) for i in cards)}); remove --gpus from args or select {gpus_val} GPUs"
+                )
+        if tp_val is None and ids_val is None and gpus_val is None and len(cards) > 1:
+            out = [*out, "--gpus", str(len(cards))]
     if announce:
         note = drafting_default_note(cfg, out, exe=exe)
         if note:

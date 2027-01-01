@@ -33,11 +33,14 @@ TEMPLATES = ("tundra-ci.yml", "tundra-release.yml")
 # A subsystem may include its own headers and those of the subsystems listed.
 LAYERS = {
     "core": (),
+    "comm": (),
+    "kv_archive": (),
+    "specdec": (),
     "plugins": ("core",),
     "parallel": ("core",),
     "experts": ("core",),
     "gpu_plugins": ("core", "plugins", "experts", "parallel"),
-    "adapters": ("core", "plugins", "parallel", "experts", "gpu_plugins"),
+    "adapters": ("core", "plugins", "parallel", "experts", "gpu_plugins", "specdec"),
 }
 FAMILIES = ("hy41", "qwen4", "glimmer_nano", "inkling_dsv41")
 PUBLIC = "engine/include/tundra/"

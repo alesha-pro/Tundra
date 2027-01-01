@@ -5,6 +5,7 @@
 #include <cstddef>
 
 /// The inter-block hidden state consists of four parallel residual streams.
+namespace tundra::gpu_plugins { class LoraBankGPU; }
 namespace strata::hy41_flash {
 
 namespace own {
@@ -46,7 +47,8 @@ void hc_post(const float* y, const float* residual, const float* post, int hidde
 /// floats (kept separate so a test can read it). Pass `post == nullptr` for the output reduce.
 void hc_pre(const float* x, const void* fn, const float* scale, const float* base, int hidden, int hc,
             int n_tok, int n_out, float rms_eps, float hc_eps, float magnitude, void* scratch, float* mixes,
-            float* pre, float* post, float* reduced, void* stream, MatCtx* mc = nullptr, int fn_type = 12);
+            float* pre, float* post, float* reduced, void* stream, MatCtx* mc = nullptr, int fn_type = 12,
+            const tundra::gpu_plugins::LoraBankGPU* lora = nullptr, int lora_layer = -1, int lora_target = -1);
 
 /// Fused pre half + weighted RMSNorm + Q8_1 quantisation of the reduced hidden state (opt-in glue path).
 /// When `pre_staged` is true, `scratch` already holds the flat-RMS + Q8_1 image of `x` written by the
@@ -55,6 +57,8 @@ void hc_pre_fused_norm_q8(const float* x, const void* fn, const float* scale, co
                           const float* norm_w, int hidden, int hc, int n_tok, int n_out, float rms_eps,
                           float hc_eps, float magnitude, void* scratch, float* mixes, float* pre, float* post,
                           float* reduced, void* cur_q8, void* stream, MatCtx* mc = nullptr, int fn_type = 12,
-                          bool pre_staged = false);
+                          bool pre_staged = false,
+                          const tundra::gpu_plugins::LoraBankGPU* lora = nullptr, int lora_layer = -1,
+                          int lora_target = -1);
 
 }  // namespace strata::hy41_flash

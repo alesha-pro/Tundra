@@ -54,3 +54,34 @@ else()
   target_link_libraries(adapter_qwen4_test PRIVATE tundra_adapter_qwen4)
   add_test(NAME adapter_qwen4_test COMMAND adapter_qwen4_test)
 endif()
+
+if(TUNDRA_MODULAR_CUDA AND STRATA_GEOMETRY STREQUAL "q4_lite"
+    AND TARGET strata_kernels_cpu AND TARGET strata_kernels AND TARGET strata_pf_own)
+  target_compile_definitions(tundra_adapter_qwen4 PRIVATE TUNDRA_FROST_RUNNER)
+  if(TARGET strata)
+    set_property(SOURCE "${qwen4_engine}/src/q4lite/q4_modular_entry.cpp" TARGET_DIRECTORY strata
+                 APPEND PROPERTY COMPILE_DEFINITIONS TUNDRA_FROST_RUNNER)
+  endif()
+  # Keep the native ABI. As for the entry point above, name the original
+  # implementations locally, then delegate every ordinary type unchanged.
+  function(qwen4_frost_dispatch target source adapter)
+    foreach(symbol IN LISTS ARGN)
+      set_property(SOURCE "${qwen4_engine}/src/${source}" TARGET_DIRECTORY ${target}
+                   APPEND PROPERTY COMPILE_DEFINITIONS "${symbol}=stock_${symbol}")
+    endforeach()
+    target_sources(${target} PRIVATE "${qwen4_engine}/src/q4_lite/${adapter}")
+  endfunction()
+  qwen4_frost_dispatch(strata_kernels_cpu kernels/cpu/native_expert.cpp frost_cpu.cpp
+    native_fmt native_fmt_asym native_gu_rows native_down_rows native_gu_rows_invariant native_down_rows_invariant)
+  qwen4_frost_dispatch(strata_kernels kernels/cuda/iq_kernels.cu frost_decode.cu
+    native_expert_supported native_expert_layout native_expert_grouped iq_row_bytes)
+  qwen4_frost_dispatch(strata_pf_own prefill/moe_fused_iq.cu frost_prompt.cu
+    native_supported experts_native)
+endif()
+
+if(COMMAND tundra_modular_test AND TUNDRA_MODULAR_TESTS)
+  tundra_modular_test(frost_host_test SOURCES frost_host_test.cpp LIBS tundra_adapter_qwen4)
+  if(TUNDRA_MODULAR_CUDA AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    tundra_modular_test(frost_gpu_test GPU SOURCES frost_gpu_test.cu LIBS CUDA::cudart)
+  endif()
+endif()

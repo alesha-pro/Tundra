@@ -3,6 +3,7 @@ namespace glimmer::draft {
 __global__ void accept(State* s,const int* ids,const int* target,RoundOutput* out){
     RoundOutput r{};
     for(int i=0;i<M && !s->stopped && s->remaining>0;i++){
+        s->path_indices[r.count]=static_cast<int8_t>(i);
         int next=target[i];
         r.emitted_ids[r.count++]=next;
         s->anchor=next;
@@ -17,8 +18,36 @@ __global__ void accept(State* s,const int* ids,const int* target,RoundOutput* ou
     r.stop_flag=s->stopped|=(s->remaining<=0);
     *out=r;
 }
+__global__ void accept_tree(State* s,const TreePlan* plan,const int* target,RoundOutput* out){
+    RoundOutput r{};
+    int u=0;
+    const int n=plan->count<MAX_TREE_N?plan->count:MAX_TREE_N;
+    while(!s->stopped && s->remaining>0 && r.count<M){
+        s->path_indices[r.count]=static_cast<int8_t>(u);
+        int next=target[u];
+        r.emitted_ids[r.count++]=next;
+        s->anchor=next;
+        --s->remaining;
+        if(next==200001 || next==200008 || !s->remaining){s->stopped=1;break;}
+        int child=-1;
+        for(int v=u+1;v<n;++v){
+            if(plan->parent[v]==u && plan->ids[v]==next){child=v;break;}
+        }
+        if(child<0)break;
+        u=child;
+    }
+    s->committed_count=r.count;
+    s->commit_k=r.count-1;
+    s->pos+=r.count;
+    r.pos=s->pos;
+    r.stop_flag=s->stopped|=(s->remaining<=0);
+    *out=r;
+}
 void commit(State* s,const int* ids,const int* target,RoundOutput* out,cudaStream_t stream){
     accept<<<1,1,0,stream>>>(s,ids,target,out);
+}
+void commit_tree(State* s,const TreePlan* plan,const int* target,RoundOutput* out,cudaStream_t stream){
+    accept_tree<<<1,1,0,stream>>>(s,plan,target,out);
 }
 cudaError_t Round::capture(const Model& m,const Ops& o,State* s,B* taps,Cache* c,Scratch* w,RoundOutput* out,RoundOutput* host,cudaStream_t stream){
     if(!o.linear||!o.embed||!o.head||!o.verify||!o.publish)return cudaErrorInvalidValue;

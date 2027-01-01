@@ -2,6 +2,7 @@
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "../own/lowbit.hpp"
 
 namespace strata::hy41_flash::sm86::window {
 
@@ -106,6 +107,64 @@ __device__ __forceinline__ void q6(const char* base, const char* x, int width, i
     }
 }
 
+// All lanes read the same four table words. Index them with byte
+// permutations instead of issuing divergent constant-memory reads.
+template<int Base>
+__device__ __forceinline__ unsigned iq4_table() {
+    unsigned v = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        v |= unsigned(static_cast<unsigned char>(kvalues_iq4nl[Base+j])) << (8*j);
+    return v;
+}
+
+__device__ __forceinline__ int iq4_codes(unsigned q) {
+    q &= 0x0f0f0f0fu;
+    const unsigned selector = __byte_perm(q | (q >> 4), 0, 0x4420);
+    const unsigned lo = __byte_perm(iq4_table<0>(), iq4_table<4>(), selector);
+    const unsigned hi = __byte_perm(iq4_table<8>(), iq4_table<12>(), selector);
+    const unsigned mask = ((q >> 3) & 0x01010101u) * 255u;
+    return int((lo & ~mask) | (hi & mask));
+}
+
+template<int C, int R>
+__device__ __forceinline__ void iq4(const char* base, const char* x, int width, int lane, float (&accum)[R][C]) {
+    // Preserve the lane, subblock and FMA order of the generic product.
+    const int i = lane % 8;
+    #pragma unroll 1
+    for (int sb = 0; sb < width/256; ++sb) {
+        uint2 hdr[R];
+        #pragma unroll
+        for (int z = 0; z < R; ++z)
+            hdr[z] = *reinterpret_cast<const uint2*>(base + (z*(width/256)+sb)*136);
+        #pragma unroll
+        for (int g = lane/8; g < 8; g += 4) {
+            int q[R], scale[R];
+            float d[R];
+            #pragma unroll
+            for (int z = 0; z < R; ++z) {
+                const char* p = base + (z*(width/256)+sb)*136;
+                const unsigned word = reinterpret_cast<const unsigned*>(p+8+16*g)[i%4];
+                q[z] = iq4_codes(word >> (4*(i/4)));
+                d[z] = __half2float(__ushort_as_half(hdr[z].x));
+                scale[z] = int(((hdr[z].y >> (4*g)) & 15) | (((hdr[z].x >> (16+2*g)) & 3) << 4)) - 32;
+            }
+            const int block = 8*sb+g;
+            #pragma unroll
+            for (int j = 0; j < C; ++j) {
+                const char* col = x + j*(width + width/4);
+                const float ds = reinterpret_cast<const float*>(col+width)[block];
+                const int v = reinterpret_cast<const int*>(col)[8*block+i];
+                #pragma unroll
+                for (int z = 0; z < R; ++z) {
+                    const int prod = __dp4a(q[z], v, 0)*scale[z];
+                    accum[z][j] = __fmaf_rn(float(prod), __fmul_rn(d[z],ds), accum[z][j]);
+                }
+            }
+        }
+    }
+}
+
 // For eight columns, fixed strides free enough address registers to
 // share the activation loads across four weight rows without spilling.
 // The dispatcher requires whole output tiles (16 rows for C=8, else 8).
@@ -116,9 +175,10 @@ void project(const char* w, const char* x, float* y, int dynamic_width, int rows
     const int width = Width ? Width : dynamic_width;
     const int row = (blockIdx.x*4 + threadIdx.x/32)*R;
     const int lane = threadIdx.x%32;
-    w += row*(width/256)*(Type == 12 ? 144 : 210);
+    w += row*(width/256)*(Type == 12 ? 144 : Type == 23 ? 136 : 210);
     float accum[R][C] = {};
     if constexpr (Type == 12) q4(w, x, width, lane, accum);
+    else if constexpr (Type == 23) iq4(w, x, width, lane, accum);
     else q6(w, x, width, lane, accum);
     #pragma unroll
     for (int z = 0; z < R; ++z) {
@@ -139,7 +199,8 @@ void project(const char* w, const char* x, float* y, int dynamic_width, int rows
 template<int C, int Width = 0>
 inline void launch(int type, const void* w, const void* x, float* y, int width, int rows, void* stream) {
     constexpr int tile = C == 8 ? 16 : 8;
-    auto kernel = type == 12 ? project<12, C, Width> : project<14, C, Width>;
+    auto kernel = type == 12 ? project<12, C, Width> :
+                  type == 23 ? project<23, C, Width> : project<14, C, Width>;
     kernel<<<rows/tile, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const char*>(w), static_cast<const char*>(x), y, width, rows);
 }
@@ -160,6 +221,7 @@ inline void apply(int type, const void* w, const void* x, float* y,
                 case 3072: return launch<8, 3072>(type, w, x, y, width, rows, stream);
                 case 8192: return launch<8, 8192>(type, w, x, y, width, rows, stream);
                 case 16384: return launch<8, 16384>(type, w, x, y, width, rows, stream);
+                default: return launch<8>(type, w, x, y, width, rows, stream);
             }
     }
 }

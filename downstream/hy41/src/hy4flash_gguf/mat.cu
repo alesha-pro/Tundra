@@ -5,6 +5,7 @@
 #include "teacher_fp32.hpp"
 
 #include "strata/hy41/own_decode.hpp"
+#include "strata/tp/sharded_head.hpp"
 #ifdef STRATA_HY41_SM86_MOE
 #include "own/dfly_q8.cuh"
 #include "pgemm/sm86_window.cuh"
@@ -518,6 +519,25 @@ bool concat_prompt(const MatIn& input, int type, const void* a, int na, const vo
     return x16 && mc->gemm->joined(x16, type, a, na, b, nb, tmp, tokens, width);
 }
 
+bool mat_window_supported(int type) {
+    return own::mmvq_supported(type) || type == 23;
+}
+
+void mat_decode(int type, const void* w, const void* q8, float* y, int n_in, int n_out, int T, void* stream) {
+#ifdef STRATA_HY41_SM86_MOE
+    if (type == 23 && T >= 1 && T <= 8 && n_in % 256 == 0 && n_out % 16 == 0 &&
+        !(reinterpret_cast<uintptr_t>(w) % 8) && !(reinterpret_cast<uintptr_t>(q8) % 4))
+        return sm86::window::apply(type, w, q8, y, n_in, n_out, T, stream);
+#endif
+    if (own::mmvq_supported(type)) {
+        own::mmvq(type, w, q8, y, n_in, n_out, T, stream);
+    } else if (tp::head_supported(type) && !tp::head_float_input(type)) {
+        tp::head_product(type, w, q8, y, n_in, n_out, T, stream);
+    } else {
+        throw std::invalid_argument("mat_apply: unsupported weight type " + std::to_string(type));
+    }
+}
+
 void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int64_t n_in,
                std::int64_t n_out, int T, void* stream, unsigned site) {
     if (teacher_fp32 && ggml_type != 0)
@@ -547,7 +567,7 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
     if (decode_equivalent && T>1 && T<=8 && ggml_type!=30 && ggml_type!=0) {
         // The own matvec gives every column the bits of a single-column call (the multi-column contract), so the
         // T columns are one launch.
-        own::mmvq(ggml_type,w,x.q8,y,(int)n_in,(int)n_out,T,stream);
+        mat_decode(ggml_type,w,x.q8,y,(int)n_in,(int)n_out,T,stream);
         return;
     }
     if (ggml_type == 0) {
@@ -569,7 +589,7 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
     // Keep short decode projections on MMVQ.
     const bool gemm_ok = mat_gemm_path(x.mc, T, site) && stream == x.mc->stream;
     if (!gemm_ok || (x.f16 == nullptr && x.f32 == nullptr)) {
-        own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
+        mat_decode(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;
     }
     // ---- MMQ FIRST, when it covers this matrix: the weight stays quantised and nothing is dequantised.
@@ -579,11 +599,11 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
     // The token-major FP16 rows match the GEMM input layout without a transpose.
     const std::uint16_t* f16 = x.f16 != nullptr ? x.f16 : prep(x.mc, x.f32, n_in, T, stream);
     if (f16 == nullptr) {
-        own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
+        mat_decode(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;
     }
     if (!x.mc->gemm->native(f16, ggml_type, w, y, T, n_out, n_in))
-        own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
+        mat_decode(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
 }
 
 bool mat_ctx_require_prefill(MatCtx* mc, void* stream, std::string& err) {

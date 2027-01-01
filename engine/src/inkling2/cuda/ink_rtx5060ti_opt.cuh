@@ -133,10 +133,11 @@ __global__ void __launch_bounds__(256) k_ink_sconv4_multichain(
     const float* __restrict__ h_pool,      // [max_slots, 3, C] (read-only during verify!)
     const int32_t* __restrict__ slot_ids,  // [B]
     float* __restrict__ dst,               // [B * K, C]
-    uint16_t* __restrict__ stage_in,       // [B, K, kInkSconvCh] (mapped host BF16!)
+    uint16_t* __restrict__ stage_in,       // [B, K, kInkSconvCh] (BF16) or nullptr
     int ch_off,
     int B, int K, int C, int nh,
-    bool add_to_out) {
+    bool add_to_out,
+    float* __restrict__ stage_in_f32 = nullptr) { // [B, K, kInkSconvCh] (FP32 exact) or nullptr
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int b = blockIdx.y;
     if (c >= C || b >= B) return;
@@ -153,7 +154,9 @@ __global__ void __launch_bounds__(256) k_ink_sconv4_multichain(
         const int m = b * K + k;
         const size_t oi = (size_t)m * C + c;
         const float x = src[oi];
-        if (stage_in) {
+        if (stage_in_f32) {
+            stage_in_f32[((size_t)b * K + k) * kInkSconvCh + (ch_off + c)] = x;
+        } else if (stage_in) {
             stage_in[((size_t)b * K + k) * kInkSconvCh + (ch_off + c)] = __bfloat16_as_ushort(__float2bfloat16_rn(x));
         }
         float acc = __fmul_rn(h0, sw.x);
@@ -178,10 +181,11 @@ __global__ void __launch_bounds__(256) k_ink_sconv4_multichain(
 /// Grid = dim3(48, 4, B), Block = 256.
 __global__ void __launch_bounds__(256) k_ink_commit_sconv_multichain(
     float* const* __restrict__ sconv_pools, // [48]
-    const uint16_t* __restrict__ stage_in,  // [48, B, K, kInkSconvCh] BF16
+    const uint16_t* __restrict__ stage_in,  // [48, B, K, kInkSconvCh] BF16 or nullptr
     const int32_t* __restrict__ slot_ids,   // [B]
     const int32_t* __restrict__ n_acc_arr,  // [B] (1..K)
-    int B, int K, int max_slots) {
+    int B, int K, int max_slots,
+    const float* __restrict__ stage_in_f32 = nullptr) { // [48, B, K, kInkSconvCh] FP32 exact or nullptr
     const int v    = blockIdx.x;
     const int strm = blockIdx.y;
     const int b    = blockIdx.z;
@@ -197,24 +201,29 @@ __global__ void __launch_bounds__(256) k_ink_commit_sconv_multichain(
     const int sl     = slot_ids[b];
 
     float* hp = sconv_pools[v] + (size_t)ch_off * 3 * max_slots + (size_t)sl * 3 * C;
-    const uint16_t* sb = stage_in + ((size_t)v * B + b) * (size_t)K * kInkSconvCh + ch_off;
+    const size_t stg_base = ((size_t)v * B + b) * (size_t)K * kInkSconvCh + ch_off;
+    const float* sbf    = stage_in_f32 ? (stage_in_f32 + stg_base) : nullptr;
+    const uint16_t* sb  = stage_in     ? (stage_in     + stg_base) : nullptr;
+    auto rd = [&](int k, int c) -> float {
+        return sbf ? sbf[(size_t)k * kInkSconvCh + c] : bf16_to_f32(sb[(size_t)k * kInkSconvCh + c]);
+    };
 
     for (int c = tid; c < C; c += 256) {
         const float old1 = hp[1 * C + c];
         const float old2 = hp[2 * C + c];
         float nh0, nh1, nh2;
         if (na >= 3) {
-            nh0 = bf16_to_f32(sb[(size_t)(na - 3) * kInkSconvCh + c]);
-            nh1 = bf16_to_f32(sb[(size_t)(na - 2) * kInkSconvCh + c]);
-            nh2 = bf16_to_f32(sb[(size_t)(na - 1) * kInkSconvCh + c]);
+            nh0 = rd(na - 3, c);
+            nh1 = rd(na - 2, c);
+            nh2 = rd(na - 1, c);
         } else if (na == 2) {
             nh0 = old2;
-            nh1 = bf16_to_f32(sb[0 * kInkSconvCh + c]);
-            nh2 = bf16_to_f32(sb[1 * kInkSconvCh + c]);
+            nh1 = rd(0, c);
+            nh2 = rd(1, c);
         } else {
             nh0 = old1;
             nh1 = old2;
-            nh2 = bf16_to_f32(sb[0 * kInkSconvCh + c]);
+            nh2 = rd(0, c);
         }
         hp[0 * C + c] = nh0;
         hp[1 * C + c] = nh1;
@@ -230,9 +239,10 @@ __global__ void __launch_bounds__(256) k_ink_moe_reduce8_sconv_multichain(
     const float* __restrict__ h_pool,      // [max_slots, 3, 2304] (read-only during verify!)
     const int32_t* __restrict__ slot_ids,  // [B]
     float* __restrict__ dst,               // [B * K, 2304] in/out (+=)
-    uint16_t* __restrict__ stage_in,       // [B, K, kInkSconvCh] BF16
+    uint16_t* __restrict__ stage_in,       // [B, K, kInkSconvCh] BF16 or nullptr
     int ch_off,
-    int B, int K) {
+    int B, int K,
+    float* __restrict__ stage_in_f32 = nullptr) { // [B, K, kInkSconvCh] FP32 exact or nullptr
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int b = blockIdx.y;
     if (c >= kInkHidden || b >= B) return;
@@ -250,16 +260,19 @@ __global__ void __launch_bounds__(256) k_ink_moe_reduce8_sconv_multichain(
         float x = 0.0f;
 #pragma unroll
         for (int t = 0; t < kInkTopK; ++t) x += y_pair[yp_base + (size_t)t * kInkHidden];
-        if (stage_in) {
+        if (stage_in_f32) {
+            stage_in_f32[((size_t)b * K + k) * kInkSconvCh + (ch_off + c)] = x;
+        } else if (stage_in) {
             stage_in[((size_t)b * K + k) * kInkSconvCh + (ch_off + c)] = __bfloat16_as_ushort(__float2bfloat16_rn(x));
         }
-        float acc = __fmul_rn(h0, sw.x);
-        acc = __fadd_rn(acc, __fmul_rn(h1, sw.y));
-        acc = __fadd_rn(acc, __fmul_rn(h2, sw.z));
-        acc = __fadd_rn(acc, __fmul_rn(x,  sw.w));
+        // Match k_ink_moe_reduce8_sconv_batched's exact compiled FMUL/FFMA/FADD sequence (separate final FMUL + FADD).
+        float acc = __fmul_rn(sw.y, h1);
+        acc = fmaf(sw.x, h0, acc);
+        acc = fmaf(sw.z, h2, acc);
+        acc = fmaf(x, sw.w, acc);
         const float res = __fmul_rn(__fadd_rn(x, acc), scale);
         const size_t oi = (size_t)m * kInkHidden + c;
-        dst[oi] = __fadd_rn(dst[oi], res);
+        dst[oi] = __fadd_rn(res, dst[oi]);
         h0 = h1; h1 = h2; h2 = x;
     }
 }
@@ -292,9 +305,9 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_multichain(
     const int k_end = q_max + 1;
     const float scale = 0.08838834764831845f;
 
-    __shared__ float s_q[MAX_K][3][kInkHeadDim];
-    __shared__ __half2 s_k[16][kInkHeadDim / 2];
-    __shared__ __half2 s_v[16][kInkHeadDim / 2];
+    __shared__ float  s_q[MAX_K][3][kInkHeadDim];
+    __shared__ float4 s_k[16][32];
+    __shared__ float4 s_v[16][32];
 
     const int nq_vecs = K * 3;
     for (int idx = warp; idx < nq_vecs; idx += 4) {
@@ -332,10 +345,8 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_multichain(
             const int p_idx = kv.is_swa ? (kp % kv.cap_pos) : kp;
             float4 kv4, vv4;
             ink_kv_load4(kv, sl, p_idx, kh, lane, kv4, vv4);
-            s_k[j][lane * 2 + 0] = __float22half2_rn(make_float2(kv4.x, kv4.y));
-            s_k[j][lane * 2 + 1] = __float22half2_rn(make_float2(kv4.z, kv4.w));
-            s_v[j][lane * 2 + 0] = __float22half2_rn(make_float2(vv4.x, vv4.y));
-            s_v[j][lane * 2 + 1] = __float22half2_rn(make_float2(vv4.z, vv4.w));
+            s_k[j][lane] = kv4;
+            s_v[j][lane] = vv4;
         }
         __syncthreads();
 
@@ -356,22 +367,20 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_multichain(
             const int j_hi = min(nt, qp - kt + 1);
             for (int j = j_lo; j < j_hi; ++j) {
                 const int kp = kt + j;
-                const float2 k01 = __half22float2(s_k[j][lane * 2 + 0]);
-                const float2 k23 = __half22float2(s_k[j][lane * 2 + 1]);
-                float dot = qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y;
+                const float4 kv4 = s_k[j][lane];
+                float dot = qv.x * kv4.x + qv.y * kv4.y + qv.z * kv4.z + qv.w * kv4.w;
                 dot = warp_sum(dot) * scale;
                 const int dist = min(qp - kp, kInkRelExtent);
                 dot += rt[dist];
                 const float mn = fmaxf(mw, dot);
                 const float al = __expf(mw - mn);
                 const float p  = __expf(dot - mn);
-                const float2 v01 = __half22float2(s_v[j][lane * 2 + 0]);
-                const float2 v23 = __half22float2(s_v[j][lane * 2 + 1]);
+                const float4 vv4 = s_v[j][lane];
                 lw = lw * al + p;
-                o0 = o0 * al + p * v01.x;
-                o1 = o1 * al + p * v01.y;
-                o2 = o2 * al + p * v23.x;
-                o3 = o3 * al + p * v23.y;
+                o0 = o0 * al + p * vv4.x;
+                o1 = o1 * al + p * vv4.y;
+                o2 = o2 * al + p * vv4.z;
+                o3 = o3 * al + p * vv4.w;
                 mw = mn;
             }
             mq[qi] = mw; lq[qi] = lw;
@@ -559,7 +568,8 @@ __global__ void __launch_bounds__(256) k_dspark_mix_taps_ring_slots(
     const int32_t* __restrict__ slots,  // [M] (null -> slot0)
     int slot0,
     const int32_t* __restrict__ pos,    // [M]
-    int ring_cap, int M) {
+    int ring_cap, int M,
+    const int32_t* __restrict__ src_rows = nullptr) { // optional [M] row indices into tap0..3
     const int m = blockIdx.x;
     if (m >= M) return;
     const int tid = threadIdx.x;
@@ -574,7 +584,8 @@ __global__ void __launch_bounds__(256) k_dspark_mix_taps_ring_slots(
     __syncthreads();
     const int sl = slots ? slots[m] : slot0;
     const int p  = pos[m];
-    const size_t src_off = (size_t)m * kInkHidden;
+    const int sm = src_rows ? src_rows[m] : m;
+    const size_t src_off = (size_t)sm * kInkHidden;
     const int dst_idx = p % ring_cap;
     float* dst = out_ring + ((size_t)sl * ring_cap + dst_idx) * kInkHidden;
     float ss = 0.0f;
@@ -1151,7 +1162,8 @@ __global__ void __launch_bounds__(256) k_dspark_score_cand_dp4a_slots(
     }
 }
 
-/// Batched Top-1 argmax over K_cand scores for B slots -> writes draft token `out_draft[b, step_s]` and `prev_toks[b]`!
+/// Batched Top-1 argmax over K_cand scores for B slots -> writes draft token `out_draft[b, step_s]`, `prev_toks[b]`,
+/// and optional top-1 softmax probability `out_probs[b, step_s]` for adaptive confidence draft length!
 /// Grid = B, Block = 256.
 __global__ void __launch_bounds__(256) k_dspark_top1_reduce_slots(
     const float* __restrict__ cand_scores, // [B, K_cand]
@@ -1161,7 +1173,8 @@ __global__ void __launch_bounds__(256) k_dspark_top1_reduce_slots(
     int K_cand,
     int B,
     int32_t* __restrict__ prev_toks,       // [B] out
-    int32_t* __restrict__ out_drafts) {    // [B, 7] out
+    int32_t* __restrict__ out_drafts,      // [B, 7] out
+    float* __restrict__ out_probs = nullptr) { // [B, 7] optional out (top-1 softmax prob over K_cand)
     const int b = blockIdx.x;
     if (b >= B) return;
     const int tid = threadIdx.x;
@@ -1185,6 +1198,7 @@ __global__ void __launch_bounds__(256) k_dspark_top1_reduce_slots(
     }
     __shared__ float sm_v[8];
     __shared__ int32_t sm_i[8];
+    __shared__ float s_best;
     if (lane == 0) { sm_v[warp] = bv; sm_i[warp] = bi; }
     __syncthreads();
     if (tid == 0) {
@@ -1193,8 +1207,23 @@ __global__ void __launch_bounds__(256) k_dspark_top1_reduce_slots(
         for (int w = 1; w < 8; ++w) {
             if (sm_v[w] > best || (sm_v[w] == best && sm_i[w] < best_i)) { best = sm_v[w]; best_i = sm_i[w]; }
         }
+        s_best = best;
         prev_toks[b] = best_i;
         out_drafts[(size_t)b * 7 + step_s] = best_i;
+    }
+    if (out_probs) {
+        __syncthreads();
+        const float best = s_best;
+        float se = 0.0f;
+        for (int k = tid; k < K_cand; k += 256) se += __expf(sc[k] - best);
+        se = warp_sum(se);
+        if (lane == 0) sm_v[warp] = se;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) tot += sm_v[w];
+            out_probs[(size_t)b * 7 + step_s] = 1.0f / fmaxf(tot, 1.0f);
+        }
     }
 }
 
@@ -2987,7 +3016,8 @@ __device__ __forceinline__ void ink_post_qkv_multichain_impl(
     const InkKvVisitDesc& sdesc,
     bool write_sdesc,
     bool is_global,
-    int B, int K) {
+    int B, int K,
+    float* __restrict__ stage_sconv_f32 = nullptr) {
     const int b   = blockIdx.y;
     const int blk = blockIdx.x;
     const int tid = threadIdx.x;
@@ -3037,7 +3067,9 @@ __device__ __forceinline__ void ink_post_qkv_multichain_impl(
         for (int k = 0; k < K; ++k) {
             const int m = b * K + k;
             const float cur = raw[(size_t)m * kInkKVDim + c];
-            if (stage_sconv) {
+            if (stage_sconv_f32) {
+                stage_sconv_f32[(size_t)m * kInkSconvCh + ch_off + c] = cur;
+            } else if (stage_sconv) {
                 stage_sconv[(size_t)m * kInkSconvCh + ch_off + c] = __bfloat16_as_ushort(__float2bfloat16_rn(cur));
             }
             float acc = h0 * sw.x + h1 * sw.y + h2 * sw.z + cur * sw.w;
@@ -3083,9 +3115,11 @@ __device__ __forceinline__ void ink_post_qkv_multichain_impl(
                 }
             }
         }
-        hist[0 * kInkKVDim + c] = h0;
-        hist[1 * kInkKVDim + c] = h1;
-        hist[2 * kInkKVDim + c] = h2;
+        if (!stage_sconv && !stage_sconv_f32) {
+            hist[0 * kInkKVDim + c] = h0;
+            hist[1 * kInkKVDim + c] = h1;
+            hist[2 * kInkKVDim + c] = h2;
+        }
     } else if (blk < 43) {
         // Pack 8 R-heads (8 x 16 = 128 threads, 100% active!) per CTA -> 43 CTAs/slot instead of 64!
         const int h = (blk - 40) * 8 + (tid >> 4);
@@ -3135,11 +3169,12 @@ __global__ void __launch_bounds__(128) k_ink_post_qkv_multichain_t(
     InkKvVisitDesc sdesc,
     bool write_sdesc,
     bool is_global,
-    int B, int K) {
+    int B, int K,
+    float* __restrict__ stage_sconv_f32 = nullptr) {
     ink_post_qkv_multichain_impl<FMT>(
         q, q_scale, q_scale_elems, k_raw, v_raw, sw_k, sw_v, k_dyn, v_dyn,
         hist_k_pool, hist_v_pool, stage_sconv, r, r_scale, r_scale_elems,
-        slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K);
+        slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K, stage_sconv_f32);
 }
 
 __global__ void __launch_bounds__(128) k_ink_post_qkv_multichain(
@@ -3162,11 +3197,12 @@ __global__ void __launch_bounds__(128) k_ink_post_qkv_multichain(
     InkKvVisitDesc sdesc,
     bool write_sdesc,
     bool is_global,
-    int B, int K) {
+    int B, int K,
+    float* __restrict__ stage_sconv_f32 = nullptr) {
     ink_post_qkv_multichain_impl<-1>(
         q, q_scale, q_scale_elems, k_raw, v_raw, sw_k, sw_v, k_dyn, v_dyn,
         hist_k_pool, hist_v_pool, stage_sconv, r, r_scale, r_scale_elems,
-        slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K);
+        slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K, stage_sconv_f32);
 }
 
 template <int FMT>
@@ -3177,11 +3213,12 @@ inline void ink_post_qkv_multichain_launch_one(
     const float* k_dyn, const float* v_dyn, float* hist_k_pool, float* hist_v_pool,
     uint16_t* stage_sconv, float* r, const float* r_scale, int r_scale_elems,
     const int32_t* slot_ids, const int32_t* base_pos,
-    InkKvVisitDesc kv, InkKvVisitDesc sdesc, bool write_sdesc, bool is_global, int B, int K) {
+    InkKvVisitDesc kv, InkKvVisitDesc sdesc, bool write_sdesc, bool is_global, int B, int K,
+    float* stage_sconv_f32 = nullptr) {
     k_ink_post_qkv_multichain_t<FMT><<<g, 128, 0, st>>>(
         q, q_scale, q_scale_elems, k_raw, v_raw, sw_k, sw_v, k_dyn, v_dyn,
         hist_k_pool, hist_v_pool, stage_sconv, r, r_scale, r_scale_elems,
-        slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K);
+        slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K, stage_sconv_f32);
 }
 
 inline void launch_ink_post_qkv_multichain(
@@ -3191,17 +3228,18 @@ inline void launch_ink_post_qkv_multichain(
     const float* k_dyn, const float* v_dyn, float* hist_k_pool, float* hist_v_pool,
     uint16_t* stage_sconv, float* r, const float* r_scale, int r_scale_elems,
     const int32_t* slot_ids, const int32_t* base_pos,
-    InkKvVisitDesc kv, InkKvVisitDesc sdesc, bool write_sdesc, bool is_global, int B, int K) {
+    InkKvVisitDesc kv, InkKvVisitDesc sdesc, bool write_sdesc, bool is_global, int B, int K,
+    float* stage_sconv_f32 = nullptr) {
     INK_KV_DISPATCH_EXT_FMT(
         kv.kv_fmt,
         (k_ink_post_qkv_multichain<<<g, 128, 0, st>>>(
             q, q_scale, q_scale_elems, k_raw, v_raw, sw_k, sw_v, k_dyn, v_dyn,
             hist_k_pool, hist_v_pool, stage_sconv, r, r_scale, r_scale_elems,
-            slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K)),
+            slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K, stage_sconv_f32)),
         ink_post_qkv_multichain_launch_one,
         g, st, q, q_scale, q_scale_elems, k_raw, v_raw, sw_k, sw_v, k_dyn, v_dyn,
         hist_k_pool, hist_v_pool, stage_sconv, r, r_scale, r_scale_elems,
-        slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K);
+        slot_ids, base_pos, kv, sdesc, write_sdesc, is_global, B, K, stage_sconv_f32);
 }
 
 }  // namespace strata::ink

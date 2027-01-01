@@ -9,6 +9,11 @@
 #include "ds4_direct_gguf.hpp"
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_q10_cpu.hpp"
+#include "ds4_lane.hpp"
+#include "ds4_plan.hpp"
+#include "strata/quant/dot.hpp"
+#include "strata/quant/dequant.hpp"
+#include <chrono>
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/types.hpp"
@@ -372,6 +377,114 @@ bool write_safetensors_bf16(const fs::path& path, const std::string& tname, uint
     return (bool) f;
 }
 
+void test_plan() {
+    using namespace strata::ds4;
+    using namespace gguf;
+    for (int mask = 0; mask < 8; ++mask) {
+        const bool y = mask & 1, bw = mask & 2, z = mask & 4;
+        CHECK(select_lane("auto", y, bw, z) == (!y ? Lane::base : bw && z ? Lane::avx512 : Lane::avx2), "auto");
+        CHECK(select_lane("avx2", y, bw, z) == (y ? Lane::avx2 : Lane::base), "avx2");
+        CHECK(select_lane("skx", y, bw, z) == (!y ? Lane::base : bw ? Lane::skx : Lane::avx2), "skx");
+    }
+    for (int nc : {2, 3, 4}) {
+        std::vector<int> ids, split(nc, 40 / nc);
+        split.back() += 40 % nc;
+        CHECK(plan::devices(ids, nc, 4) && int(ids.size()) == nc, "card count");
+        CHECK(plan::partition(split, nc, 40), "layer split");
+        split.back()++;
+        CHECK(!plan::partition(split, nc, 40), "layer overflow");
+        ids.back() = 0;
+        CHECK(!plan::devices(ids, nc, 4), "duplicate card");
+        CHECK(plan::width(nc, nc, 2304, 256, 128) == (nc == 3 ? 3 : 1), "IQ partial block");
+        CHECK(plan::width(nc, nc, 2304, 32, 32) == nc, "MX split");
+        CHECK(plan::attention_width(nc, 64, 8) == (nc == 3 ? 2 : nc), "attention split");
+    }
+    std::vector<int> tmp;
+    for (auto s : {"", "-1", "3,", "1,,2", "2garbage", "2147483648"})
+        CHECK(!plan::list(s, tmp), "bad list: %s", s);
+    CHECK(!plan::devices(tmp, 4, 3) && !plan::width(3, 3, 2304, 256, 0), "planner limits");
+    CHECK(!plan::fits(9, 1, 10) && plan::fits(11, 1, 10) && !plan::fits(UINT64_MAX, 1, 1) &&
+          !plan::fits(10, UINT64_MAX, 1), "memory underflow");
+    for (int ctx : {262144, 1048576}) for (int ratio : {1, 4, 128}) for (size_t row : {80, 288, 1024}) {
+        const size_t bytes = (size_t(ctx / ratio + 1) * row) & ~size_t(255);
+        // No large allocation: test capacity arithmetic separately from the actual loan below.
+        plan::Tail t{nullptr, bytes, row, ratio};
+        int64_t ctx_limit = ctx;
+        const size_t slot = 9175040, n = t.capacity(slot);
+        CHECK(bytes - n * slot >= (plan::base / ratio + 1) * row && !t.take(n + 1, slot, ctx_limit),
+              "loan exceeds the tail");
+    }
+    std::vector<uint8_t> slab(65536, 0x5a);
+    for (int round = 0; round < 16; ++round) {
+        int64_t limit = 1048576;
+        plan::Tail t{slab.data(), slab.size(), 80, 128};
+        const size_t n = t.capacity(256);
+        auto* ptr = t.take(n, 256, limit);
+        CHECK(ptr && limit >= plan::base && size_t(ptr - slab.data()) >= size_t(limit / 128 + 1) * 80,
+              "loan crossed KV prefix");
+        std::memset(ptr, round, 256 * n);
+        CHECK(ptr[-1] == 0x5a && !t.take(1, 256, limit), "loan alias");
+        std::memset(ptr, 0, 256 * n);
+    }
+    std::printf("  [ISA, guard, 2/3/4 devices, 256K/1M KV tails] checked\n");
+}
+
+void test_iq_lane() {
+    using namespace strata;
+    using namespace ds4::gguf;
+    std::mt19937 rng(1214);
+    constexpr int rows = 129;
+    for (int type : {16, 18}) for (int n : {256, 2304, 5120}) {
+        IqCpu fmt;
+        std::string err;
+        CHECK(iq_cpu_fmt(type, type, n, n, fmt, err), "IQ format %s", err.c_str());
+        const size_t rb = fmt.d_row;
+        std::vector<uint8_t> w(rows * rb), act(fmt.h_bytes * 4);
+        for (auto& b : w) b = uint8_t(rng());
+        for (size_t off = 0; off < w.size(); off += type == 16 ? 66 : 98) {
+            const uint16_t h = kernels::f16_from_f32((1 + rng() % 47) * 0.0001f);
+            std::memcpy(w.data() + off, &h, 2);
+        }
+        const void* a[4];
+        float out[4][rows]{};
+        float* dst[] = {out[0], out[1], out[2], out[3]};
+        std::vector<float> x(n);
+        for (int t = 0; t < 4; ++t) {
+            for (float& f : x) f = float(int(rng() % 65537) - 32768) / 32768;
+            auto* p = act.data() + t * fmt.h_bytes;
+            iq_cpu_quant(fmt.d_act, x.data(), n, p);
+            if (t == 3) std::memset(p + 4, 128, 256);
+            a[t] = p;
+        }
+        const auto* ref = quant::dot_kernel(quant::Type(type), quant::default_arith(),
+                                             cpu_lane() == Lane::base ? quant::best_isa() : quant::Isa::Avx2);
+        CHECK(ref, "reference dot");
+        if (!ref) continue;
+        for (int nt : {1, 2, 4}) {
+            iq_cpu_down(fmt, w.data(), a, nt, dst, 1, rows);
+            for (int t = 0; t < nt; ++t) for (int r = 1; r < rows; ++r) {
+                float expected;
+                ref->fn(n, &expected, w.data() + r * rb, a[t]);
+                if (auto* direct = iq_lane_dot()) {
+                    float got;
+                    direct(type, n, &got, w.data() + r * rb, a[t]);
+                    CHECK(!std::memcmp(&expected, &got, 4), "direct IQ%d n=%d t=%d r=%d %.9g != %.9g",
+                          type, n, t, r, got, expected);
+                }
+                CHECK(!std::memcmp(&expected, &out[t][r], 4), "IQ%d n=%d t=%d r=%d %.9g != %.9g",
+                      type, n, t, r, out[t][r], expected);
+            }
+        }
+        const int iters = 100;
+        auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) iq_cpu_down(fmt, w.data(), a, 1, dst, 1, rows);
+        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        const char* names[] = {"base", "avx2", "skx", "avx512"};
+        std::printf("  [IQ%d n=%d %s] %.1f ns/row (128 hot rows)\n", type, n,
+                    names[int(cpu_lane())], 1000.0 * us / iters / (rows - 1));
+    }
+}
+
 void test_direct_gguf_and_3format_engram() {
     using namespace strata::ds4;
     const fs::path tmp = fs::temp_directory_path() / "strata_dsv41_direct_test";
@@ -585,6 +698,50 @@ void test_direct_gguf_and_3format_engram() {
         std::printf("  [Direct-GGUF + Official 1214 MXFP8 Safetensors (F8_E4M3+F8_E8M0)] PASS\n");
     }
 
+    // The index uses checkpoint names and byte offsets into a sibling binary.
+    {
+        GgufWriter w;
+        w.add_str("general.architecture", "deepseek41");
+        w.add_u32("deepseek41.block_count", 40);
+        w.add_u32_arr("deepseek41.attention.compress_ratios", std::vector<uint32_t>(40, 4));
+        w.add_tensor("token_embd.weight", {256, 16}, 30, std::vector<uint8_t>(16 * 256 * 2));
+        CHECK(w.write(tmp / "trunk.gguf"), "index trunk");
+        const auto index = tmp / "dspark-xs2.json";
+        for (int type : {16, 18}) {
+            const int bytes = type == 16 ? 66 : 98;
+            const std::string dtype = type == 16 ? "IQ2_XXS" : "IQ3_XXS";
+            std::ofstream file(index);
+            file << R"({"tensors":[)";
+            int off = 0;
+            auto add = [&](const std::string& name, std::string dt, int nb, int cols) {
+                if (off) file << ',';
+                file << "[\"" << name << "\",\"" << dt << "\"," << off << ',' << nb << ",[1," << cols << "]]";
+                off += nb;
+            };
+            for (int l = 0; l < 3; ++l) {
+                const auto p = "mtp." + std::to_string(l) + ".";
+                add(p + "attn.wq_a.weight", "BF16", 512, 256);
+                for (int e = 0; e < 128; ++e) for (auto part : {"w1", "w2", "w3"})
+                    add(p + "ffn.experts." + std::to_string(e) + "." + part + ".weight", dtype, bytes, 256);
+            }
+            file << "]}";
+            file.close();
+            const auto bin = tmp / "dspark-xs2.bin";
+            std::ofstream(bin, std::ios::binary).seekp(off - 1).put(0);
+            DirectLoadRequest req;
+            req.model_path = (tmp / "trunk.gguf").string();
+            req.dspark_path = type == 16 ? tmp.string() : index.string();
+            DirectPackData pack;
+            std::string err;
+            CHECK(load_direct_gguf(req, pack, err), "DSpark: %s", err.c_str());
+            const auto& last = pack.tensors["mtp.2.ffn.experts.127.w3.weight"];
+            CHECK(pack.has_dspark && last.dtype == dtype && last.off + last.bytes == uint64_t(off) &&
+                  pack.kv["dspark_target_layer_ids"] == "37,38,39", "DSpark native layout");
+            fs::resize_file(bin, off - 1);
+            CHECK(!load_direct_gguf(req, pack, err), "accepted truncated DSpark");
+        }
+        std::printf("  [DSpark IQ2_XXS/IQ3_XXS index + truncated binary] checked\n");
+    }
     fs::remove_all(tmp, ec);
 }
 
@@ -594,6 +751,8 @@ int main() {
     std::printf("Running strata-dsv41 cleanroom Q1_0 + Direct-GGUF + 3-format Engram tests...\n");
     test_q10_dequant_and_dot();
     test_q10_cpu_moe_lane();
+    test_plan();
+    test_iq_lane();
     test_direct_gguf_and_3format_engram();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);

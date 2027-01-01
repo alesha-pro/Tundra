@@ -4,12 +4,13 @@ title: "[Benchmark] "
 labels: ["benchmark"]
 body:
   - type: markdown
-    value: |
-      The title must start with **[Benchmark]**. Keep it, and add the GPU and model after it.
+    attributes:
+      value: |
+        The title must start with **[Benchmark]**. Keep it, and add the GPU and model after it.
 
-      To share a full report, follow the [community benchmark guide](https://github.com/alesha-pro/Tundra/blob/main/downstream/docs/BENCHMARKS.md) and open a results-only pull request. The standard protocol is a [draft](https://github.com/alesha-pro/Tundra/blob/main/downstream/docs/BENCHMARKS.md); existing tools do not implement it yet.
+        To share a full report, follow the [community benchmark guide](https://github.com/alesha-pro/Tundra/blob/main/downstream/docs/BENCHMARKS.md) and open a results-only pull request. The standard protocol is a [draft](https://github.com/alesha-pro/Tundra/blob/main/downstream/docs/BENCHMARKS.md); existing tools do not implement it yet.
 
-      Report only real measurements you produced yourself, including both decode and prefill numbers, poor results, and failed requests. Unverified estimates or AI-generated benchmark claims will be closed.
+        Report only real measurements you produced yourself, including both decode and prefill numbers, poor results, and failed requests. Unverified estimates or AI-generated benchmark claims will be closed.
   - type: dropdown
     id: model-family
     attributes:

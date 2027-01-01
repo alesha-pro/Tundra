@@ -19,6 +19,7 @@ REVIEWED = {
     "check.yml",
     "docs.yml",
     "metal-build.yml",
+    "nightly.yml",
     "scripts-test.yml",
     "snapshot.yml",
     "terminal-minimal-server.yml",

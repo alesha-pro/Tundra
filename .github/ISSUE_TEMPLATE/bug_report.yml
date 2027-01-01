@@ -4,14 +4,15 @@ title: "[Area] "
 labels: ["bug"]
 body:
   - type: markdown
-    value: |
-      Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/alesha-pro/Tundra/blob/main/.github/CONTRIBUTING.md) first.
+    attributes:
+      value: |
+        Thanks for the report. Please read [CONTRIBUTING.md](https://github.com/alesha-pro/Tundra/blob/main/CONTRIBUTING.md) first.
 
-      Search the [open and closed issues](https://github.com/alesha-pro/Tundra/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
+        Search the [open and closed issues](https://github.com/alesha-pro/Tundra/issues?q=is%3Aissue) first: this may already be tracked, and new evidence belongs in that thread.
 
-      Write only what you observed yourself. Do not guess at steps, errors, hardware, or severity, and do not file batch issue dumps from automated static-analysis scans.
+        Write only what you observed yourself. Do not guess at steps, errors, hardware, or severity, and do not file batch issue dumps from automated static-analysis scans.
 
-      **The title must start with its area:** [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other]. Choose the same one below.
+        **The title must start with its area:** [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other]. Choose the same one below.
   - type: dropdown
     id: area
     attributes:
@@ -84,7 +85,7 @@ body:
     attributes:
       label: Tundra version
       description: "In the app: Settings > About. In the Terminal: `bin/tundra --version`. From source: the About tab of the web page, or `engine` in `GET /v1/status`, or the git commit."
-      placeholder: "Tundra 0.2.1"
+      placeholder: "Tundra 0.3.1"
     validations:
       required: true
   - type: input
@@ -113,7 +114,8 @@ body:
     validations:
       required: false
   - type: markdown
-    value: |
-      A couple of extras that help a lot:
+    attributes:
+      value: |
+        A couple of extras that help a lot:
 
-      - Check the [troubleshooting page](https://github.com/alesha-pro/Tundra/blob/main/downstream/docs/BUILDING.md) first, many reports are already solved there.
+        - Check the [troubleshooting page](https://github.com/alesha-pro/Tundra/blob/main/downstream/docs/BUILDING.md) first, many reports are already solved there.

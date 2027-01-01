@@ -46,10 +46,12 @@ __device__ __forceinline__ Codes read16(Ptr row, int k) {
         w.d = fp(p);
         #pragma unroll
         for (int a=0; a<4; ++a) w.q[a] = u32(p+2+h*16+4*a);
-    } else if constexpr (T == 16 || T == 18 || T == 22) {
+    } else if constexpr (T == 16 || T == 17 || T == 18 || T == 21 || T == 22) {
         unsigned bits = 0;
-        if constexpr (T == 22) {
-            w.d = fp(p) * (1 + 2 * ((p[74+i] >> (4*h)) & 15)) * 0.125f;
+        if constexpr (T == 17 || T == 22) {
+            w.d = fp(p) * (1 + 2 * ((p[(T == 17 ? 66 : 74)+i] >> (4*h)) & 15)) * 0.125f;
+        } else if constexpr (T == 21) {
+            w.d = fp(p) * (1 + 2 * ((p[106+i/2] >> (4*(i&1))) & 15));
         } else {
             bits = u32(p + (T == 16 ? 6 + 8*i : 66 + 4*i));
             w.d = fp(p) * (1 + 2 * (bits >> 28)) * (T == 16 ? 0.125f : 0.25f);
@@ -59,7 +61,17 @@ __device__ __forceinline__ Codes read16(Ptr row, int k) {
             int l = 2*h + a;
             unsigned sign;
             uint64_t mag;
-            if constexpr (T == 22) {
+            if constexpr (T == 17) {
+                int code = u16(p + 2 + 8*i + 2*l);
+                sign = ksigns_iq2xs[code >> 9];
+                mag = iq2xs_grid[code & 511];
+            } else if constexpr (T == 21) {
+                Ptr pair = p + 2 + 8*i + 2*l;
+                int high = p[66+i] >> (2*l);
+                sign = p[74+4*i+l];
+                mag = iq3s_grid[pair[0] + 256*(high & 1)] |
+                      (uint64_t(iq3s_grid[pair[1] + 128*(high & 2)]) << 32);
+            } else if constexpr (T == 22) {
                 sign = p[34+4*i+l];
                 int code = p[2+4*i+l] | (((p[66+i] >> (2*l)) & 3) << 8);
                 mag = iq2s_grid[code];
@@ -77,7 +89,10 @@ __device__ __forceinline__ Codes read16(Ptr row, int k) {
             }
         }
     } else {
-        if constexpr (T == 11) {
+        if constexpr (T == 10) {
+            w.d = fp(p+80) * (p[j] & 15);
+            w.bias = -fp(p+82) * (p[j] >> 4);
+        } else if constexpr (T == 11) {
             int s = ((p[96+j%8] >> (4*(j/8))) & 15) | (((p[104+j%4] >> (2*(j/4))) & 3) << 4);
             w.d = fp(p+108) * (s-32);
         } else if constexpr (T == 12 || T == 13) {
@@ -96,6 +111,9 @@ __device__ __forceinline__ Codes read16(Ptr row, int k) {
             int v = p[j%4] & 127, e = v>>3;
             w.d = v==127 ? 0.f : (e ? __int_as_float((e+119)<<23) * (1.f+(v&7)*0.125f)
                                     : (v&7)*0x1p-10f);
+        } else if constexpr (T == 41) {
+            p += 18*(i >> 2);
+            w.d = fp(p);
         }
         #pragma unroll
         for (int a=0; a<4; ++a) {
@@ -103,6 +121,8 @@ __device__ __forceinline__ Codes read16(Ptr row, int k) {
             #pragma unroll
             for (int b=0; b<4; ++b) {
                 int r=4*a+b, l=h*16+r, v;
+                if constexpr (T == 10)
+                    v = (p[16+32*(i/4)+l] >> (2*(i&3))) & 3;
                 if constexpr (T == 11)
                     v = ((p[32+32*(i/4)+l] >> (2*(i%4))) & 3) - (((p[l]>>i)&1) ? 0 : 4);
                 if constexpr (T == 12 || T == 13) {
@@ -114,6 +134,7 @@ __device__ __forceinline__ Codes read16(Ptr row, int k) {
                          | (((p[128+32*(i/4)+l] >> (2*(i%4))) & 3)<<4)) - 32;
                 if constexpr (T == 23) v = kvalues_iq4nl[(p[8+16*i+r] >> (4*h)) & 15];
                 if constexpr (T == 40) v = kvalues_fp4[(p[4+8*(j%4)+r%8] >> (4*(r/8))) & 15];
+                if constexpr (T == 41) v = ((p[2+4*(i&3)+(l>>3)] >> (l&7)) & 1) ? 1 : -1;
                 word |= unsigned(v & 255) << (8*b);
             }
             w.q[a]=word;
@@ -181,6 +202,13 @@ __device__ inline float dot16(Codes w, const Q8& x, int h) {
     return __fmul_rn(w.d,float(sum));
 }
 
+__device__ inline int sum16(const Q8& x, int h) {
+    int sum=0;
+    #pragma unroll
+    for (int i=0;i<4;i++) sum=__dp4a(0x01010101,x.q[h*4+i],sum);
+    return sum;
+}
+
 // Eight lanes own one row. For a repeated expert the weights stay in
 // registers while the columns of its verify window pass through.
 template<int T,bool GU,int N,bool Single=false>
@@ -207,10 +235,21 @@ __device__ __forceinline__ void small_rows(Tile tile, const int* pairs, Ptr a, P
             // Fix the order of contraction for single- and multi-column paths.
             // Otherwise NVCC can choose different FMAs after unrolling the verify loop.
             float gd=__fadd_rn(dot16(g0,q,0),dot16(g1,q,1));
-            g[j]=__fmaf_rn(d,gd,__fmaf_rn(g0.bias,s,g[j]));
-            if constexpr (GU) {
-                float ud=__fadd_rn(dot16(u0,q,0),dot16(u1,q,1));
-                u[j]=__fmaf_rn(d,ud,__fmaf_rn(u0.bias,s,u[j]));
+            if constexpr (T == 10) {
+                const float s0=float(sum16(q,0)), s1=float(sum16(q,1));
+                gd=__fmaf_rn(g1.bias,s1,__fmaf_rn(g0.bias,s0,gd));
+                g[j]=__fmaf_rn(d,gd,g[j]);
+                if constexpr (GU) {
+                    float ud=__fadd_rn(dot16(u0,q,0),dot16(u1,q,1));
+                    ud=__fmaf_rn(u1.bias,s1,__fmaf_rn(u0.bias,s0,ud));
+                    u[j]=__fmaf_rn(d,ud,u[j]);
+                }
+            } else {
+                g[j]=__fmaf_rn(d,gd,__fmaf_rn(g0.bias,s,g[j]));
+                if constexpr (GU) {
+                    float ud=__fadd_rn(dot16(u0,q,0),dot16(u1,q,1));
+                    u[j]=__fmaf_rn(d,ud,__fmaf_rn(u0.bias,s,u[j]));
+                }
             }
         }
     }
@@ -442,7 +481,12 @@ __global__ void window_fold(ExpertGroup w, const int* ids, const int* map,
             Codes g0 = read16<T>(a,32*k), g1 = read16<T>(a,32*k+16);
             const Q8& q = hidden[p*B+k];
             float gd = __fadd_rn(dot16(g0,q,0),dot16(g1,q,1));
-            g = __fmaf_rn(__half2float(q.d),gd,__fmaf_rn(g0.bias,__half2float(q.sum),g));
+            if constexpr (T == 10) {
+                gd = __fmaf_rn(g1.bias,float(sum16(q,1)),__fmaf_rn(g0.bias,float(sum16(q,0)),gd));
+                g = __fmaf_rn(__half2float(q.d),gd,g);
+            } else {
+                g = __fmaf_rn(__half2float(q.d),gd,__fmaf_rn(g0.bias,__half2float(q.sum),g));
+            }
         }
         #pragma unroll
         for (int d = 4; d; d /= 2) g += __shfl_xor_sync(~0u,g,d);
@@ -464,8 +508,9 @@ template<typename F>
 void format(int type, F launch) {
     switch (type) {
 #define HY41_CASE(t) case t: launch(std::integral_constant<int,t>{}); break
-        HY41_CASE(11); HY41_CASE(12); HY41_CASE(13); HY41_CASE(14);
-        HY41_CASE(16); HY41_CASE(18); HY41_CASE(22); HY41_CASE(23); HY41_CASE(40);
+        HY41_CASE(10); HY41_CASE(11); HY41_CASE(12); HY41_CASE(13); HY41_CASE(14);
+        HY41_CASE(16); HY41_CASE(17); HY41_CASE(18); HY41_CASE(21); HY41_CASE(22);
+        HY41_CASE(23); HY41_CASE(40); HY41_CASE(41);
 #undef HY41_CASE
         default: throw std::invalid_argument("unsupported Hy4.1 expert format");
     }

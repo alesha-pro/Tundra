@@ -1,5 +1,8 @@
 #include "strata/tp/config.hpp"
 #include "strata/hy41/indexer.hpp"
+#ifdef TUNDRA_WITH_LORA
+#include "tundra/gpu_plugins/lora_gpu.hpp"
+#endif
 #include "strata/hy41/tree_rows.cuh"
 #include "peer_team.hpp"
 #include "strata/hy41/round_state.hpp"
@@ -1343,15 +1346,35 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     void* ikq8 = take((std::size_t) own::act_size(kd, n_tok) + 2048);
 
     // Derive pooled values and gates from the normalized key projection.
+    bool has_ik = false, has_iqb = false, has_ipr = false, has_icv = false, has_icg = false;
+#ifdef TUNDRA_WITH_LORA
+    if (w.lora && w.block >= 0) {
+        has_ik  = w.lora->has(w.block, tundra::core::LoraTarget::IndexerAttnK);
+        has_iqb = w.lora->has(w.block, tundra::core::LoraTarget::IndexerAttnQB);
+        has_ipr = w.lora->has(w.block, tundra::core::LoraTarget::IndexerProj);
+        has_icv = w.lora->has(w.block, tundra::core::LoraTarget::IndexerCompVal);
+        has_icg = w.lora->has(w.block, tundra::core::LoraTarget::IndexerCompGate);
+    }
+#endif
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
-    const bool joined = plan.engaged && compact_projections(n_tok) && w.attn_k_type == w.proj_type &&
+    const bool joined = plan.engaged && !(has_ik || has_ipr) && compact_projections(n_tok) &&
+                        w.attn_k_type == w.proj_type &&
                         concat_decode(w.attn_k_type, w.attn_k, kd, ik, w.proj, heads, wgt,
                                       cur_in, n_embd, n_tok, stream);
     if (!joined) mat_apply(cur_in, w.attn_k_type, w.attn_k, ik, n_embd, kd, n_tok, stream, kSiteQA);
+#ifdef TUNDRA_WITH_LORA
+    if (has_ik) {
+        const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::IndexerAttnK,
+                                                 cur_f16, n_embd, ik, kd, n_tok, s);
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("indexer_select attn_k lora: ") + cudaGetErrorString(le));
+    }
+#endif
     // The hook that switched this site to another engine's matmul and pooling is gone: always the own paths.
     const bool reference = false;
     {
-        const bool keep_float = w.value_type == 0 || w.gate_type == 0 || w.value_type == 30 || w.gate_type == 30;
+        const bool keep_float = has_icv || has_icg ||
+                                w.value_type == 0 || w.gate_type == 0 || w.value_type == 30 || w.gate_type == 30;
         if (own::fused_glue_enabled() && (kd % 32) == 0) {
             own::rms_norm_quantize_act(ik, w.k_norm, (keep_float || mc != nullptr) ? ik : nullptr, ikq8, n_tok, kd, rms_eps, stream);
         } else {
@@ -1362,6 +1385,20 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                                        n_tok, stream, kSiteQA);
         mat_apply(ik_in, w.value_type, w.value, iv, kd, kd, n_tok, stream, kSiteQA);
         mat_apply(ik_in, w.gate_type, w.gate, ig, kd, kd, n_tok, stream, kSiteQA);
+#ifdef TUNDRA_WITH_LORA
+        if (has_icv) {
+            const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::IndexerCompVal,
+                                                     ik, kd, iv, kd, n_tok, s);
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("indexer_select comp_val lora: ") + cudaGetErrorString(le));
+        }
+        if (has_icg) {
+            const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::IndexerCompGate,
+                                                     ik, kd, ig, kd, n_tok, s);
+            if (le != cudaSuccess)
+                throw std::runtime_error(std::string("indexer_select comp_gate lora: ") + cudaGetErrorString(le));
+        }
+#endif
     }
 
     // Complete pooled keys even when the current sequence is too short to use sparse selection.
@@ -1422,10 +1459,26 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     const MatIn qr_in = mat_staged(mc, const_cast<float*>(q_resid_f16), q_resid_q8, q_lora, n_tok, stream,
                                    kSiteQB);
     mat_apply(qr_in, w.attn_q_b_type, w.attn_q_b, iq, q_lora, heads * kd, n_tok, stream, kSiteQB);
+#ifdef TUNDRA_WITH_LORA
+    if (has_iqb) {
+        const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::IndexerAttnQB,
+                                                 q_resid_f16, q_lora, iq, heads * kd, n_tok, s);
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("indexer_select attn_q_b lora: ") + cudaGetErrorString(le));
+    }
+#endif
     // The same layout rule as the pooled key, and it has to be: the score is their dot product, so a query
     // roped into different channels from the key is a different function, not a different rounding.
     rope_norm_head_tail(iq, iqr, kd, n_rot, heads, n_tok, q_pos, freq_base, stream, image);
     if (!joined) mat_apply(cur_in, w.proj_type, w.proj, wgt, n_embd, heads, n_tok, stream, kSiteQA);
+#ifdef TUNDRA_WITH_LORA
+    if (has_ipr) {
+        const cudaError_t le = w.lora->apply_f32(w.block, tundra::core::LoraTarget::IndexerProj,
+                                                 cur_f16, n_embd, wgt, heads, n_tok, s);
+        if (le != cudaSuccess)
+            throw std::runtime_error(std::string("indexer_select proj lora: ") + cudaGetErrorString(le));
+    }
+#endif
     scale_k<<<grid_for((long long) heads * n_tok), kBlock, 0, s>>>(
         wgt, 1.f / std::sqrt((float) (kd * heads)), (long long) heads * n_tok);
 

@@ -1,18 +1,22 @@
 """The unified modular flags of `serve`, the same for every model family.
 
     --parallel tp|ep|hybrid          TUNDRA_PARALLEL
-    --tp 1|2|4                       TUNDRA_TP            (STRATA_TP)
+    --tp 1|2|3|4                     TUNDRA_TP            (STRATA_TP)
     --ep 1|2|4                       TUNDRA_EP            (STRATA_EP)
     --offload vram|ram|nvme          TUNDRA_OFFLOAD
     --expert-predictor FILE.gguf     TUNDRA_EXPERT_PREDICTOR
     --cvec FILE.gguf[:SCALE]         TUNDRA_CVEC          (repeatable; ';' between entries)
     --cvec-scale SCALE               the scale of the --cvec before it (any finite number)
     --cvec-layers FIRST:LAST         TUNDRA_CVEC_LAYERS   (the layers of the --cvec before it)
+    --lora FILE.gguf[:SCALE]         TUNDRA_LORA          (repeatable; ';' between entries)
     --specdec auto|dflash2|dfly|dspark|mtp|off   TUNDRA_SPECDEC
     --router-plugin NAME[:ARG]       TUNDRA_ROUTER_PLUGIN
     --looped-adapter FILE.gguf       TUNDRA_LOOPED_ADAPTER
     --max-context N                  TUNDRA_MAX_CONTEXT   (--context N is the same; 0 keeps the profile's)
     --kv-type auto|fp16|bf16|fp8|q8|q4   TUNDRA_KV_TYPE   (STRATA_KV_TYPE; --kv FORMAT is the same; auto keeps the profile's)
+    --agent-template off|on          TUNDRA_AGENT_TEMPLATE=0|1   (--agent-mode is the same)
+    --clock-inject off|on            TUNDRA_CLOCK_INJECT=0|1     (follows --agent-template until it is named)
+    --reasoning-effort auto|none|low|medium|high|xhigh|max|chat|brainstorm   TUNDRA_REASONING_EFFORT
     --no-vision --no-prompt-cache --no-tools --no-thinking
                                      TUNDRA_DISABLE=vision,prompt-cache,tools,thinking
 
@@ -34,6 +38,9 @@ decides is checked: a wrong word there stops the start with exit code 2, and a w
 word below it is not read. Every --kv-type and --kv on one command line is checked, and
 the last one decides. `launch` takes the same two flags (strata_cli/launch/settings.py).
 
+The agent flags (serve/agent_template.py) are for the server alone: no engine gets them,
+and every family takes them.
+
 `--parallel N` with a number keeps its meaning: the requests served at once.
 Vision, Prompt Cache, Tools and Thinking stay on for every model that supports them
 until a --no-... flag switches one off.
@@ -46,12 +53,14 @@ import argparse
 import math
 import os
 import re
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
 FAMILIES = ("hy41", "qwen4", "glimmer", "nano", "inkling", "dsv41")
 PARALLEL_MODES = ("tp", "ep", "hybrid")
 DEGREES = (1, 2, 4)
+TP_DEGREES = (1, 2, 3, 4)
 OFFLOAD_TIERS = ("vram", "ram", "nvme")
 SPECDEC_KINDS = ("auto", "dflash2", "dfly", "dspark", "mtp", "off")
 #: --kv-type: how the KV cache is stored, in the order a refusal lists the words. auto keeps the
@@ -64,6 +73,9 @@ KV_ALIASES = {"f16": "fp16", "fp8_e4m3": "fp8", "e4m3": "fp8", "int8": "q8", "q8
 KV_BITS = {"fp16": 16, "bf16": 16, "fp8": 8, "q8": 8, "q4": 4}
 #: The run config key that names the format.
 KV_KEY = "kv_type"
+#: --reasoning-effort: auto keeps the profile's level. chat and brainstorm are modes of --agent-template.
+EFFORTS = ("auto", "none", "low", "medium", "high", "xhigh", "max", "chat", "brainstorm")
+SWITCH_WORDS = {"on": True, "1": True, "true": True, "yes": True, "off": False, "0": False, "false": False, "no": False}
 CAPABILITIES = ("vision", "prompt_cache", "tools", "thinking")
 
 ENV_PREFIX = "TUNDRA_"
@@ -72,19 +84,20 @@ LEGACY_ENV_PREFIX = "STRATA_"
 COMMANDS = ("serve",)
 #: The variables this module owns, without their prefix.
 ENV_NAMES = ("PARALLEL", "TP", "EP", "OFFLOAD", "EXPERT_PREDICTOR", "CVEC", "CVEC_SCALE_FLAG", "CVEC_LAYERS",
-             "CVEC_START", "CVEC_GATE", "CVEC_DEADLINE", "SPECDEC",
-             "ROUTER_PLUGIN", "LOOPED_ADAPTER", "MAX_CONTEXT", "DISABLE", "KV_TYPE", "KV_TYPE_FLAG")
+             "CVEC_START", "CVEC_GATE", "CVEC_DEADLINE", "LORA", "LORA_SCALE", "LORA_SCALE_FLAG", "SPECDEC",
+             "ROUTER_PLUGIN", "LOOPED_ADAPTER", "MAX_CONTEXT", "DISABLE", "KV_TYPE", "KV_TYPE_FLAG",
+             "AGENT_TEMPLATE", "CLOCK_INJECT", "REASONING_EFFORT")
 
-_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _PLUGIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?::.+)?", re.DOTALL)
 _FLOAT32_MAX = 3.4028234663852886e38
-_INTEGER = re.compile(r"[+-]?\d+")
+_INTEGER = re.compile(r"[+-]?[0-9]+")
 _VALUE_FLAGS = ("--tp", "--ep", "--offload", "--expert-predictor", "--cvec", "--cvec-scale", "--cvec-layers",
-                "--cvec-start", "--cvec-gate", "--cvec-deadline",
+                "--cvec-start", "--cvec-gate", "--cvec-deadline", "--lora",
                 "--specdec", "--router-plugin", "--looped-adapter", "--max-context", "--context",
-                "--kv-type", "--kv")
+                "--kv-type", "--kv", "--agent-template", "--agent-mode", "--clock-inject", "--reasoning-effort")
 #: Two spellings of one flag: the value is kept under the first.
-_ALIASES = {"--context": "--max-context", "--kv": "--kv-type"}
+_ALIASES = {"--context": "--max-context", "--kv": "--kv-type", "--agent-mode": "--agent-template"}
 #: The largest context the engine's parser reads (a C int).
 _INT_MAX = 2**31 - 1
 #: Flags that change the --cvec written before them.
@@ -98,7 +111,7 @@ modular engine options (every model family):
   --parallel tp|ep|hybrid      how several GPUs share the model (TUNDRA_PARALLEL);
                                by default it follows --tp and --ep. A number keeps
                                its meaning: the requests served at once
-  --tp 1|2|4                   tensor parallel degree (TUNDRA_TP, default 1)
+  --tp 1|2|3|4                 tensor parallel degree (TUNDRA_TP, default 1)
   --ep 1|2|4                   expert parallel degree (TUNDRA_EP, default 1)
   --offload vram|ram|nvme      where experts live beyond VRAM (TUNDRA_OFFLOAD, default vram)
   --expert-predictor FILE.gguf a trained predictor that prefetches experts (TUNDRA_EXPERT_PREDICTOR)
@@ -109,6 +122,8 @@ modular engine options (every model family):
   --cvec-start N               reasoning token index to activate additive --cvec (TUNDRA_CVEC_START, default 1024)
   --cvec-gate think|always     conditional reasoning gate for additive --cvec (TUNDRA_CVEC_GATE, default think)
   --cvec-deadline N            optional hardened reasoning deadline exit window (TUNDRA_CVEC_DEADLINE, default 0)
+  --lora FILE.gguf[:SCALE]     a runtime GGUF LoRA adapter, repeatable (TUNDRA_LORA, ';' between entries;
+                               default scale 1.0, 0 is a no-op)
   --specdec auto|dflash2|dfly|dspark|mtp|off
                                speculative decoding (TUNDRA_SPECDEC, default auto)
   --router-plugin NAME[:ARG]   a custom expert router hook (TUNDRA_ROUTER_PLUGIN)
@@ -121,6 +136,16 @@ modular engine options (every model family):
                                and the engine's rule. The flag wins over the profile's
                                "kv_type", which wins over TUNDRA_KV_TYPE, which wins
                                over STRATA_KV_TYPE
+  --agent-template off|on      working rules for agents in the system message: which tools
+                               there are, effort modes, honest reports (TUNDRA_AGENT_TEMPLATE=0|1,
+                               default off); --agent-mode is the same
+  --clock-inject off|on        the UTC time and the step number at the start of each reply's
+                               thinking, so the prompt cache stays valid (TUNDRA_CLOCK_INJECT=0|1);
+                               on with --agent-template on, else off
+  --reasoning-effort auto|none|low|medium|high|xhigh|max|chat|brainstorm
+                               the thinking level of requests that name none
+                               (TUNDRA_REASONING_EFFORT, default auto: the profile's). minimal
+                               is low. chat and brainstorm need --agent-template on
   --no-vision --no-prompt-cache --no-tools --no-thinking
                                switch off what is on by default when the model supports it
                                (TUNDRA_DISABLE=vision,prompt-cache,tools,thinking)
@@ -162,6 +187,16 @@ class ControlVec:
 
 
 @dataclass
+class LoraAdapter:
+    path: str
+    scale: float = 1.0
+    scale_explicit: bool = field(default=True, compare=False)
+
+    def spec(self) -> str:
+        return f"{self.path}:{self.scale!r}"
+
+
+@dataclass
 class ModularConfig:
     """What the flags and the environment ask for. The defaults are the engine's."""
 
@@ -174,6 +209,7 @@ class ModularConfig:
     offload: str = "vram"
     expert_predictor: str = ""
     cvec: list = field(default_factory=list)
+    lora: list = field(default_factory=list)
     specdec: str = "auto"
     router_plugin: str = ""
     looped_adapter: str = ""
@@ -186,6 +222,21 @@ class ModularConfig:
     prompt_cache: bool = True
     tools: bool = True
     thinking: bool = True
+    agent_template: bool = False        # the working rules for agents (serve/agent_template.py)
+    clock_inject: bool | None = None    # None follows agent_template
+    reasoning_effort: str = "auto"      # a word of EFFORTS; auto keeps what the profile sets
+
+    def agent(self) -> dict:
+        """What serve/agent_template.py is told, or nothing when all three settings are at their defaults."""
+        given = {"template": self.agent_template, "clock": self.clock_inject,
+                 "effort": None if self.reasoning_effort == "auto" else self.reasoning_effort}
+        return given if any(value not in (None, False) for value in given.values()) else {}
+
+    def _agent_argv(self) -> list:
+        argv = ["--agent-template", "on"] if self.agent_template else []
+        if self.clock_inject is not None:
+            argv += ["--clock-inject", "on" if self.clock_inject else "off"]
+        return argv + (["--reasoning-effort", self.reasoning_effort] if self.reasoning_effort != "auto" else [])
 
     def split_named(self) -> bool:
         """Did the command line or the environment say how the cards share the model? Then a profile's own split gives way."""
@@ -200,8 +251,9 @@ class ModularConfig:
         return [name for name in CAPABILITIES if not getattr(self, name)]
 
     def engine_settings(self) -> list:
-        """The flags that reach the engine (everything but the four --no-... switches), as typed."""
-        return [word for word in self.to_argv() if word not in _SWITCHES]
+        """The flags that reach the engine (everything but the agent flags and the four --no-... switches), as typed."""
+        argv, agent = self.to_argv(), self._agent_argv()
+        return [word for word in argv[:len(argv) - len(agent)] if word not in _SWITCHES]
 
     def to_env(self, legacy: bool = True) -> dict:
         """The settings that differ from the defaults, as TUNDRA_ variables (and their
@@ -229,6 +281,10 @@ class ModularConfig:
                 values["CVEC_GATE"] = ";".join("" if vec.gate is None else vec.gate for vec in self.cvec)
             if any(vec.deadline is not None for vec in self.cvec):
                 values["CVEC_DEADLINE"] = ";".join("" if vec.deadline is None else str(vec.deadline) for vec in self.cvec)
+        if self.lora:
+            values["LORA"] = ";".join(item.spec() for item in self.lora)
+            if any(item.scale_explicit and item.scale == 1.0 for item in self.lora):
+                values["LORA_SCALE_FLAG"] = ";".join("1" if item.scale_explicit else "0" for item in self.lora)
         if self.specdec != "auto":
             values["SPECDEC"] = self.specdec
         if self.router_plugin:
@@ -243,6 +299,12 @@ class ModularConfig:
             values["KV_TYPE"] = named
         if self.kv_type_flag:                               # `--kv-type auto` too: it replaces the run config's key
             values["KV_TYPE_FLAG"] = "1"
+        if self.agent_template:
+            values["AGENT_TEMPLATE"] = "1"
+        if self.clock_inject is not None:
+            values["CLOCK_INJECT"] = "1" if self.clock_inject else "0"
+        if self.reasoning_effort != "auto":
+            values["REASONING_EFFORT"] = self.reasoning_effort
         disabled = [name.replace("_", "-") for name in CAPABILITIES if not getattr(self, name)]
         if disabled:
             values["DISABLE"] = ",".join(disabled)
@@ -267,7 +329,7 @@ class ModularConfig:
         if self.expert_predictor:
             argv += ["--expert-predictor", self.expert_predictor]
         for vec in self.cvec:
-            argv += ["--cvec", vec.spec() if vec.scale_explicit else vec.path]
+            argv += ["--cvec", vec.spec() if (vec.scale_explicit or vec.scale != 1.0) else vec.path]
             if vec.ranged():
                 argv += ["--cvec-layers", vec.layers()]
             if vec.start is not None:
@@ -276,6 +338,8 @@ class ModularConfig:
                 argv += ["--cvec-gate", vec.gate]
             if vec.deadline is not None:
                 argv += ["--cvec-deadline", str(vec.deadline)]
+        for item in self.lora:
+            argv += ["--lora", item.spec() if (item.scale_explicit or item.scale != 1.0) else item.path]
         if self.specdec != "auto":
             argv += ["--specdec", self.specdec]
         if self.router_plugin:
@@ -287,7 +351,7 @@ class ModularConfig:
         if self.kv_type != "auto" or self.kv_type_flag:
             argv += ["--kv-type", self.kv_type]
         argv += [flag for flag, name in _SWITCHES.items() if not getattr(self, name)]
-        return argv
+        return argv + self._agent_argv()
 
 
 @dataclass(frozen=True)
@@ -303,6 +367,7 @@ class FamilySupport:
     cvec_scale: bool = True             # a --cvec scale other than 1
     cvec_layers: bool = True            # --cvec-layers
     cvec_shared_layers: bool = False    # every vector has to name the same layers
+    lora: int = 0                       # runtime GGUF LoRA adapters at once: 0, 1 or MANY
     expert_predictor: bool = False
     router_plugin: bool = False
     looped_adapter: bool = False
@@ -318,27 +383,28 @@ MANY = 64
 FAMILY_SUPPORT = {
     "hy41": FamilySupport(
         "Hy4.1", tp=(1, 2, 4), ep=(1, 2, 4), offload=OFFLOAD_TIERS, specdec=("auto", "dfly", "mtp", "off"), cvec=MANY,
-        context=("--context", "--max-context"),
+        lora=MANY, context=("--context", "--max-context"),
         notes={"offload": "ram and nvme place the Engram table (--engram-mode)",
                "hybrid": "it shares the model by tensor parallel or by expert parallel, not both: "
                          "use --tp 2|4 or --ep 2|4"}),
     "qwen4": FamilySupport(
         "Qwen4", offload=OFFLOAD_TIERS, specdec=("auto", "dflash2", "mtp", "off"), cvec=MANY,
-        cvec_shared_layers=True, looped_adapter=True, context=("--max-context", "--max-ctx"),
+        cvec_shared_layers=True, lora=MANY, looped_adapter=True, context=("--max-context", "--max-ctx"),
         multi_gpu='it serves on one GPU; more cards are a layer split set in the profile ("gpu": [0, 1])'),
     "glimmer": FamilySupport(
-        "Glimmer", cvec=1, specdec=("auto", "dflash2", "off"), context=("--max-context", "--ctx", "--capacity", "--max-ctx"),
+        "Glimmer", tp=(1, 2, 3, 4), cvec=1, lora=MANY, specdec=("auto", "dflash2", "off"),
+        context=("--max-context", "--ctx", "--capacity", "--max-ctx"),
         multi_gpu="it is a dense model; two cards are a layer split set in the profile (--gpus 2)",
         notes={"offload": "a dense model has no experts to move"}),
     "nano": FamilySupport(
-        "Nano", cvec=1, offload=("vram", "ram"), specdec=("auto", "mtp", "off"), context=("--ctx",),
+        "Nano", cvec=1, lora=MANY, offload=("vram", "ram"), specdec=("auto", "mtp", "off"), context=("--ctx",),
         multi_gpu="it serves on one or two cards set in the profile (--gpus 2)",
         notes={"offload": "the experts the card cannot hold stay in RAM; there is no NVMe tier"}),
     "inkling": FamilySupport(
         "Inkling", offload=OFFLOAD_TIERS, specdec=("auto", "dspark", "off"), cvec=1, context=("--max-context", "--ctx"),
         multi_gpu='more cards are a layer split set in the profile ("gpu": [0, 1])'),
     "dsv41": FamilySupport(
-        "DeepSeek V4.1", tp=(1, 2, 4), offload=OFFLOAD_TIERS, specdec=("auto", "dspark", "dfly", "off"),
+        "DeepSeek V4.1", tp=(1, 2, 4), lora=MANY, offload=OFFLOAD_TIERS, specdec=("auto", "dspark", "dfly", "off"),
         notes={"ep": "it shares the model by tensor parallel: use --tp 2 or --tp 4"}),
     # Engines of the Terminal that are not one of the six modular families: the four --no-... switches and
     # --max-context reach them.
@@ -389,6 +455,13 @@ def family_errors(family: str, config: "ModularConfig") -> list:
                 refuse("--cvec-layers", "every control vector of one start has to name the same layers")
             if rules.cvec > 1 and any("," in vec.path for vec in config.cvec):
                 refuse("--cvec", "a control vector path cannot contain ','")
+    if config.lora:
+        if not rules.lora:
+            refuse("--lora", "its serve engine loads no GGUF LoRA adapter yet")
+        elif len(config.lora) > rules.lora:
+            refuse("--lora", f"it loads at most {rules.lora} LoRA adapter(s), {len(config.lora)} were given")
+        elif family in ("hy41", "glimmer") and (config.tp > 1 or config.ep > 1) and any(item.scale != 0.0 for item in config.lora):
+            refuse("--lora", "multi-GPU TP/EP with active --lora is not supported yet (use --tp 1)")
     if not config.prompt_cache and not rules.prompt_cache_switch:
         refuse("--no-prompt-cache", "its engine keeps the start of a conversation by itself and has no switch for it")
     return errors
@@ -445,6 +518,43 @@ def parse_cvec(text: str) -> ControlVec:
     if not head:
         raise ValueError("a file is expected before ':'")
     return ControlVec(head, scale + 0.0, scale_explicit=True)
+
+
+def parse_lora_scale(text: str) -> float:
+    """Parse a strict ASCII finite float32 LoRA scale (rejects NaN, Inf, non-ASCII digits, and non-zero f32 underflow)."""
+    tail = text.strip()
+    if not tail or not tail.isascii() or not _NUMBER.fullmatch(tail):
+        raise ValueError(f"a finite ASCII number is expected, got '{text}'")
+    significand = tail.split("e", 1)[0].split("E", 1)[0]
+    has_nonzero_significand = any("1" <= ch <= "9" for ch in significand)
+    scale = float(tail)
+    if not math.isfinite(scale) or abs(scale) > _FLOAT32_MAX:
+        raise ValueError(f"the scale must be a finite number, got '{tail}'")
+    scale_f32 = struct.unpack("<f", struct.pack("<f", scale))[0]
+    if has_nonzero_significand and scale_f32 == 0.0:
+        raise ValueError(f"non-zero LoRA scale underflows 32-bit float to zero, got '{tail}'")
+    return 0.0 if not has_nonzero_significand else (scale + 0.0)
+
+
+def parse_lora(text: str) -> LoraAdapter:
+    """`FILE` or `FILE:SCALE`. A Windows drive letter (C:\\adapter.lora.gguf) is part of
+    the path. ValueError says what is wrong."""
+    text = text.strip()
+    if not text:
+        raise ValueError("a file is expected")
+    if ";" in text:
+        raise ValueError("a LoRA adapter path cannot contain ';'")
+    head, colon, tail = text.rpartition(":")
+    if not colon or "/" in tail or "\\" in tail:
+        return LoraAdapter(text, scale_explicit=False)
+    if not tail.isascii() or not _NUMBER.fullmatch(tail):
+        if len(head) == 1 and head.isascii() and head.isalpha():
+            return LoraAdapter(text, scale_explicit=False)   # C:adapter.lora.gguf
+        raise ValueError(f"the scale after ':' must be a number, got '{tail}'")
+    scale = parse_lora_scale(tail)
+    if not head:
+        raise ValueError("a file is expected before ':'")
+    return LoraAdapter(head, scale, scale_explicit=True)
 
 
 def parse_nonneg_int(text: str) -> int:
@@ -522,9 +632,9 @@ class _Reader:
             path = (self.cwd or Path.cwd()) / path
         return str(path)
 
-    def degree(self, origin: str, text: str):
-        if not re.fullmatch(r"\+?\d+", text.strip()) or int(text) not in DEGREES:
-            self.fail(origin, f"1, 2 or 4 is expected, got '{text}'")
+    def degree(self, origin: str, text: str, allowed=DEGREES, words: str = "1, 2 or 4"):
+        if not re.fullmatch(r"\+?\d+", text.strip()) or int(text) not in allowed:
+            self.fail(origin, f"{words} is expected, got '{text}'")
             return None
         return int(text)
 
@@ -561,6 +671,24 @@ class _Reader:
             return None
         return vec
 
+    def lora(self, origin: str, text: str, check_files: bool):
+        try:
+            item = parse_lora(text)
+        except ValueError as exc:
+            self.fail(origin, str(exc))
+            return None
+        if not item.path.lower().endswith(".gguf"):
+            self.fail(origin, f"a .gguf file is expected, got '{item.path}'")
+            return None
+        item.path = self.path(item.path)
+        if ";" in item.path:
+            self.fail(origin, "a LoRA adapter path cannot contain ';'")
+            return None
+        if check_files and not Path(item.path).is_file():
+            self.fail(origin, f"file not found: {item.path}")
+            return None
+        return item
+
     def tokens(self, origin: str, text: str):
         """A context in tokens: a whole number, 0 or more. 0 keeps what the profile sets."""
         if not re.fullmatch(r"\+?\d+", text.strip()) or int(text) > _INT_MAX:
@@ -588,6 +716,7 @@ def parse(argv, environ=None, *, check_files: bool = True, cwd=None):
     typed = {}                          # flag -> the spelling that was typed (--context for --max-context)
     formats = []                        # every --kv-type and --kv, in order: (the spelling, its value)
     vectors = None                      # --cvec, in order: [text, scale or None, (first, last) or None]
+    loras = None                        # --lora, in order: [text, ...]
     switches = set()
     rest = []
     words = list(argv)
@@ -630,10 +759,14 @@ def parse(argv, environ=None, *, check_files: bool = True, cwd=None):
             read.fail(flag, "a value is expected")
             if flag == "--cvec" and vectors is None:
                 vectors = []            # the command line still replaces TUNDRA_CVEC
+            if flag == "--lora" and loras is None:
+                loras = []              # the command line still replaces TUNDRA_LORA
             continue
         value = value.strip()
         if flag == "--cvec":
             vectors = (vectors or []) + [[value, None, None, None, None, None]]
+        elif flag == "--lora":
+            loras = (loras or []) + [value]
         elif flag in _CVEC_FOLLOWERS:
             if flag == "--cvec-layers" and not eq and ":" not in value and i < len(words) \
                     and _INTEGER.fullmatch(value) and _INTEGER.fullmatch(words[i].strip()):
@@ -673,10 +806,12 @@ def parse(argv, environ=None, *, check_files: bool = True, cwd=None):
         mode = read.choice(origin, text, PARALLEL_MODES, "tp, ep or hybrid")
         if mode:
             config.parallel, config.parallel_explicit = mode, True
-    for flag, suffix, name in (("--tp", "TP", "tp"), ("--ep", "EP", "ep")):
+    for flag, suffix, name, allowed, words in (
+            ("--tp", "TP", "tp", TP_DEGREES, "1, 2, 3 or 4"),
+            ("--ep", "EP", "ep", DEGREES, "1, 2 or 4")):
         origin, text = setting(flag, suffix)
         if text is not None:
-            degree = read.degree(origin, text)
+            degree = read.degree(origin, text, allowed, words)
             if degree:
                 setattr(config, name, degree)
                 setattr(config, name + "_named", True)
@@ -754,8 +889,11 @@ def parse(argv, environ=None, *, check_files: bool = True, cwd=None):
         if scale_flags and read_all:
             parts = [p.strip() for p in scale_flags[1].split(";")]
             for at, item in enumerate(parts):
-                if at < len(config.cvec) and item in ("0", "1"):
-                    config.cvec[at].scale_explicit = (item == "1")
+                if at < len(config.cvec):
+                    if item == "1":
+                        config.cvec[at].scale_explicit = True
+                    elif item == "0" and config.cvec[at].scale == 1.0:
+                        config.cvec[at].scale_explicit = False
         if ranges and not found:
             read.fail(ranges[0], f"it names layers of {ENV_PREFIX}CVEC, which is not set")
         elif ranges and read_all:       # one FIRST:LAST for each vector, in order; an empty entry is every layer
@@ -796,6 +934,70 @@ def parse(argv, environ=None, *, check_files: bool = True, cwd=None):
                             setattr(config.cvec[at], attr, parser(item))
                         except ValueError as exc:
                             read.fail(env_pair[0], str(exc))
+    if loras is not None:               # the command line replaces TUNDRA_LORA and TUNDRA_LORA_SCALE*
+        for text in loras:
+            item = read.lora("--lora", text, check_files)
+            if item:
+                config.lora.append(item)
+    else:
+        found = _env(environ, "LORA")
+        scale_flags = _env(environ, "LORA_SCALE_FLAG")
+        scale_env = _env(environ, "LORA_SCALE")
+        entries = [entry.strip() for entry in found[1].split(";") if entry.strip()] if found else []
+        read_all = True
+        for entry in entries:
+            item = read.lora(found[0], entry, check_files)
+            if item:
+                if scale_flags is None and item.scale == 1.0:
+                    item.scale_explicit = False
+                config.lora.append(item)
+            else:
+                read_all = False
+        if scale_flags and read_all:
+            parts = [p.strip() for p in scale_flags[1].split(";")]
+            for at, part in enumerate(parts):
+                if at < len(config.lora):
+                    if part == "1":
+                        config.lora[at].scale_explicit = True
+                    elif part == "0" and config.lora[at].scale == 1.0:
+                        config.lora[at].scale_explicit = False
+        if scale_env and not found:
+            read.fail(scale_env[0], f"it sets a scale for {ENV_PREFIX}LORA, which is not set")
+        elif scale_env and read_all:
+            raw_parts = [p.strip() for p in scale_env[1].split(";")]
+            parsed_scales = []
+            for p in raw_parts:
+                try:
+                    parsed_scales.append(parse_lora_scale(p))
+                except ValueError as exc:
+                    read.fail(scale_env[0], str(exc))
+                    parsed_scales = []
+                    break
+            if parsed_scales:
+                if len(parsed_scales) not in (1, len(config.lora)):
+                    read.fail(scale_env[0],
+                              f"expected 1 or {len(config.lora)} scale value(s), got {len(parsed_scales)}")
+                else:
+                    for at, item in enumerate(config.lora):
+                        if not item.scale_explicit:
+                            item.scale = parsed_scales[0] if len(parsed_scales) == 1 else parsed_scales[at]
+                            item.scale_explicit = True
+    for flag, suffix, name in (("--agent-template", "AGENT_TEMPLATE", "agent_template"),
+                               ("--clock-inject", "CLOCK_INJECT", "clock_inject")):
+        origin, text = setting(flag, suffix)
+        if text is not None:
+            word = read.choice(origin, text, SWITCH_WORDS, "off or on")
+            if word:
+                setattr(config, name, SWITCH_WORDS[word])
+    if config.clock_inject is False and not config.agent_template:
+        config.clock_inject = None      # it is off already
+    origin, text = setting("--reasoning-effort", "REASONING_EFFORT")
+    if text is not None:
+        word = "low" if text.strip().lower() == "minimal" else text
+        config.reasoning_effort = read.choice(origin, word, EFFORTS, "auto, none, low, medium, high, xhigh, max, "
+                                              "chat or brainstorm") or config.reasoning_effort
+        if config.reasoning_effort in ("chat", "brainstorm") and not config.agent_template:
+            read.fail(origin, f"{config.reasoning_effort} is a mode of --agent-template on")
     found = _env(environ, "DISABLE")
     for item in (found[1].split(",") if found else []):
         name = item.strip().lower().replace("-", "_")
@@ -805,6 +1007,8 @@ def parse(argv, environ=None, *, check_files: bool = True, cwd=None):
             read.fail(found[0], f"vision, prompt-cache, tools or thinking is expected, got '{item.strip()}'")
     for name in switches:
         setattr(config, name, False)
+    if not config.thinking and config.reasoning_effort not in ("auto", "none"):
+        read.errors.append(f"--no-thinking cannot be combined with --reasoning-effort {config.reasoning_effort}")
 
     if not read.errors:
         tp, ep = config.tp, config.ep

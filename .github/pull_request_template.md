@@ -1,7 +1,7 @@
-**Start the PR title with its area: `[Engine]`, `[Serve]`, `[Benchmark]`, `[Docs]`, or `[Other]`.**
+**Start the PR title with its area: `[Engine]`, `[GUI]`, `[TUI]`, `[Benchmark]`, `[Docs]`, or `[Other]`.**
 
 <!--
-Read .github/CONTRIBUTING.md first.
+Read https://github.com/alesha-pro/Tundra/blob/main/CONTRIBUTING.md first.
 Replace placeholders with real observations.
 -->
 

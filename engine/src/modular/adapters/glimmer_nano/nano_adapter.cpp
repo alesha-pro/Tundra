@@ -93,6 +93,7 @@ NcEngineOpts native_options(const AdapterPlan& plan, bool have_bank) {
     o.load_mtp = c.specdec_kind == Kind::MTP;
     if (o.load_mtp) o.mtp_depth = c.specdec_max_draft;
     o.expert_profile = c.expert_profile_path;
+    for (const auto& ad : c.lora_adapters) o.lora_specs.emplace_back(ad.path, ad.scale);
     if (!have_bank && !c.control_vectors.empty()) {
         if (c.control_vectors.size() != 1) throw std::invalid_argument("control bank not available");
         const auto& v = c.control_vectors.front();
