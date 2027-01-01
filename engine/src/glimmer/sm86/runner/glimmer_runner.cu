@@ -676,6 +676,30 @@ static t::KvFormat to_target_kv_format(KvChoice c) noexcept {
     }
 }
 struct Layer {l::Weight q,k,v,gate,o,g,u,down;};
+// Host-RAM KV snapshot for one cached prompt prefix: complete global KV
+// positions [0,rows), the local-attention rings, and the draft rings.
+struct PrefixShard {
+    vector<vector<uint8_t>> keys, values;
+    vector<uint8_t> draft;
+    size_t bytes()const{
+        size_t n=draft.size();
+        for(auto& v:keys)n+=v.size();
+        for(auto& v:values)n+=v.size();
+        return n;
+    }
+};
+struct PrefixEntry {
+    int rows=0;
+    vector<int> ids;
+    vector<uint16_t> image;
+    uint64_t control_key=0;
+    vector<PrefixShard> shards;
+    size_t bytes()const{
+        size_t n=size_t(ids.size())*sizeof(int)+size_t(image.size())*sizeof(uint16_t);
+        for(auto& s:shards)n+=s.bytes();
+        return n;
+    }
+};
 struct Rank: t::Linear {
     int device;
     int id,n,na,split=1,subgroup=8,tile=64,blocks=8;
@@ -696,6 +720,57 @@ struct Rank: t::Linear {
     glimmer::sampling::FilteredParams *d_filtered_gumbel=nullptr;
     glimmer::sampling::FilteredWorkspace filtered_ws{};
     glimmer::sampling::GumbelHit *filtered_partials=nullptr;
+    int kv_factor()const{return (na==1?256:128)/128;}
+    int prefix_slack()const{return w.split8?t::ring8-2048:t::ring-2048;}
+    size_t prefix_layer_bytes(int i,int rows)const{
+        const int factor=kv_factor();
+        const bool global=i%4==3;
+        if(w.split8){
+            const size_t positions=global?((size_t(rows)+63)/64*64):size_t(t::ring8);
+            const size_t blk=(global&&w.packed)?sizeof(t::KVPacked):sizeof(t::KVBlock);
+            return (positions/32)*size_t(factor)*blk;
+        }
+        const size_t head_bytes=global?t::kv_global_head_bytes(w.kv_fmt):size_t(256);
+        const size_t slots=global?size_t(rows):size_t(t::ring);
+        return slots*head_bytes*size_t(factor);
+    }
+    void save_prefix(PrefixShard& s,int rows){
+        use();
+        s.keys.resize(52);s.values.resize(w.split8?0:52);
+        for(int i=0;i<52;i++){
+            const size_t bytes=prefix_layer_bytes(i,rows);
+            s.keys[i].resize(bytes);
+            if(bytes&&w.keys[i])
+                CU(cudaMemcpy(s.keys[i].data(),w.keys[i],bytes,cudaMemcpyDeviceToHost));
+            if(!w.split8){
+                s.values[i].resize(bytes);
+                if(bytes&&w.values[i])
+                    CU(cudaMemcpy(s.values[i].data(),w.values[i],bytes,cudaMemcpyDeviceToHost));
+            }
+        }
+        if(cache){
+            s.draft.resize(5*sizeof(d::Cache));
+            CU(cudaMemcpy(s.draft.data(),cache,s.draft.size(),cudaMemcpyDeviceToHost));
+        }else s.draft.clear();
+    }
+    void load_prefix(const PrefixShard& s){
+        use();
+        for(int i=0;i<52;i++){
+            if(i>=int(s.keys.size())||s.keys[i].size()>prefix_layer_bytes(i,allocation))
+                throw std::runtime_error("invalid prefix snapshot");
+            if(!s.keys[i].empty()&&w.keys[i])
+                CU(cudaMemcpy(w.keys[i],s.keys[i].data(),s.keys[i].size(),cudaMemcpyHostToDevice));
+            if(!w.split8&&i<int(s.values.size())&&!s.values[i].empty()&&w.values[i]){
+                if(s.values[i].size()>prefix_layer_bytes(i,allocation))
+                    throw std::runtime_error("invalid prefix snapshot");
+                CU(cudaMemcpy(w.values[i],s.values[i].data(),s.values[i].size(),cudaMemcpyHostToDevice));
+            }
+        }
+        if(cache&&!s.draft.empty()){
+            if(s.draft.size()!=5*sizeof(d::Cache))throw std::runtime_error("invalid draft snapshot");
+            CU(cudaMemcpy(cache,s.draft.data(),s.draft.size(),cudaMemcpyHostToDevice));
+        }
+    }
     // Absolute prompt rows, layer-major inside each host page. Global
     // attention already has linear storage on the device. The two local
     // rings wrap independently and decode can overwrite both completely.
@@ -1843,7 +1918,8 @@ struct Rank: t::Linear {
         CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
         mark("end");
     }
-    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0){
+    void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0,
+               const PrefixShard* prefix=nullptr){
         use();
         if(head.l.ggml)mode=bf16;
         else if(precision=="a8")mode=int8;
@@ -1864,7 +1940,8 @@ struct Rank: t::Linear {
         CU(cudaMemcpy(state,&init,sizeof(init),cudaMemcpyHostToDevice));
         t::State target{cached,0,0,0};
         CU(cudaMemcpy(w.state,&target,sizeof(target),cudaMemcpyHostToDevice));
-        if(cached)transfer(std::max(0,cached-d::W),cached,true);
+        if(prefix)load_prefix(*prefix);
+        else if(cached)transfer(std::max(0,cached-d::W),cached,true);
         if(save)CU(cudaMemset(cache,0,5*sizeof(d::Cache)));
         CU(cudaMemcpy(prompt+cached,ids.data()+cached,(ids.size()-cached)*4,cudaMemcpyHostToDevice));
         CU(cudaDeviceSynchronize());
@@ -2069,6 +2146,34 @@ struct Session final : TokenStream {
     vector<int> previous;
     vector<uint16_t> previous_image;
     uint64_t previous_cvec_key=0;
+    // Multi-prefix KV cache: most-recently-used prompt snapshots in host RAM.
+    // GLIMMER_PREFIX_CACHE_MB bounds total RAM (default 0 disables the
+    // additional cache); GLIMMER_PREFIX_CACHE_ENTRIES bounds the count.
+    vector<PrefixEntry> prefixes;
+    size_t prefix_bytes=0;
+    static size_t prefix_cache_bytes(){
+        int mb=env("GLIMMER_PREFIX_CACHE_MB",0);
+        return mb>0?size_t(mb)*1048576:0;
+    }
+    static int prefix_cache_entries(){return std::max(1,env("GLIMMER_PREFIX_CACHE_ENTRIES",32));}
+    void add_prefix(PrefixEntry&& e){
+        size_t budget=prefix_cache_bytes();
+        if(!budget)return;
+        for(size_t i=0;i<prefixes.size();){
+            if(prefixes[i].ids==e.ids&&prefixes[i].image==e.image&&
+               prefixes[i].control_key==e.control_key){
+                prefix_bytes-=prefixes[i].bytes();
+                prefixes.erase(prefixes.begin()+i);
+            }else ++i;
+        }
+        prefix_bytes+=e.bytes();
+        prefixes.insert(prefixes.begin(),std::move(e));
+        int max_entries=prefix_cache_entries();
+        while(prefixes.size()>1&&(prefix_bytes>budget||int(prefixes.size())>max_entries)){
+            prefix_bytes-=prefixes.back().bytes();
+            prefixes.pop_back();
+        }
+    }
     tundra::core::ReasoningGate stream_gate;
     int stream_max_tokens=0;
     int position=0;
@@ -2267,8 +2372,9 @@ struct Session final : TokenStream {
             if(req_cvec_key==0ULL)req_cvec_key=ld|1ULL;
         }
 #endif
+        const bool multi_prefix=resident&&options!=nullptr&&mesh.nr==1&&prefix_cache_bytes()>0;
         int cached=0;
-        if(resident&&options->reuse&&previous_cvec_key==req_cvec_key){
+        if(resident&&options->reuse&&!multi_prefix&&previous_cvec_key==req_cvec_key){
             int limit=std::min(previous.size(),test.ids.size()-1);
             while(cached<limit&&previous[cached]==test.ids[cached]){
                 int token=test.ids[cached];
@@ -2277,6 +2383,29 @@ struct Session final : TokenStream {
                     if(std::memcmp(previous_image.data()+offset,options->image.data()+offset,H*2))break;
                 }
                 ++cached;
+            }
+        }
+        const PrefixEntry* reuse_entry=nullptr;
+        if(multi_prefix&&options->reuse&&!prefixes.empty()){
+            const int limit=int(test.ids.size())-1;
+            const int slack=ranks[0]->prefix_slack();
+            for(const auto& e:prefixes){
+                if(e.rows<=0||int(e.ids.size())<e.rows||int(e.shards.size())!=mesh.nr||
+                   e.control_key!=req_cvec_key)continue;
+                int maxc=std::min(e.rows,limit);
+                if(maxc<=cached)continue;
+                int c=0;
+                while(c<maxc&&test.ids[c]==e.ids[c]){
+                    int token=test.ids[c];
+                    if(token<0){
+                        size_t offset=size_t(-1-token)*H;
+                        if(offset+H>options->image.size()||offset+H>e.image.size()||
+                           std::memcmp(e.image.data()+offset,options->image.data()+offset,H*2))break;
+                    }
+                    ++c;
+                }
+                if(c<=cached||e.rows-c>slack)continue;
+                cached=c;reuse_entry=&e;
             }
         }
         require(!directed||(mesh.nr==1&&test.mode=="graph"&&!getenv("GLIMMER_TEACHER")&&
@@ -2328,7 +2457,8 @@ struct Session final : TokenStream {
                 GumbelParams gp{gumbel_seed,gumbel_temp};
                 CU(cudaMemcpy(r.d_gumbel,&gp,sizeof(gp),cudaMemcpyHostToDevice));
             }
-            r.reset(input,test.tokens,test.precision,test.wire,cached);
+            const PrefixShard* shard=reuse_entry?&reuse_entry->shards[r.id]:nullptr;
+            r.reset(input,test.tokens,test.precision,test.wire,cached,shard);
             r.image_mem.reset();
             r.image=nullptr;
             if(resident&&options->image_rows){
@@ -2408,7 +2538,7 @@ struct Session final : TokenStream {
             int wide_step_idx=0;
             while(cur<p){
                 const int rem=p-cur;
-                const int limit_win=(resident&&options->reuse)?(int(d::W)-(cur-saved)):int(d::W);
+                const int limit_win=(multi_prefix||!(resident&&options->reuse))?int(d::W):(int(d::W)-(cur-saved));
                 int step=std::min(rem,limit_win);
                 if(rem>step&&(rem-step)<64&&limit_win>=128&&rem>=128){
                     const int shrunk=((step-64)/64)*64;
@@ -2447,7 +2577,7 @@ struct Session final : TokenStream {
                 });
                 cur+=step;
                 last=step;
-                if(resident&&options->reuse&&cur<p){
+                if(!multi_prefix&&resident&&options->reuse&&cur<p){
                     if(cur-saved==int(d::W)||(p-cur)>(int(d::W)-(cur-saved))){
                         snapshot(cur);
                     }
@@ -2483,7 +2613,7 @@ struct Session final : TokenStream {
                 }
                 capture_taps();
                 int end=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
-                if(resident&&options->reuse&&end-saved==d::W)snapshot(end);
+                if(!multi_prefix&&resident&&options->reuse&&end-saved==d::W)snapshot(end);
                 if(i==0||i%8==7){sync();if(!i)mesh.verify();}
             }
             sync();
@@ -2505,11 +2635,21 @@ struct Session final : TokenStream {
             capture_taps();
         }
         if(mesh.nr>1)cerr<<"prefill complete\n";
-        if(resident&&options->reuse){
+        if(multi_prefix){
+            if(options->reuse){
+                PrefixEntry entry;
+                entry.rows=p;entry.ids=test.ids;entry.image=options->image;
+                entry.control_key=req_cvec_key;
+                entry.shards.resize(ranks.size());
+                sync();
+                each([&](Rank& r){r.save_prefix(entry.shards[r.id],p);});
+                add_prefix(std::move(entry));
+            }
+        }else if(resident&&options->reuse){
             snapshot(p);
             previous=test.ids;
-            previous_image=std::move(options->image);
             previous_cvec_key=req_cvec_key;
+            previous_image=std::move(options->image);
         }else if(resident){
             previous.clear();
             previous_image.clear();
