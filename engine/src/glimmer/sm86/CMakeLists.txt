@@ -3,7 +3,8 @@ find_package(OpenSSL REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 add_library(glimmer86 STATIC
   glimmer/weights/loader.cpp glimmer/weights/repack.cpp glimmer/weights/gguf.cpp
-  glimmer/weights/gguf_tile.cpp runner/control.cpp runner/request.cpp
+  glimmer/weights/gguf_tile.cpp glimmer/weights/host_iq3xxs_tables.cpp
+  runner/control.cpp runner/request.cpp
   glimmer/kernels/linear.cu glimmer/kernels/attn_prep.cu glimmer/kernels/attn_int8.cu
   glimmer/kernels/attn_sm86.cu glimmer/kernels/norm_quant_sm86.cu glimmer/kernels/gguf.cu
   glimmer/prefill/attention.cu glimmer/prefill/linear.cu glimmer/prefill/transport.cu
@@ -40,7 +41,7 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(glimmer86_kv_policy PRIVATE .)
   target_compile_features(glimmer86_kv_policy PRIVATE cxx_std_20)
   add_executable(glimmer86_embed_q4k tests/test_embed_q4k.cpp)
-  target_include_directories(glimmer86_embed_q4k PRIVATE . ..)
+  target_include_directories(glimmer86_embed_q4k PRIVATE . .. ../../../include)
   target_compile_features(glimmer86_embed_q4k PRIVATE cxx_std_20)
   add_executable(glimmer86_embed_q4k_gpu tests/test_embed_q4k_gpu.cu)
   target_include_directories(glimmer86_embed_q4k_gpu PRIVATE .)
