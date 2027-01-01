@@ -981,8 +981,8 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
 // set_tc_kernel as Project Maya v1.2.44 has it (MIT): the next step's tiles decoded while the tensor cores work on this
-// step's, the rows' FP16 copy read 8 values at a time, IQ2_XXS decoded straight to FP16.  DS4_TC_TILES=0: the old tiles
-template <int T, bool GATE_UP, int RM = 1, bool FAST_IQ2 = false>
+// step's, the rows' FP16 copy read 8 values at a time.  Opt-in: DS4_TC_TILES=1
+template <int T, bool GATE_UP, int RM = 1>
 __global__ void __launch_bounds__(kThreads) set_tc2_kernel(const SetArgs a) {
 #if defined(STRATA_USE_HIP) && !DS4_ROCWMMA
     __builtin_trap();   // (a device pass for a card without WMMA: never launched there - tc_ok)
@@ -1008,23 +1008,21 @@ __global__ void __launch_bounds__(kThreads) set_tc2_kernel(const SetArgs a) {
     static_assert(sizeof(Tiles) >= (size_t) (kThreads / 32) * 16 * 16 * sizeof(float), "the warps' output tiles");
 #if defined(STRATA_USE_HIP)
     constexpr int NB = 1;
-    constexpr bool kFastIq2 = false;
 #else
     // (NVIDIA: two tiles - k-step kb + 1 decoded and staged into one while the warps' MMAs read kb's from the other, a
     //  barrier a step; a V100's tiles waited on each step's loads between its two barriers.  The same values into the
     //  same MMAs in the same order: the same bits.  DS4_IQ_TC_DB=0 builds one tile, as before)
-    constexpr bool kFastIq2 = FAST_IQ2 && (T == kIQ2_XXS);
 #if defined(DS4_IQ_TC_DB) && DS4_IQ_TC_DB == 0
     constexpr int NB = 1;
 #else
     // (a static block's shared memory, the code table and the rows' sources with the tiles: RM 4's, and the big
     //  tables' types, one tile)
-    constexpr int kTabWords = kFastIq2 ? 1024 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1);
+    constexpr int kTabWords = Ty<T>::TAB > 0 ? Ty<T>::TAB : 1;
     constexpr int NB = 2 * sizeof(Tiles) + 4 * kTabWords + 4 * BR <= 48 * 1024 ? 2 : 1;
 #endif
 #endif
     __shared__ __align__(32) unsigned char smem[NB * sizeof(Tiles)];
-    __shared__ __align__(16) uint32_t tab[kFastIq2 ? 1024 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1)];
+    __shared__ __align__(16) uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
     __shared__ int src[BR];
     Tiles* TB = reinterpret_cast<Tiles*>(smem);
     const int e = blockIdx.z;
@@ -1033,26 +1031,7 @@ __global__ void __launch_bounds__(kThreads) set_tc2_kernel(const SetArgs a) {
     if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
     if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;   // (the caller's FP16 GEMMs')
     const int tid = (int) threadIdx.x, warp = tid >> 5;
-#if !defined(STRATA_USE_HIP)
-    if constexpr (kFastIq2) {
-        if (tid < 256) {
-            const uint2 g = ((const uint2*) iq2xxs_grid)[tid];
-            const __half2 h0 = __floats2half2_rn((float) (g.x & 255u), (float) ((g.x >> 8) & 255u));
-            const __half2 h1 = __floats2half2_rn((float) ((g.x >> 16) & 255u), (float) ((g.x >> 24) & 255u));
-            const __half2 h2 = __floats2half2_rn((float) (g.y & 255u), (float) ((g.y >> 8) & 255u));
-            const __half2 h3 = __floats2half2_rn((float) ((g.y >> 16) & 255u), (float) ((g.y >> 24) & 255u));
-            uint4 gv;
-            gv.x = *reinterpret_cast<const uint32_t*>(&h0);
-            gv.y = *reinterpret_cast<const uint32_t*>(&h1);
-            gv.z = *reinterpret_cast<const uint32_t*>(&h2);
-            gv.w = *reinterpret_cast<const uint32_t*>(&h3);
-            reinterpret_cast<uint4*>(tab)[tid] = gv;
-        }
-    } else
-#endif
-    {
-        load_tab<T>(tab);
-    }
+    load_tab<T>(tab);
     // the rows' FP16 copy (gate / up: the caller's rows_f16 of the same F32 rows, so the same bits)
     const uint16_t* xs16 = GATE_UP ? a.xf16 : a.xh;
     const bool xvec = xs16 != nullptr && ((uintptr_t) xs16 & 15) == 0 && (a.ldx & 7) == 0;
@@ -1082,32 +1061,10 @@ __global__ void __launch_bounds__(kThreads) set_tc2_kernel(const SetArgs a) {
                 __half h[8];
             } u;
             if (c0 + tr < Nout) {
-#if !defined(STRATA_USE_HIP)
-                if constexpr (kFastIq2) {
-                    const uint8_t* blk = blob + a.tr[GATE_UP ? m : 2] +
-                                         (size_t) (c0 + tr) * rb + (size_t) (kb >> 3) * 66;
-                    const uint8_t* q = blk + 2 + 8 * (kb & 7);
-                    const uint32_t a1 = ld2(q + 4);
-                    const uint4 g = reinterpret_cast<const uint4*>(tab)[q[tq]];
-                    const uint32_t v = (a1 >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
-                    const __half2 dl2 = __float2half2_rn(h2f(blk) * (float) (2 * (int) (a1 >> 28) + 1) * 0.125f);
-                    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g.x), dl2);
-                    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g.y), dl2);
-                    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g.z), dl2);
-                    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g.w), dl2);
-                    u.v = make_uint4(
-                        (*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
-                        (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
-                        (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
-                        (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
-                } else
-#endif
-                {
-                    float w8[8];
-                    deq8<T>(blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
+                float w8[8];
+                deq8<T>(blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) u.h[j] = __float2half_rn(w8[j]);
-                }
+                for (int j = 0; j < 8; ++j) u.h[j] = __float2half_rn(w8[j]);
             } else {
                 u.v = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -1709,21 +1666,14 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #if !defined(STRATA_METAL)
         static const bool tiles2 = std::getenv("DS4_TC_TILES") != nullptr && std::atoi(std::getenv("DS4_TC_TILES")) != 0;
         if (tiles2) {
-            static const bool fast_iq2 = std::getenv("DS4_TC_FAST_IQ2") != nullptr && std::atoi(std::getenv("DS4_TC_FAST_IQ2")) != 0;
-            static std::atomic<uint64_t> carved[2] = {{0}, {0}};
-            const int fi = (T == kIQ2_XXS && fast_iq2) ? 1 : 0;
+            static std::atomic<uint64_t> carved{0};
             int dev = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !(carved[fi].fetch_or(1ull << dev) >> dev & 1)) {
-                if (fi)
-                    (void) cudaFuncSetAttribute(set_tc2_kernel<T, GU, 1, true>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                                cudaSharedmemCarveoutMaxShared);
-                else
-                    (void) cudaFuncSetAttribute(set_tc2_kernel<T, GU, 1, false>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                                cudaSharedmemCarveoutMaxShared);
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !(carved.fetch_or(1ull << dev) >> dev & 1)) {
+                (void) cudaFuncSetAttribute(set_tc2_kernel<T, GU, 1>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                            cudaSharedmemCarveoutMaxShared);
                 (void) cudaGetLastError();
             }
-            if (fi) strata_ds4_launch(set_tc2_kernel<T, GU, 1, true>, grid, kThreads, 0, s, a);
-            else strata_ds4_launch(set_tc2_kernel<T, GU, 1, false>, grid, kThreads, 0, s, a);
+            strata_ds4_launch(set_tc2_kernel<T, GU, 1>, grid, kThreads, 0, s, a);
             return;
         }
 #endif
