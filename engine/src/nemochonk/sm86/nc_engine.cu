@@ -3368,9 +3368,16 @@ struct NcEngine::Impl {
         nc_rmsnorm_bf16(prev_h, m.norm_h, gl.d_ffn_in, T, H, cfg.norm_eps, gl.stream);
         nc_concat_bf16(gl.d_normed, gl.d_ffn_in, gl.d_mtp_concat, T, H, gl.stream);
         nc_linear(gl.cublas, gl.d_mtp_concat, m.linear, gl.d_mtp_x, T, gl.d_fp8_deq, gl.stream);
-
-        cudaMemcpyAsync(gl.d_mtp_res, gl.d_mtp_x, (size_t)T * H * 2, cudaMemcpyDeviceToDevice, gl.stream);
         nc_rmsnorm_bf16(gl.d_mtp_x, m.attn_norm, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
+
+        // With nobody reading the output, later drafts need only the keys and values of these
+        // tokens. The rest still runs when the prompt picks the experts to keep, or for a trace.
+        if (!out_h && !cache_warm && !stage_warm && !trace.is_open()) {
+            run_dsa_mixer(gl, m.dsa, m.cache, cfg, gl.d_normed, nullptr, m.pos, T, true);
+            m.pos += T;
+            return;
+        }
+        cudaMemcpyAsync(gl.d_mtp_res, gl.d_mtp_x, (size_t)T * H * 2, cudaMemcpyDeviceToDevice, gl.stream);
 
         MoeDispatchPlan plan;
         const bool has_sc = (m.moe.shortcut_pre_norm != nullptr) && cfg.mtp_shortcut_moe;
@@ -5316,9 +5323,9 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
             if (mtp_batch > 0) {
                 // Without a device embedding table, trunk and draft share a
                 // pinned host buffer. A fully resident MoE has no router D2H
-                // fence. Finish reading the buffer before either side rewrites it.
-                bool shared_stage=impl_->split_fast && !gl.table && mtp_batch>1 &&
-                                  !impl_->mtp.moe.device_map;
+                // fence, and the draft may skip its MoE. Finish reading the
+                // buffer before either side rewrites it.
+                bool shared_stage=!gl.table && mtp_batch>1;
                 if(shared_stage && placement_.total_moe_experts==placement_.total_vram_experts){
                     NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
                     NC_CUDA_CHECK(cudaStreamSynchronize(g0.stream));
@@ -5982,7 +5989,7 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
         m.pos = saved_mtp_pos + std::max(accepted,1);
         if (m.pos < opts_.max_ctx && accepted > 0) {
             impl_->run_mtp_step(gl, cfg_, draft_ids.back(), gl.d_final_h + (size_t)(accepted - 1) * H,
-                                gl.d_mtp_x, impl_->split_fast && opts_.shortcut_overlap, 0, stats_);
+                                nullptr, impl_->split_fast && opts_.shortcut_overlap, 0, stats_);
         }
         // d_saved_last_h already points to gl.d_final_h[accepted] (last row of verify_in)!
     }

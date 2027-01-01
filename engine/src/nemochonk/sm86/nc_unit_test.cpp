@@ -4,6 +4,7 @@
 #include "nc_live_cache.hpp"
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <thread>
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
@@ -1046,6 +1047,58 @@ static bool test_split_refill(const char* model, const char* profile) {
     return true;
 }
 
+// A pass of the draft layer whose output nobody reads only has to keep its memory. With a
+// route trace open the whole layer still runs, so that run is the reference: the drafts,
+// the answer and the last logits must not change.
+static bool test_split_draft(const char* model) {
+    const auto trace=(std::filesystem::temp_directory_path()/"nc86_draft_routes.txt").string();
+    NcEngineOpts o;
+    o.model_dir=model; o.max_ctx=8704; o.max_chunk=256;
+    o.placement="split"; o.dense_quant="q6all"; o.split_fast=true;
+    o.stable=true; o.cpu_q8=true; o.cpu_threads=24; o.route_packet=true;
+    o.split_early_cpu=true; o.load_mtp=true; o.fixed_slots=183; o.tp_mx_q8=0;
+    std::vector<int> expected;
+    std::vector<float> reference;
+    for(bool traced : {true,false}){
+        o.route_trace=traced ? trace : "";
+        NcEngine eng;
+        std::string err;
+        if(!eng.load(o,err)){std::fprintf(stderr,"%s\n",err.c_str());return false;}
+        std::vector<int> p(600), ids;  // three chunks
+        for(int i=0;i<int(p.size());i++)p[i]=1300+i%49;
+        int id;
+        if(!eng.forward_tokens(p.data(),int(p.size()),false,nullptr,&id,err))return false;
+        // A sampled answer goes through here, one token at a time and without drafts.
+        for(int i=0;i<8;i++){
+            ids.push_back(id);
+            if(!eng.forward_tokens(&id,1,false,nullptr,&id,err))return false;
+        }
+        const auto unread=eng.stats().draft_calls;
+        eng.reset_stats();
+        for(int i=0;i<32;i++){
+            std::vector<int> out;
+            if(!eng.step_mtp_greedy(id,3,out,err))return false;
+            ids.push_back(int(out.size()));
+            ids.insert(ids.end(),out.begin(),out.end());
+            id=out.back();
+        }
+        const auto drafted=eng.stats().mtp_drafted, calls=eng.stats().draft_calls;
+        std::vector<float> logits;
+        if(!eng.forward_tokens(&id,1,true,&logits,&id,err))return false;
+        std::printf("[PASS/CHECK] draft layer, trace=%d: %llu unread passes ran, %llu in decode, %llu/%llu accepted\n",
+            int(traced),(unsigned long long)unread,(unsigned long long)(calls-drafted),
+            (unsigned long long)eng.stats().mtp_accepted,(unsigned long long)drafted);
+        if(traced){
+            // Every round that accepts all of its drafts adds one unread pass.
+            if(!unread || calls<=drafted)return false;
+            expected=std::move(ids);reference=std::move(logits);
+        }else if(unread || calls!=drafted || ids!=expected || logits.size()!=reference.size() ||
+                 std::memcmp(logits.data(),reference.data(),logits.size()*sizeof(float)))return false;
+    }
+    std::filesystem::remove(trace);
+    return true;
+}
+
 // Same staged prompt and storage for both producers. Fixed D2D ranking
 // must give identical answers. Async publication is timing dependent, so
 // check its invariants and actual progress separately across two handoffs.
@@ -1320,6 +1373,8 @@ static bool test_tp_slice_and_mqa_non4() {
 
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if(argc==3 && !std::strcmp(argv[1],"--split-draft"))
+        return test_split_draft(argv[2]) ? 0 : 1;
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
         return test_split_live(argv[2],argv[3]) ? 0 : 1;
     if(argc==4 && !std::strcmp(argv[1],"--split-refill"))
