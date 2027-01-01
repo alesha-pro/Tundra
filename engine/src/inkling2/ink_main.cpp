@@ -280,7 +280,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             next_tok[0] = best;
             ++total_gen;
         }
-    } else if (use_dspark && P == 1 && !b_so.greedy() && backend->supports_sampled_spec()) {
+    } else if (use_dspark && P == 1 && !b_so.greedy() && !b_so.penalties() && backend->supports_sampled_spec()) {
         int cur_pos = prompt_len;
         while (total_gen < gen_len && cur_pos < eff_ctx) {
             const int rem = std::min(gen_len - total_gen, eff_ctx - cur_pos);

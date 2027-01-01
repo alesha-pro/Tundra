@@ -31560,7 +31560,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "inkling2/cuda",
-   "note": "strata-inkling CUDA: opt-in lossless hybrid linear+tree speculative decoding (0 = off [default]; 1 = adaptive up to 24 nodes; 2..24 = explicit node cap); the same as --draft-tree.",
+   "note": "strata-inkling CUDA: opt-in lossless hybrid linear+tree speculative decoding (0 = off [default]; 1 = adaptive up to 16 nodes; 2..24 = explicit node cap); the same as --draft-tree.",
    "retire_after": "",
    "retired_in": ""
   },

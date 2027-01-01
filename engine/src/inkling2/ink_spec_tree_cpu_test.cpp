@@ -540,6 +540,21 @@ static void test_400k_chi2_losslessness() {
         CHECK(gemit[0] == 1 && gemit[1] == 2 && gemit[2] == 5, "verify_tree_greedy emitted tokens exact");
         const int gtrunc = verify_tree_greedy(tree, targ, 2, gpath, gemit);
         CHECK(gtrunc == 2 && gemit[0] == 1 && gemit[1] == 2, "verify_tree_greedy max_emit truncation exact");
+
+        // Regression test: top_k <= 0 in verify_tree_sampled_direct must sample over full cand_stride (not collapse to greedy argmax)
+        const float flat_vals[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        const int32_t flat_ids[4] = {10, 20, 30, 40};
+        InkHybridPlan single{};
+        single.init_root(1);
+        int seen_non0 = 0;
+        for (uint64_t s = 1; s <= 64; ++s) {
+            InkTreeSampleParams sp0{1.0f, 0, 1.0f, 0.0f, 777ULL, s};
+            int32_t p1[1] = {}, e1[1] = {};
+            const int n1 = verify_tree_sampled_direct(single, flat_vals, flat_ids, 4, 100, sp0, 1, p1, e1);
+            CHECK(n1 == 1, "top_k=0 returns 1 token");
+            if (e1[0] != 10) ++seen_non0;
+        }
+        CHECK(seen_non0 > 10, "top_k=0 samples across full cand_stride (does not collapse to greedy)");
     }
 }
 

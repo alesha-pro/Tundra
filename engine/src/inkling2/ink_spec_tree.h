@@ -65,15 +65,16 @@ struct InkSpecTreeConfig {
         InkSpecTreeConfig c{};
         int dt = cli_draft_tree;
         if (dt < 0) {
-            const char* e = std::getenv("STRATA_INK_DRAFT_TREE");
+            const char* e = std::getenv("TUNDRA_INK_DRAFT_TREE");
+            if (!e || !*e) e = std::getenv("STRATA_INK_DRAFT_TREE");
             if (!e || !*e) e = std::getenv("INK_DRAFT_TREE");
             if (e && *e) dt = std::atoi(e);
             else dt = 0;
         }
         c.draft_tree = (dt > 0) ? std::min(kInkHybridMaxDraftNodes, dt) : 0;
-        if (env_falsy_explicit("STRATA_INK_DRAFT_TREE_ADAPT")) c.adapt = false;
-        if (env_truthy("STRATA_INK_DRAFT_TREE_DETERM")) c.determ = true;
-        c.spec_stats = cli_spec_stats || env_truthy("STRATA_SPEC_STATS") || env_truthy("INK_SPEC_STATS");
+        if (env_falsy_explicit("TUNDRA_INK_DRAFT_TREE_ADAPT") || env_falsy_explicit("STRATA_INK_DRAFT_TREE_ADAPT")) c.adapt = false;
+        if (env_truthy("TUNDRA_INK_DRAFT_TREE_DETERM") || env_truthy("STRATA_INK_DRAFT_TREE_DETERM")) c.determ = true;
+        c.spec_stats = cli_spec_stats || env_truthy("TUNDRA_SPEC_STATS") || env_truthy("STRATA_SPEC_STATS") || env_truthy("INK_SPEC_STATS");
         return c;
     }
 };
@@ -942,6 +943,7 @@ inline void build_hybrid_tree_df2(
     double cum = 1.0;
     float spine_p[kInkDf2DraftSteps] = {};
     for (int d = 0; d < kInkDf2DraftSteps && d < max_depth; ++d) {
+        if (df2.ids[d] < 0) break;
         const float p = cal_p(df2.conf[d]);
         spine_p[d] = p;
         cum *= (double)p;
@@ -1270,7 +1272,9 @@ inline int verify_tree_sampled_direct(
     int32_t* out_path,
     int32_t* out_emitted) noexcept {
     const int emit_cap = std::min(max_emit, kInkHybridMaxTree);
-    const int K = std::min(128, std::min(std::max(1, sp.top_k), std::min(vocab_size, cand_stride)));
+    const int eff_top_k = (sp.top_k <= 0) ? cand_stride : sp.top_k;
+    const int K = std::min(128, std::min(eff_top_k, std::min(vocab_size, cand_stride)));
+    if (K <= 0 || !cand_vals || !cand_ids || !out_path || !out_emitted) return 0;
     double probs[128];
     int n_emit = 0;
     int cur = 0;

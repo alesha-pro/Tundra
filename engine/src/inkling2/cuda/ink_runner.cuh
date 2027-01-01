@@ -3244,6 +3244,7 @@ struct InkCudaRunner : InkControlState {
     uint8_t *d_tree_anc = nullptr;    // [32 * 8]
     uint8_t *d_tree_anc32 = nullptr;  // [32 * 32] opt-in deep tree (depth <= 31)
     bool     want_deep_tree = false;  // set by backend when opt-in --draft-tree is enabled (default OFF)
+    bool     cur_tree_deep = false;   // true only when the active verify tree requires d_tree_anc32 (depth >= 8 or RTX 50 deep mode)
     uint8_t *d_tree_dep = nullptr;    // [32]
     int32_t *h_meta_pin = nullptr;    // 64-slot ring buffer
     size_t   meta_ring_stride = 0;
@@ -6899,7 +6900,7 @@ struct InkCudaRunner : InkControlState {
                         kv_desc[visit], slot0, d_pos,
                         d_k, d_v, d_tree_anc32, d_tree_dep,
                         d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
-                } else if (mode == 2 && d_tree_anc32 != nullptr && M > kInkMaxTreeDepth) {
+                } else if (mode == 2 && d_tree_anc32 != nullptr && cur_tree_deep) {
                     if (dpol_short_kv) { n_sp = 8; gsp = dim3(kInkKVHeads, n_sp, M); }
                     rtx5090::k_ink_flash_gqa_splitk_deep<<<gsp, 128, 0, st>>>(
                         d_q, d_rel_table, d_sinks,
@@ -8811,11 +8812,12 @@ struct InkCudaRunner : InkControlState {
     void forward_tree_verify(const InkTreeSpec& tree, int p0, int slot0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         const int M = tree.M;
-        {
-            int md = 0;
-            for (int i = 0; i < M; ++i) md = std::max(md, (int)tree.depth[i]);
-            cur_max_pos = p0 + md;
-        }
+        int md = 0;
+        for (int i = 0; i < M; ++i) md = std::max(md, (int)tree.depth[i]);
+        cur_max_pos = p0 + md;
+        cur_tree_deep = (d_tree_anc32 != nullptr) &&
+                        ((md >= kInkMaxTreeDepth && !elastic_kv.needs_eager_for_pos(cur_max_pos)) ||
+                         (!want_deep_tree && rtx5090::deep_tree_on()));
         int32_t* slot_buf = h_meta_pin + (meta_ring_idx++ & 63ull) * meta_ring_stride;
         int32_t* h_tok = slot_buf;
         int32_t* h_pos = slot_buf + kInkMaxTree;
@@ -8842,7 +8844,7 @@ struct InkCudaRunner : InkControlState {
 
         dpol_short_kv = false;
         if (use_cuda_graph && !m.ls_active && max_passes_override == 0 && slot0 == 0 && M <= tree_cap && m.n_host_experts == 0 && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
-            GraphKey key{M, 2, want_taps ? 1 : 0, (int)kv_dtype, slot_bank_key(slot0)};
+            GraphKey key{M, cur_tree_deep ? 12 : 2, want_taps ? 1 : 0, (int)kv_dtype, slot_bank_key(slot0)};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
             if (!exec) {

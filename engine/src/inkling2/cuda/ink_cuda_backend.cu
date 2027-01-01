@@ -910,10 +910,10 @@ public:
             dspark_->adapt.on = strata::ink::sm120_cfg(gpu_id_).spec_adapt && !strata::ink::rtx5090::exact_mode_on();   // fast only; the exact form keeps the static window model
             try {
                 dspark_->init(eff_max_ctx_, 512);
-                if (spec_tree_cfg_.enabled() && dspark_->ready && dspark_->df2 != nullptr) {
+                if (spec_tree_cfg_.enabled() && max_slots_ == 1 && !model_.tp2_active && dspark_->ready && dspark_->df2 != nullptr) {
                     dspark_->df2->enable_tree_cand();
                 }
-                if (spec_tree_cfg_.enabled() && dspark_->ready) {
+                if (spec_tree_cfg_.enabled() && max_slots_ == 1 && !model_.tp2_active && dspark_->ready) {
                     std::fprintf(stderr, "[InkCUDA] opt-in hybrid linear+tree spec enabled (max_nodes=%d, drafter=%s, adapt=%d, spec_stats=%d)\n",
                                  spec_tree_cfg_.max_nodes(), dspark_->df2 ? "dflash2" : "dspark",
                                  spec_tree_cfg_.adapt ? 1 : 0, spec_tree_cfg_.spec_stats ? 1 : 0);
@@ -1848,10 +1848,10 @@ public:
                     const bool ok_lm = runner_->can_allvram_macro_prefill()
                         ? runner_->forward_seq_allvram_macro(all_toks.data(), p0_all, total_m, slot, want_taps_lm, last_mc, tap_cb)
                         : runner_->forward_seq_layer_major(all_toks.data(), p0_all, total_m, slot, want_taps_lm, last_mc, tap_cb);
+                    if (ok_lm && spec_tree_cfg_.enabled() && slot == 0 && p0_all >= 0) {
+                        suffix_matcher_.sync_tokens(p0_all, all_toks.data(), total_m);
+                    }
                     if (ok_lm && last_mc > 0) {
-                        if (spec_tree_cfg_.enabled() && slot == 0 && p0_all >= 0) {
-                            suffix_matcher_.sync_tokens(p0_all, all_toks.data(), total_m);
-                        }
                         const int base_off = total_m - last_mc;
                         std::vector<int> loc_idx, dst_rows;
                         for (int k = 0; k < last_mc; ++k) {
@@ -2155,7 +2155,8 @@ public:
     }
 
     bool supports_sampled_spec() const noexcept override {
-        return initialized_ && spec_tree_cfg_.enabled() && !model_.ls_active && dspark_ && dspark_->ready && !ampere_ms_spec_ready();
+        return initialized_ && spec_tree_cfg_.enabled() && !model_.ls_active && !model_.tp2_active &&
+               runner_ && !runner_->add_cvec_loaded && dspark_ && dspark_->ready && !ampere_ms_spec_ready();
     }
 
     int dspark_spec_step_sampled(
@@ -2195,9 +2196,10 @@ public:
         int32_t* out_emitted,
         int* out_drafted,
         std::string& /*err*/) {
-        if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (!initialized_ || model_.ls_active || model_.tp2_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
         if (!runner_->d_stage_k || !runner_->d_stage_v || !runner_->d_stage_sconv || !d_sconv_snap_) return 0;
         if (runner_->add_cvec_loaded) return 0;
+        if (sampled && (top_k <= 0 || top_k > strata::ink::kTopkCand || top_k > 128)) return 0;
         if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
 
         const int max_nodes = std::min(spec_tree_cfg_.max_nodes(), std::min(runner_->tree_cap, kInkHybridMaxDraftNodes));
@@ -2275,6 +2277,7 @@ public:
         // 2. Fast M == 1 plain bypass (zero tree staging/commit overhead!)
         if (plan.M <= 1) {
             if (sampled) {
+                tree_snap_ready_ = false;
                 strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
                     runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
             }
@@ -2313,7 +2316,10 @@ public:
             tree_snap_ready_ = false;
             suffix_matcher_.record_anchor_and_emitted(anchor_pos, anchor_tok, out_emitted, 1);
             cost_model_.observe_timing(1, anchor_pos, sampled, 0.0, v_ms);
-            if (spec_tree_cfg_.spec_stats) spec_telem_.observe_plain_round(v_ms);
+            if (spec_tree_cfg_.spec_stats) {
+                spec_telem_.observe_plain_round(v_ms);
+                spec_telem_.propose_ms_sum += prop_ms;
+            }
             if (out_drafted) *out_drafted = 0;
             return 1;
         }
@@ -2328,6 +2334,7 @@ public:
         }
         tr.build();
 
+        tree_snap_ready_ = false;
         strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
             runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
 
@@ -2344,7 +2351,7 @@ public:
             const size_t n_cand = (size_t)tr.M * strata::ink::kTopkCand;
             tree_cvals_.resize(n_cand);
             tree_cids_.resize(n_cand);
-            if (model_.all_sf4_vram && tr.M > 4) {
+            if (tr.M > 4) {
                 for (int o0 = 0; o0 < tr.M; o0 += 4) {
                     const int oc = std::min(4, tr.M - o0);
                     runner_->head_logits_from(runner_->d_h_norm + (size_t)o0 * strata::ink::kInkHidden, oc);
