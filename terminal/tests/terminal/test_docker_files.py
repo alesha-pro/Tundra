@@ -90,7 +90,7 @@ class Scripts(unittest.TestCase):
             r = _run_posix([SH, sh_path(DOCKER / "build.sh"), "--flavor", "cuda", "--engine", sh_path(pkg), "--ctx", sh_path(ctx), "--ctx-only"])
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue((ctx / "Dockerfile").is_file())
-            self.assertTrue((ctx / "terminal-src" / "docs" / "TERMINAL_LAUNCH.md").is_file())
+            self.assertTrue((ctx / "terminal-src" / "terminal" / "strata.py").is_file())
             self.assertTrue((ctx / "engine" / "pkg" / "engine-component.json").is_file())
             self.assertTrue((ctx / "shapes").is_dir())
             # --shape-engine stages a Hy4 shape engine into shapes/<shape>/engine/<pkg>
@@ -395,9 +395,11 @@ class Publishing(unittest.TestCase):
             self.assertIn(f"0.2.20-{flavor}", doc)
 
     def test_build_script_copies_everything_the_terminal_package_needs(self):
-        """docker/build.sh lists the Terminal's files by hand; the list must cover package_terminal.py's payload (it once missed docs/TERMINAL_LAUNCH.md)."""
+        """The manual list must exist in a source archive and cover the Terminal payload."""
         build = (DOCKER / "build.sh").read_text(encoding="utf-8")
         listed = re.search(r'^paths="([^"]+)"', build, re.M).group(1).split()
+        for path in listed:
+            self.assertTrue((ROOT.parent / path).exists(), f"build.sh lists missing path {path}")
         pt = ast.parse((ROOT.parent / "tools" / "packaging" / "package_terminal.py").read_text(encoding="utf-8"))
         payload = None
         for node in pt.body:
