@@ -88,13 +88,14 @@ export function nemochonkDraftFitHardware<H extends { ram_gb?: number | null; vr
   return vram > 0 ? { ...hw, vram_gb: Math.max(0, vram - NEMOCHONK_DMTP5_GIB) } : Number.isFinite(ram) ? { ...hw, ram_gb: Math.max(0, ram - NEMOCHONK_DMTP5_GIB) } : hw;
 }
 
-/** The RAM the system keeps while NemoChonk runs (mirrors server/nemochonk.mjs nemochonkRamKeepGib: 2 GiB Full performance, 20 % (5 to 8 GiB) Leave room for my work, the person's own number first). */
+/** The RAM the system keeps while NemoChonk runs (mirrors server/nemochonk.mjs nemochonkRamKeepGib: 2 GiB Full performance, 5 GiB at 32 GB and under / 20 % above (5 to 8 GiB) Leave room for my work, the person's own number first). */
 export function nemochonkRamKeepGib(profile: string | null | undefined, ramGib: number | null | undefined, userGib: number | null = null): number {
   const user = Number(userGib);
   if (userGib != null && Number.isSafeInteger(user) && user > 0) return user;
   if (String(profile ?? 'performance').toLowerCase() !== 'work') return 2;
-  const ram = Number(ramGib);
-  return Math.min(8, Math.max(5, Math.ceil((Number.isFinite(ram) ? ram : 0) * 0.2)));
+  const ram = Number.isFinite(Number(ramGib)) ? Number(ramGib) : 0;
+  if (ram <= 32) return 5;
+  return Math.min(8, Math.max(5, Math.ceil(ram * 0.2)));
 }
 /** The PC's memory left once the RAM reserve is out: only the RAM is held back, the card stays whole. */
 export function nemochonkKeepFitHardware<H extends { ram_gb?: number | null }>(hw: H, keepGib: number): H {

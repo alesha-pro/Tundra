@@ -512,8 +512,9 @@ def software(why: Why, machine: dict, *, engine_version: str | None, build_optio
 
 
 # ------------------------------------------------------------------------------------------------------------ model
-QUANT = re.compile(r"(?i)(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z]+|Q\d_[A-Z0-9_]+|Q\d_K(?:_[A-Z]+)?|IQ\d_?[A-Z]*|BF16|F16|NVFP4|Q\d))(?=[-_.]|$)")
+QUANT = re.compile(r"(?i)(?:^|[-_.])((?:UD-)?(?:IQ\d_[A-Z]+|Q\d_[A-Z0-9_]+|Q\d_K(?:_[A-Z]+)?|IQ\d_?[A-Z]*|BF16|F16|NVFP4|FROST\d+(?:\.\d+)?|Q\d))(?=[-_.]|$)")
 SHARD = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$")
+AUXILIARY = re.compile(r"(?i)(?:^|[-_./])(?:ngram|ple|mmproj|dflash\d*|draft|mtp|cvec|expert-profile)(?=[-_.]|$)")
 
 
 def model_files_from(paths: list[str]) -> list[Path]:
@@ -538,8 +539,13 @@ def model_files_from(paths: list[str]) -> list[Path]:
 
 
 def detect_quantization(names: list[str]) -> str | None:
+    """The model's quantization from its file names: the n-gram table, image encoder, drafter, control vector and
+    expert profile carry their own format and are skipped; FROST packs name theirs in the main shard (#36)."""
     for name in names:
-        match = QUANT.search(name)
+        text = str(name).replace("\\", "/")
+        if AUXILIARY.search(text):
+            continue
+        match = QUANT.search(text)
         if match:
             return match.group(1).upper()
     return None

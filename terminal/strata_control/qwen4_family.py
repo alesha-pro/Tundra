@@ -2754,7 +2754,7 @@ def vram_reserve_args(backend=None, device=None, *, windows: bool | None = None,
 #: video-memory rules off.  GGUF_RUN_ARGS wrote 512 for every OS (measured on Linux; on Windows the engine's own ledger ends such a start about 320 MiB free, where it paged in #1376), and a start from the Terminal passed no RAM
 #: to keep at all: on a 16 GB card with 31 GB of RAM (#8413) the engine pinned its arena and the conversation cache until the PC was out of RAM.  So a Windows start of the GGUF build on a discrete card (a) raises that 512 to
 #: the engine's own floor for the card (wddm_reserve_floor_mib: 1280 on a 16 GB card, which #8387 measured stable on a 9070 XT, where 1536 with the CPU prompt share was not; the Radeon's 2560 is untested, so it is not used;
-#: a number the person set is kept), (b) asks the engine to keep RAM free (RAM_KEEP_ENV, the app's "Leave room for my work" rule: a fifth of the RAM, 5 to 8 GiB) and (c) keeps the conversation cache's RAM floor at the same number.
+#: a number the person set is kept), (b) asks the engine to keep RAM free (RAM_KEEP_ENV, the app's "Leave room for my work" rule: 5 GiB at 32 GB and under, a fifth of the RAM above that, 5 to 8 GiB) and (c) keeps the conversation cache's RAM floor at the same number.
 GGUF_VRAM_RESERVE_MIB = 512                       # the number GGUF_RUN_ARGS writes (the first start of the GGUF build on a Linux A6000)
 RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"              # the engine's name for it (0.1.56 and newer; an older engine ignores an environment variable it does not know)
 RAM_KEEP_MIN_GIB = 5
@@ -2766,7 +2766,9 @@ NO_MEMORY_GUARD_ENV = "STRATA_NO_QWEN4_MEMORY_GUARD"      # =1: the start is as 
 
 
 def ram_keep_gib(ram_gib) -> int:
-    """The RAM (GiB) a Windows start of the GGUF build asks the engine to keep free: a fifth of the PC's RAM rounded up, never under 5 or over 8 (7 at 31 GB).  The same rule as the app's ramKeepGib
+    """The RAM (GiB) a Windows start of the GGUF build asks the engine to keep free: 5 GiB at 32 GB of RAM or less
+    (7 at 31-32 GB left too little for the FROST expert arena, #36); above 32 GB a fifth of the PC's RAM rounded up,
+    never under 5 or over 8 (8 at 36 GB and above).  The same rule as the app's ramKeepGib
     (app/host/server/native-resources.mjs).  0 when the RAM is not known."""
     try:
         ram = float(ram_gib or 0.0)
@@ -2774,6 +2776,8 @@ def ram_keep_gib(ram_gib) -> int:
         return 0
     if ram <= 0:
         return 0
+    if ram <= 32:
+        return RAM_KEEP_MIN_GIB
     return int(min(RAM_KEEP_MAX_GIB, max(RAM_KEEP_MIN_GIB, -(-ram * 0.2 // 1))))
 
 

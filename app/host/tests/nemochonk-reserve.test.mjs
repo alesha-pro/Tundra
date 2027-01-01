@@ -50,7 +50,7 @@ test('the RAM kept free: 2 GiB by default and for Full performance, 20 % (5 to 8
   for (const ram of [8, 16, 32, 64, 128]) assert.equal(nemochonkRamKeepGib('performance', ram), 2, `performance ${ram}`);
   assert.equal(nemochonkRamKeepGib(undefined, 64), 2, 'no choice made: Full performance');
   assert.equal(nemochonkRamKeepGib(null, 64), 2);
-  const work = { 8: 5, 16: 5, 24: 5, 32: 7, 40: 8, 64: 8, 96: 8, 128: 8 };
+  const work = { 8: 5, 16: 5, 24: 5, 32: 5, 40: 8, 64: 8, 96: 8, 128: 8 };
   for (const [ram, want] of Object.entries(work)) {
     assert.equal(nemochonkRamKeepGib('work', Number(ram)), want, `work ${ram}`);
     assert.equal(nemochonkRamKeepGib('work', Number(ram)), ramKeepGib(Number(ram)), `the Flash-Next rule at ${ram}`);
@@ -99,7 +99,7 @@ test('video memory holds display-aware reserve on Leave room for my work (#10666
 test('the Computer use choice reaches the engine start as STRATA_RAM_KEEP_GIB (the key Qwen4 and Flash-Next use), and the person\'s own choice stays', () => {
   const control = src('server/native-control.mjs');
   assert.match(control, /const launch=withRamReserve\(cfg,ramReserve\(\)\.gib\);\n  if\(isNemochonk\(cfg\)&&!nemochonkOwnRamKeep\(cfg\)\)Object\.assign\(launch,withRamReserve\(cfg,nemochonkRamKeepGib\(args\.resourceProfile,snapshot\.hardware\?\.ram_gb,ramReserve\(\)\.gib\)\)\);/);
-  for (const [profile, ram, want] of [['performance', 64, '2'], [undefined, 64, '2'], ['work', 64, '8'], ['work', 32, '7'], ['work', 16, '5']]) {
+  for (const [profile, ram, want] of [['performance', 64, '2'], [undefined, 64, '2'], ['work', 64, '8'], ['work', 32, '5'], ['work', 16, '5']]) {
     const launch = withRamReserve(cfg(), nemochonkRamKeepGib(profile, ram, null));
     assert.equal(launch.env.STRATA_RAM_KEEP_GIB, want, `${profile} ${ram}`);
     assert.deepEqual(launch.args, cfg().args, 'the arguments are not touched: no memory flag of the app\'s');

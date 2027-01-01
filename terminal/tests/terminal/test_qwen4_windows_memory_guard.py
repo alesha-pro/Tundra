@@ -2,7 +2,7 @@
 
 A 16 GB Radeon with 31 GB of RAM froze twice with the Terminal's start of UD-IQ3_XXS: the start line carried `--vram-reserve-mib 512` (a number on the command line turns the engine's own Windows reserve
 off; the engine keeps 1280 MiB on a 16 GB display card by itself) and no RAM to keep (the engine then pins its whole expert arena whenever it fits, and parks conversations down to 2.5 GiB free).  The Windows
-start now (a) raises setup's 512 to the engine's own floor for the card, (b) sets STRATA_RAM_KEEP_GIB (a fifth of the RAM, 5 to 8 GiB) and (c) raises the conversation cache's RAM floor to the same number.
+start now (a) raises setup's 512 to the engine's own floor for the card, (b) sets STRATA_RAM_KEEP_GIB (5 GiB at 32 GB and under, a fifth above, 5 to 8 GiB) and (c) raises the conversation cache's RAM floor to the same number.
 Linux, a Mac, an integrated GPU, the .strata builds, a number or RAM mode of the person's and `"memory_guard": false` are as they were.
 
     python -m pytest tests/terminal/test_qwen4_windows_memory_guard.py
@@ -38,15 +38,15 @@ def value(args, flag):
 
 
 class TheNumbers(unittest.TestCase):
-    def test_a_fifth_of_the_ram_between_five_and_eight_gib(self):
-        for ram, want in ((31.1, 7), (32, 7), (24, 5), (16, 5), (8, 5), (4, 5), (48, 8), (64, 8), (128, 8), (25, 5), (26, 6)):
+    def test_five_gib_at_32_gb_and_under_a_fifth_above(self):
+        for ram, want in ((31.1, 5), (32, 5), (24, 5), (16, 5), (8, 5), (4, 5), (33, 7), (36, 8), (48, 8), (64, 8), (128, 8), (25, 5), (26, 5)):
             self.assertEqual(F.ram_keep_gib(ram), want, ram)
         for unknown in (0, None, -1, "x"):
             self.assertEqual(F.ram_keep_gib(unknown), 0, unknown)
 
     def test_the_app_and_the_terminal_use_one_rule(self):
         src = (TERMINAL.parent / "app" / "host" / "server" / "native-resources.mjs").read_text(encoding="utf-8")
-        self.assertIn("Math.min(8,Math.max(5,Math.ceil((Number(ram)||0)*.2)))", src)
+        self.assertIn("return r<=32?5:Math.min(8,Math.max(5,Math.ceil(r*.2)))", src)
         self.assertEqual((F.RAM_KEEP_MIN_GIB, F.RAM_KEEP_MAX_GIB), (5, 8))
 
     def test_setup_still_writes_512_and_the_constant_says_so(self):
@@ -141,8 +141,8 @@ class RamKept(unittest.TestCase):
             os.environ.pop("STRATA_RAM_KEEP_GIB", None)
             return K.ram_keep_for(cfg or gguf_cfg(), list(args), ram_gib=ram, **kw)
 
-    def test_a_31_gb_pc_keeps_7_gib(self):
-        self.assertEqual(self.keep(), 7)
+    def test_a_32_gb_pc_keeps_5_gib(self):
+        self.assertEqual(self.keep(), 5)
         self.assertEqual(self.keep(ram=16), 5)
         self.assertEqual(self.keep(ram=64), 8)
 
@@ -155,14 +155,14 @@ class RamKept(unittest.TestCase):
     def test_linux_is_off_by_default_and_the_same_numbers_when_asked_for(self):
         """#8271 (2x RX 6800, 64 GB, 36 GB in use) and #7302 (a kernel bug of locked memory) are not RAM running out: no default there.  A person who wants the rules asks."""
         self.assertEqual(self.keep(windows=False), 0)
-        self.assertEqual(self.keep(gguf_cfg(memory_guard=True), windows=False), 7)
+        self.assertEqual(self.keep(gguf_cfg(memory_guard=True), windows=False), 5)
         self.assertEqual(self.keep(gguf_cfg(memory_guard=True), windows=False, ram=64), 8)
         with mock.patch.dict("os.environ", {"STRATA_QWEN4_MEMORY_GUARD": "1"}):
-            self.assertEqual(K.ram_keep_for(gguf_cfg(), list(ISSUE_ARGS), ram_gib=31.1, windows=False, discrete=True), 7)
+            self.assertEqual(K.ram_keep_for(gguf_cfg(), list(ISSUE_ARGS), ram_gib=31.1, windows=False, discrete=True), 5)
         self.assertEqual(self.keep(gguf_cfg(memory_guard=False), windows=False), 0)
         self.assertEqual(self.keep(gguf_cfg(memory_guard=True), windows=False, discrete=False), 0)          # not on a shared pool
         floor = K.ram_floor_args(gguf_cfg(memory_guard=True), list(ISSUE_ARGS), ram_gib=31.1, windows=False, discrete=True)
-        self.assertEqual(value(floor, F.RAM_KEEP_FLOOR_FLAG), str(7 * 1024))
+        self.assertEqual(value(floor, F.RAM_KEEP_FLOOR_FLAG), str(5 * 1024))
         # the video-memory rule is Windows's own, whatever was asked on Linux
         same = K.with_windows_vram_rule(gguf_cfg(memory_guard=True), list(ISSUE_ARGS), windows=False, discrete=True, vram_gib=16.0, announce=False)
         self.assertEqual(same, ISSUE_ARGS)
@@ -182,7 +182,7 @@ class RamKept(unittest.TestCase):
         env = {"PATH": "x"}
         with mock.patch("builtins.print") as printed:
             K.with_ram_keep_env(gguf_cfg(), list(ISSUE_ARGS), env, ram_gib=31.1, windows=True, discrete=True)
-        self.assertEqual(env["STRATA_RAM_KEEP_GIB"], "7")
+        self.assertEqual(env["STRATA_RAM_KEEP_GIB"], "5")
         self.assertEqual(printed.call_count, 1)
         again = dict(env, STRATA_RAM_KEEP_GIB="3")
         K.with_ram_keep_env(gguf_cfg(), list(ISSUE_ARGS), again, ram_gib=31.1, windows=True, discrete=True, announce=False)
@@ -193,7 +193,7 @@ class RamKept(unittest.TestCase):
 
     def test_the_conversation_cache_keeps_the_same_ram(self):
         out = K.ram_floor_args(gguf_cfg(), list(ISSUE_ARGS), ram_gib=31.1, windows=True, discrete=True)
-        self.assertEqual(value(out, F.RAM_KEEP_FLOOR_FLAG), str(7 * 1024))
+        self.assertEqual(value(out, F.RAM_KEEP_FLOOR_FLAG), str(5 * 1024))
         self.assertEqual(out[:len(ISSUE_ARGS)], ISSUE_ARGS)
         mine = [*ISSUE_ARGS, F.RAM_KEEP_FLOOR_FLAG, "4096"]
         self.assertEqual(K.ram_floor_args(gguf_cfg(), list(mine), ram_gib=31.1, windows=True, discrete=True), mine)
@@ -213,7 +213,7 @@ class ServerStart(unittest.TestCase):
                 mock.patch.dict("os.environ", {}, clear=False):
             import os
             os.environ.pop("STRATA_RAM_KEEP_GIB", None)
-            self.assertEqual(server.child_env(cfg).get("STRATA_RAM_KEEP_GIB"), "7")
+            self.assertEqual(server.child_env(cfg).get("STRATA_RAM_KEEP_GIB"), "5")
             self.assertEqual(server.child_env(gguf_cfg(env={"STRATA_RAM_KEEP_GIB": "6"})).get("STRATA_RAM_KEEP_GIB"), "6")
         with mock.patch.object(K, "_is_windows", lambda: False), mock.patch.dict("os.environ", {}, clear=False):
             import os
@@ -226,7 +226,7 @@ class ServerStart(unittest.TestCase):
             self.assertNotIn("STRATA_RAM_KEEP_GIB", server.child_env(other))
 
     def test_the_issue_start_end_to_end(self):
-        """The #8413 start: 1280 for the card instead of 512, 7 GiB kept (31.1 GB), the conversation cache floor at 7 GiB."""
+        """The #8413 start: 1280 for the card instead of 512, 5 GiB kept (31.1 GB), the conversation cache floor at 5 GiB."""
         from serve import server
         cfg = gguf_cfg()
         with mock.patch.object(K, "_is_windows", lambda: True), mock.patch.object(K, "windows_discrete_card", lambda c: True), mock.patch.object(K, "windows_card_gib", lambda c: 16.0), \
@@ -240,7 +240,7 @@ class ServerStart(unittest.TestCase):
             except Exception as e:                                           # noqa: BLE001 - the generic start needs files of a real install in places; the unit tests above hold the rule
                 self.skipTest(f"the generic start needs an install here: {type(e).__name__}")
         self.assertEqual(value(args, "--vram-reserve-mib"), "1280")
-        self.assertEqual(value(args, F.RAM_KEEP_FLOOR_FLAG), str(7 * 1024))
+        self.assertEqual(value(args, F.RAM_KEEP_FLOOR_FLAG), str(5 * 1024))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux KFD GPU ordinals")

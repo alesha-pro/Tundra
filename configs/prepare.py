@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = ROOT / "terminal"
 TOOLS = TERMINAL / "tools"
 DEFAULT_CONTEXT = "262144"
+PLE_RAM_HEADROOM_GB = 16.0        # the RAM left besides the model and n-gram table for --ple-io ram (setup_config.py's SSD rule)
 
 
 def _ensure_qwen4_profile(root):
@@ -256,6 +257,37 @@ def _resolve_gpu_selection(*, exe_name, gpus=None, tp=None, gpu=None, detected_g
     return selected
 
 
+def _host_ram_gb() -> float:
+    if str(TERMINAL) not in sys.path:
+        sys.path.insert(0, str(TERMINAL))
+    from strata_control import split_engine
+    return float(split_engine.ram_gib()[0])
+
+
+def ple_io_for(ram_gb, model_bytes, table_bytes, *, lite=True) -> str:
+    """`--ple-io`: keep the n-gram table in RAM only when host RAM holds the model, the table and 16 GB besides;
+    otherwise read its rows from the SSD (`direct`, #36).  The same headroom as setup_config.py's SSD rule."""
+    if not lite:
+        return "direct"
+    try:
+        need = (float(model_bytes) + float(table_bytes)) / 1e9 + PLE_RAM_HEADROOM_GB
+    except (TypeError, ValueError):
+        return "direct"
+    return "ram" if float(ram_gb or 0.0) >= need else "direct"
+
+
+def _ple_io_for_files(model, ple, *, lite=True) -> str:
+    if not lite:
+        return "direct"
+    try:
+        model_bytes = Path(model).stat().st_size
+        table_bytes = Path(ple).stat().st_size
+        ram_gb = _host_ram_gb()
+    except (OSError, ValueError, ImportError):
+        return "direct"
+    return ple_io_for(ram_gb, model_bytes, table_bytes, lite=True)
+
+
 def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=False, corpus_draft=False,
             host="127.0.0.1", port=8080, gpus=None, tp=None, gpu=None, detected_gpus=None, frost=None):
     """The run config of one model. `kv` other than auto is written as "kv_type": the start puts it into the
@@ -291,6 +323,7 @@ def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=Fals
         else:
             model = one(root, "**/*-00001-of-00002.gguf")
             ple = one(root, "**/*-00002-of-00002.gguf")
+        ple_io = _ple_io_for_files(model, ple, lite=lite)
         if lite and not frost:
             trunk = root / "trunk40.gguf"
             subprocess.run([sys.executable, TOOLS / "qwen4_split_gguf.py", "--gguf", model, "--out", trunk], check=True)
@@ -300,7 +333,7 @@ def prepare(name, build=None, kv="auto", drafting="auto", *, adaptive_draft=Fals
         subprocess.run([sys.executable, TOOLS / "iq_pack.py", "--gguf", model, "--out", pack,
                         "--compat-bf16", *options], check=True)
         tok = pack / "tokenizer"
-        args = ["--pack", str(pack), "--native", model, "--ple-gguf", ple, "--ple-io", "ram" if lite else "direct",
+        args = ["--pack", str(pack), "--native", model, "--ple-gguf", ple, "--ple-io", ple_io,
                 "--max-context", DEFAULT_CONTEXT, "--kv", "int8", "--expert-cache", "auto",
                 "--cvec-mode", "project", "--cvec-dir", "per-layer"]
         if name == "qwen4":

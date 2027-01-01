@@ -1256,5 +1256,27 @@ class RedactorKeyTests(unittest.TestCase):
         self.assertEqual(bench_facts.redactor("pw12")("the password is pw12."), "the password is <key>.")
 
 
+class QuantizationDetectionTests(unittest.TestCase):
+    """#36: auxiliary files must not name the model's quantization; FROST shards name their own."""
+
+    def test_auxiliary_files_are_skipped(self):
+        names = ["Qwen4-35B-A3B-ngram-IQ4_NL.gguf", "mmproj-F16.gguf", "dflash2-Q4_0-sel4.pack",
+                 "qwen4-35b-a3b-cvec-nht.gguf", "Qwen4-35B-A3B-PLE-Q8_0.gguf", "trunk40.gguf"]
+        self.assertIsNone(bench_facts.detect_quantization(names))
+        self.assertEqual(bench_facts.detect_quantization(names + ["Qwen3.8-Flash-Next-IQ2_XS-00001-of-00001.gguf"]),
+                         "IQ2_XS")
+
+    def test_ngram_path_is_skipped(self):
+        self.assertEqual(bench_facts.detect_quantization(["/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"]), None)
+        self.assertEqual(bench_facts.detect_quantization(["C:\\models\\ngram\\Qwen4-35B-A3B-ngram-IQ4_NL.gguf"]), None)
+
+    def test_frost_names_are_quantizations(self):
+        for profile in ("FROST3", "FROST3.5", "FROST4"):
+            names = ["Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+                     f"Qwen4-35B-A3B-{profile}-00001-of-00002.gguf",
+                     f"Qwen4-35B-A3B-{profile}-00002-of-00002.gguf"]
+            self.assertEqual(bench_facts.detect_quantization(names), profile)
+
+
 if __name__ == "__main__":
     unittest.main()
