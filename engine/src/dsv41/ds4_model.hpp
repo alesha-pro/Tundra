@@ -35,6 +35,7 @@ struct Options {
     std::string engram_meta;          // optional GGUF carrying Engram hash metadata
     std::string dspark_gguf;          // optional Direct-GGUF DSpark-3 file (arch=dflash)
     std::string mmproj;               // optional Direct-GGUF Vision tower file (deepseek41v)
+    std::string control_bank;         // optional GGUF controlvector bank (--control-bank)
     int64_t max_context = 262144;
     cache::KvLayout kv;
     std::vector<int> gpus;            // empty: every visible GPU
@@ -173,6 +174,12 @@ public:
     /// verify() alike: over the last `last_n` tokens the state has consumed (at most 4096; a verify window's row counts
     /// the drafts before it).  last_n 0 (or every penalty neutral): none, the picks exactly as without.
     void set_penalties(int last_n, float repeat, float freq, float present);
+    bool set_control_bank_enabled(bool on);
+    bool has_control_bank() const;
+    bool control_bank_dirty() const;
+    uint64_t control_bank_key(bool enabled) const;
+    uint64_t control_bank_digest() const;
+    std::string slot_identity_for_cb(bool enabled) const;
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
 

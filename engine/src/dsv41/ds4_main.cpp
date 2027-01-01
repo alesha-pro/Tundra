@@ -487,6 +487,7 @@ struct Req {
     int pen_n = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     bool cache_prompt = true;
+    bool cvec = true;
     std::string lora_scales;
     std::string file;   // GENI: the pictures
     std::vector<int> ids;
@@ -636,6 +637,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "penalty_freq") r.pen_freq = std::strtof(v.c_str(), nullptr);
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
         else if (k == "cache_prompt") r.cache_prompt = std::atoi(v.c_str()) != 0;
+        else if (k == "cvec") r.cvec = std::atoi(v.c_str()) != 0;
         else if (k == "lora_scales") r.lora_scales = v;
         else if (k == "rid") r.rid = std::atoll(v.c_str());
     }
@@ -706,6 +708,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::string path;                            // empty: the state is in data (RAM)
         uint64_t bytes = 0, used = 0;
         uint64_t lora_digest = 0;
+        uint64_t cb_key = 0;
         std::string identity;
         std::shared_ptr<std::vector<uint8_t>> data;   // the RAM slot's bytes (null: a file slot)
         std::vector<int64_t> cks;                     // the positions short of its end it can be taken back at
@@ -713,7 +716,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     std::vector<Slot> slots;
     uint64_t slot_clock = 0, slot_seq = 0;
     uint64_t live_lora_digest = m.lora_digest();
-    const std::string slot_identity = m.slot_identity();
+    uint64_t live_cb_key = m.control_bank_digest();
     const auto note = [&](const std::string& msg) {
         std::fprintf(stderr, "ds4 slots: %s\n", msg.c_str());
         std::printf("NOTE sessions: %s\n", msg.c_str());
@@ -731,8 +734,22 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     };
     // a .meta of this model -> its tokens and the slot's size (false: foreign, damaged or not this model's)
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
-                               std::vector<int64_t>& cks) -> bool {
-        return strata::ds4::slotmeta::read(path, m.slot_identity(), m.max_context(), toks, bytes, cks);
+                               std::vector<int64_t>& cks, uint64_t& cb_key, std::string& id_out) -> bool {
+        const std::string id_off = m.slot_identity_for_cb(false);
+        if (strata::ds4::slotmeta::read(path, id_off, m.max_context(), toks, bytes, cks)) {
+            cb_key = 0;
+            id_out = id_off;
+            return true;
+        }
+        if (m.has_control_bank()) {
+            const std::string id_on = m.slot_identity_for_cb(true);
+            if (strata::ds4::slotmeta::read(path, id_on, m.max_context(), toks, bytes, cks)) {
+                cb_key = m.control_bank_key(true);
+                id_out = id_on;
+                return true;
+            }
+        }
+        return false;
     };
     const auto slot_age_days = [](const std::string& p) {
         std::error_code ec;
@@ -834,6 +851,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         auto buf = std::make_shared<std::vector<uint8_t>>();
         std::string e;
         const uint64_t cur_digest = m.lora_digest();
+        const uint64_t cur_cb = m.control_bank_digest();
         const std::string cur_id = m.slot_identity();
         const uint64_t bytes = m.slot_save(*buf, e);   // (a state unchanged since it was taken refuses here: nothing
         if (bytes == 0) {                             // changes, its slot stays)
@@ -843,10 +861,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             return;
         }
         for (size_t i = slots.size(); i-- > 0;)   // an earlier state of this conversation is superseded
-            if (slots[i].lora_digest == cur_digest && slots[i].identity == cur_id &&
+            if (slots[i].lora_digest == cur_digest && slots[i].cb_key == cur_cb && slots[i].identity == cur_id &&
                 slots[i].tokens.size() <= t.size() && std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()))
                 slot_drop(i);
-        slots.push_back({t, "", bytes, ++slot_clock, cur_digest, cur_id, nullptr, m.check_positions()});
+        slots.push_back({t, "", bytes, ++slot_clock, cur_digest, cur_cb, cur_id, nullptr, m.check_positions()});
         slots.back().data = buf;
         while (true) {   // past the cap: the least recently used conversation in RAM to the folder, or gone
             int ram = 0, disk = 0;
@@ -876,10 +894,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         whole = false;
         if (slot_max <= 0 || prompt.size() < 2) return 0;
         const uint64_t cur_lora = m.lora_digest();
+        const uint64_t cur_cb = m.control_bank_digest();
+        const std::string cur_id = m.slot_identity();
         std::vector<size_t> match_idx;
         std::vector<strata::ds4::slotmeta::Cand> cands;
         for (size_t i = 0; i < slots.size(); ++i) {
-            if (slots[i].lora_digest != cur_lora) continue;
+            if (slots[i].lora_digest != cur_lora || slots[i].cb_key != cur_cb || slots[i].identity != cur_id) continue;
             match_idx.push_back(i);
             cands.push_back({&slots[i].tokens, &slots[i].cks});
         }
@@ -946,6 +966,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::vector<uint8_t> data;
         uint64_t used = 0;
         uint64_t lora_digest = 0;
+        uint64_t cb_key = 0;
     };
     std::vector<Prefix> prefixes;
     uint64_t prefix_clock = 0;
@@ -955,9 +976,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // the longest kept start the prompt begins with, past `floor` tokens and short of its last token (none: -1)
     const auto prefix_find = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor) -> int {
         const uint64_t cur_lora = m.lora_digest();
+        const uint64_t cur_cb = m.control_bank_digest();
         int best = -1;
         for (size_t i = 0; i < prefixes.size(); ++i) {
-            if (prefixes[i].lora_digest != cur_lora) continue;
+            if (prefixes[i].lora_digest != cur_lora || prefixes[i].cb_key != cur_cb) continue;
             const auto& t = prefixes[i].tokens;
             if (t.size() <= floor || t.size() + 1 > prompt.size() ||
                 (best >= 0 && t.size() <= prefixes[(size_t) best].tokens.size()))
@@ -973,11 +995,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // (at > 0: the state as it stood at that restore point of the read, which went on past it - no stop at the start)
     const auto prefix_keep = [&](size_t at = 0) {
         const uint64_t cur_lora = m.lora_digest();
+        const uint64_t cur_cb = m.control_bank_digest();
         const std::vector<int32_t> t = at > 0 ? std::vector<int32_t>(m.tokens().begin(), m.tokens().begin() + (long) at)
                                               : m.tokens();
         if (prefix_max <= 0 || t.size() < prefix_min) return;
         for (Prefix& p : prefixes)
-            if (p.lora_digest == cur_lora && p.tokens == t) {
+            if (p.lora_digest == cur_lora && p.cb_key == cur_cb && p.tokens == t) {
                 p.used = ++prefix_clock;
                 return;
             }
@@ -993,6 +1016,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         p.tokens = t;
         p.used = ++prefix_clock;
         p.lora_digest = cur_lora;
+        p.cb_key = cur_cb;
         prefixes.push_back(std::move(p));
         uint64_t total = 0;
         for (const Prefix& x : prefixes) total += x.data.size();
@@ -1037,8 +1061,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             struct Found {
                 std::string bin;
                 std::vector<int32_t> toks;
-                uint64_t bytes;
+                uint64_t bytes = 0;
                 std::vector<int64_t> cks;
+                uint64_t cb_key = 0;
+                std::string id;
                 fs::file_time_type t;
             };
             std::vector<Found> found;
@@ -1054,9 +1080,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 if (!is_meta) continue;      // a .bin is judged by its .meta
                 const std::string bin = p.substr(0, p.size() - 5) + ".bin";
-                Found fd{bin, {}, 0, {}, fs::last_write_time(de.path(), ec)};
+                Found fd{bin, {}, 0, {}, 0, {}, fs::last_write_time(de.path(), ec)};
                 const uint64_t have = fs::exists(bin, ec) ? (uint64_t) fs::file_size(bin, ec) : 0;
-                if (meta_read(p, fd.toks, fd.bytes, fd.cks) && have == fd.bytes && fd.bytes > 0 && slot_age_days(p) <= slot_days)
+                if (meta_read(p, fd.toks, fd.bytes, fd.cks, fd.cb_key, fd.id) && have == fd.bytes && fd.bytes > 0 && slot_age_days(p) <= slot_days)
                     found.push_back(std::move(fd));
                 else {
                     ++refused;
@@ -1074,7 +1100,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             uint64_t total = 0;
             for (auto& fd : found) {
                 total += fd.bytes;
-                slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, live_lora_digest, slot_identity, nullptr, std::move(fd.cks)});
+                slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, live_lora_digest, fd.cb_key, std::move(fd.id), nullptr, std::move(fd.cks)});
             }
             std::string msg = "folder " + slot_dir.string() + ": " + std::to_string(slots.size()) +
                               " conversation(s) kept from earlier runs (" + gb(total) + ")";
@@ -1191,6 +1217,23 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 return false;
             }
         }
+        if (m.has_control_bank()) {
+            const uint64_t want_cb = m.control_bank_key(r.cvec);
+            if (want_cb != live_cb_key || m.control_bank_dirty()) {
+                if (want_cb != live_cb_key) {
+                    if (held.empty()) slot_put("");
+                    m.reset();
+                    held.clear();
+                }
+                if (!m.set_control_bank_enabled(r.cvec)) {
+                    std::printf("ERR%s control-bank toggle failed\n", tag.c_str());
+                    std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), r.ids.size());
+                    std::fflush(stdout);
+                    return false;
+                }
+                live_cb_key = m.control_bank_digest();
+            }
+        }
         const bool use_cache = reuse && r.cache_prompt;
         if (!use_cache) {
             m.reset();
@@ -1218,7 +1261,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (!use_cache) {
             // A cleared live session must not fall through to prefix_find / slot_take.
             continued = true;
-        } else if ((n_state > 0 || slot_max <= 0) && c == n_state && n_state < r.ids.size()) {
+        } else if ((n_state > 0 || (slot_max <= 0 && (!m.has_control_bank() || prefixes.empty()))) && c == n_state && n_state < r.ids.size()) {
             from = n_state;
             continued = true;
         }
@@ -2782,6 +2825,7 @@ int main(int argc, char** argv) {
             o.dspark_auto = false;
             spec = true;
         } else if (a == "--mmproj") o.mmproj = val("--mmproj");
+        else if (a == "--control-bank") o.control_bank = val("--control-bank");
         else if (a == "--lazy-context") o.lazy_context = true;
         else if (a == "--cards" || a == "--tp") {
             std::vector<int> n;
@@ -2938,6 +2982,10 @@ int main(int argc, char** argv) {
             return 2;
         }
         return strata::ds4::pack_info(o.pack, stdout);
+    }
+    if (!o.control_bank.empty() && o.seqs > 1) {
+        std::fprintf(stderr, "ds4: --control-bank is not supported with --parallel > 1 yet\n");
+        return 2;
     }
     if (multi_check && (o.seqs < 2 || ids_s.empty())) {
         std::fprintf(stderr, "--multi-check needs --parallel 2..8 and --ids\n");
