@@ -7,6 +7,7 @@
 #include "glimmer/tp/tp_gathered.hpp"
 #include "glimmer/kernels/linear.cuh"
 #include "glimmer/kernels/embed_q4k.cuh"
+#include "glimmer/kernels/filtered_gumbel.cuh"
 #include "glimmer/prefill/linear.hpp"
 #include "glimmer/prefill/transport.hpp"
 #include "glimmer/weights/weights.hpp"
@@ -681,6 +682,7 @@ struct Rank: t::Linear {
     int head_rows=0;
     bool collect_logits=false;
     bool gpu_gumbel=false;
+    bool gpu_gumbel_filtered=false;
     bool use_gathered_tp=false;
     tg::RankLink glink{};
     tg::AttnShard ashard{};
@@ -691,6 +693,9 @@ struct Rank: t::Linear {
     const d::TreePlan *active_head_tree=nullptr;
     GumbelParams *d_gumbel=nullptr;
     GumbelHit *gumbel_partials=nullptr;
+    glimmer::sampling::FilteredParams *d_filtered_gumbel=nullptr;
+    glimmer::sampling::FilteredWorkspace filtered_ws{};
+    glimmer::sampling::GumbelHit *filtered_partials=nullptr;
     // Absolute prompt rows, layer-major inside each host page. Global
     // attention already has linear storage on the device. The two local
     // rings wrap independently and decode can overwrite both completely.
@@ -1033,6 +1038,25 @@ struct Rank: t::Linear {
         d_gumbel=mem.alloc<GumbelParams>(1);gumbel_partials=mem.alloc<GumbelHit>(16*16);
         CU(cudaMemset(d_gumbel,0,sizeof(GumbelParams)));
         CU(cudaMemset(gumbel_partials,0,sizeof(GumbelHit)*16*16));
+        if(n==1){
+            d_filtered_gumbel=mem.alloc<glimmer::sampling::FilteredParams>(1);
+            filtered_partials=mem.alloc<glimmer::sampling::GumbelHit>(
+                glimmer::sampling::kMaxRows*glimmer::sampling::kParts);
+            filtered_ws.states=mem.alloc<glimmer::sampling::FilteredRowState>(glimmer::sampling::kMaxRows);
+            filtered_ws.cnt_hist=mem.alloc<uint32_t>(
+                glimmer::sampling::kMaxRows*glimmer::sampling::kRadixBins11);
+            filtered_ws.mass_hist=mem.alloc<unsigned long long>(
+                glimmer::sampling::kMaxRows*glimmer::sampling::kRadixBins11);
+            CU(cudaMemset(d_filtered_gumbel,0,sizeof(glimmer::sampling::FilteredParams)));
+            CU(cudaMemset(filtered_partials,0,sizeof(glimmer::sampling::GumbelHit)*
+                          glimmer::sampling::kMaxRows*glimmer::sampling::kParts));
+            CU(cudaMemset(filtered_ws.states,0,sizeof(glimmer::sampling::FilteredRowState)*
+                          glimmer::sampling::kMaxRows));
+            CU(cudaMemset(filtered_ws.cnt_hist,0,sizeof(uint32_t)*
+                          glimmer::sampling::kMaxRows*glimmer::sampling::kRadixBins11));
+            CU(cudaMemset(filtered_ws.mass_hist,0,sizeof(unsigned long long)*
+                          glimmer::sampling::kMaxRows*glimmer::sampling::kRadixBins11));
+        }
         if(use_gathered_tp){
             gumbel_best=mem.alloc<tg::GumbelItem>(16);
             CU(cudaMemset(gumbel_best,0,sizeof(tg::GumbelItem)*16));
@@ -1290,10 +1314,17 @@ struct Rank: t::Linear {
                                              head_x_bf16,H,logits,head.l.n,m,st));
                 }
 #endif
-                gumbel_sample_stage1<<<dim3(m,16),256,0,st>>>(
-                    logits,gumbel_partials,head.l.n,j.base_id,
-                    w.state,head_base_offset,active_head_tree,d_gumbel);
-                gumbel_sample_merge<<<m,32,0,st>>>(gumbel_partials,hits,use_gathered_tp?gumbel_best:nullptr);
+                if(gpu_gumbel_filtered){
+                    glimmer::sampling::launch_filtered_gumbel_sample(
+                        logits,m,head.l.n,j.base_id,
+                        w.state,head_base_offset,active_head_tree,
+                        d_filtered_gumbel,filtered_ws,filtered_partials,hits,st);
+                }else{
+                    gumbel_sample_stage1<<<dim3(m,16),256,0,st>>>(
+                        logits,gumbel_partials,head.l.n,j.base_id,
+                        w.state,head_base_offset,active_head_tree,d_gumbel);
+                    gumbel_sample_merge<<<m,32,0,st>>>(gumbel_partials,hits,use_gathered_tp?gumbel_best:nullptr);
+                }
                 if(collect_logits)softcap<<<(m*head.l.n+255)/256,256,0,st>>>(logits,m*head.l.n);
             }else if(m>=3&&!head_lora){
                 if(teacher||save||(collect_logits&&head_rows))j.out=logits;
@@ -1863,7 +1894,11 @@ struct Case {
     int width=0,pp_tile=0;
     string pp_method;
     double temperature=0.0;
+    double top_p=1.0;
+    double min_p=0.0;
+    int top_k=0;
     uint64_t seed=0;
+    bool spec_stats=false;
     void load(){
         require(tokens>=2&&tokens<=16384,"invalid output limit");
         require(topology=="1"||topology=="2"||topology=="3"||topology=="4"||topology=="hybrid","invalid topology");
@@ -2191,12 +2226,32 @@ struct Session final : TokenStream {
     void run(const Case& test,Options* options=nullptr,int* first_out=nullptr){
         bool resident=options!=nullptr;
         const bool drafts=ranks[0]->cache!=nullptr;
-        const bool filtered_sampling=resident&&options->temperature>0&&
-                                     (options->top_k>0||options->top_p<1.0||options->min_p>0.0);
-        const bool gpu_gumbel=!filtered_sampling&&((resident&&options->temperature>0)||test.temperature>0.0);
         const double gumbel_temp=resident?options->temperature:test.temperature;
         const uint64_t gumbel_seed=resident?options->seed:test.seed;
-        bool sampling=filtered_sampling;
+        const int gumbel_top_k=resident?options->top_k:test.top_k;
+        const double gumbel_top_p=resident?options->top_p:test.top_p;
+        const double gumbel_min_p=resident?options->min_p:test.min_p;
+        const bool has_filters=((gumbel_top_k>0&&gumbel_top_k<V)||gumbel_top_p<1.0||gumbel_min_p>0.0);
+        const bool filtered_sampling=(gumbel_temp>0.0)&&has_filters;
+        const bool gpu_filtered_enabled=(mesh.nr==1)&&env("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING",1);
+        const bool use_gpu_filtered=filtered_sampling&&gpu_filtered_enabled;
+        const bool gpu_gumbel=(gumbel_temp>0.0)&&(!filtered_sampling||use_gpu_filtered);
+        Options cli_fallback_opts;
+        if(!resident&&filtered_sampling&&!use_gpu_filtered){
+            cli_fallback_opts.temperature=gumbel_temp;
+            cli_fallback_opts.top_k=gumbel_top_k;
+            cli_fallback_opts.top_p=gumbel_top_p;
+            cli_fallback_opts.min_p=gumbel_min_p;
+            cli_fallback_opts.seed=gumbel_seed;
+            cli_fallback_opts.rng.seed(gumbel_seed);
+            options=&cli_fallback_opts;
+        }
+        bool sampling=filtered_sampling&&!use_gpu_filtered;
+        const bool want_spec_stats=test.spec_stats||(env("TUNDRA_SPEC_STATS",0)!=0);
+        const char* sampling_mode_name=
+            (gumbel_temp<=0.0)?"greedy":
+            (use_gpu_filtered?"gumbel_filtered_gpu":
+            (gpu_gumbel?"gumbel_unfiltered":"cpu_serial"));
         const char* audit=resident?getenv("GLIMMER_STDIO_LOGITS"):nullptr;
         bool directed=ranks.front()->directed;
         int p=int(test.ids.size())-(directed?test.tokens:0);
@@ -2264,7 +2319,12 @@ struct Session final : TokenStream {
         each([&](Rank& r){
             r.collect_logits=sampling||audit;
             r.gpu_gumbel=gpu_gumbel;
-            if(gpu_gumbel){
+            r.gpu_gumbel_filtered=use_gpu_filtered;
+            if(use_gpu_filtered){
+                glimmer::sampling::FilteredParams fp{
+                    gumbel_seed,gumbel_temp,gumbel_top_p,gumbel_min_p,gumbel_top_k,0};
+                CU(cudaMemcpy(r.d_filtered_gumbel,&fp,sizeof(fp),cudaMemcpyHostToDevice));
+            }else if(gpu_gumbel){
                 GumbelParams gp{gumbel_seed,gumbel_temp};
                 CU(cudaMemcpy(r.d_gumbel,&gp,sizeof(gp),cudaMemcpyHostToDevice));
             }
@@ -2549,6 +2609,12 @@ struct Session final : TokenStream {
             sync_gate_device(gate);
         }
         vector<int> ids{first};int rounds=0;
+        uint64_t stat_draft_proposed=0,stat_draft_accepted=0;
+        uint64_t stat_fork_rescue_rounds=0,stat_fork_rescue_bonus=0;
+        uint64_t stat_tree_depth_sum=0,stat_tree_rounds=0;
+        int stat_max_branch_width=1;
+        uint64_t stat_streak_hist[9]={}; // 0, 1, 2, 3, 4-5, 6-8, 9-12, 13-15, 16+
+        vector<int> stat_streaks;
         bool proceed=emit(&first,1);
         while(proceed&&int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
             const bool near_deadline=control_cfg.additive&&cvec_deadline_window_active(gate,test.tokens,16);
@@ -2602,6 +2668,49 @@ struct Session final : TokenStream {
                 sync_gate_device(gate);
             }
             ids.insert(ids.end(),a.emitted_ids,a.emitted_ids+a.count);
+            if(want_spec_stats){
+                const int accepted=std::max(0,a.count-1);
+                if(!step_serial){
+                    stat_draft_proposed+=15;
+                    stat_draft_accepted+=uint64_t(accepted);
+                    stat_streaks.push_back(accepted);
+                    const int bidx=(accepted==0)?0:(accepted==1)?1:(accepted==2)?2:(accepted==3)?3:
+                                   (accepted<=5)?4:(accepted<=8)?5:(accepted<=12)?6:(accepted<=15)?7:8;
+                    ++stat_streak_hist[bidx];
+                }
+                if(!step_serial&&ranks[0]->draft_tree_mode==DraftTreeMode::Pastree&&!directed){
+                    d::TreePlan h_plan{};
+                    int8_t h_path[d::M]={};
+                    ranks[0]->use();
+                    CU(cudaMemcpy(&h_plan,&ranks[0]->buf->plan,sizeof(h_plan),cudaMemcpyDeviceToHost));
+                    CU(cudaMemcpy(h_path,ranks[0]->state->path_indices,sizeof(h_path),cudaMemcpyDeviceToHost));
+                    ++stat_tree_rounds;
+                    const int n_nodes=std::min(h_plan.count,d::MAX_TREE_N);
+                    int max_dep=0;
+                    int child_cnt[d::MAX_TREE_N]={};
+                    int first_child[d::MAX_TREE_N];
+                    for(int u=0;u<d::MAX_TREE_N;++u)first_child[u]=-1;
+                    for(int u=1;u<n_nodes;++u){
+                        const int par=int(h_plan.parent[u]);
+                        if(int(h_plan.depth[u])>max_dep)max_dep=int(h_plan.depth[u]);
+                        if(par>=0&&par<n_nodes){
+                            ++child_cnt[par];
+                            if(first_child[par]<0)first_child[par]=u;
+                            if(child_cnt[par]>stat_max_branch_width)stat_max_branch_width=child_cnt[par];
+                        }
+                    }
+                    stat_tree_depth_sum+=uint64_t(max_dep);
+                    for(int k=1;k<a.count&&k<d::M;++k){
+                        const int prev_u=int(h_path[k-1]);
+                        const int cur_u=int(h_path[k]);
+                        if(prev_u>=0&&prev_u<n_nodes&&first_child[prev_u]>=0&&cur_u!=first_child[prev_u]){
+                            ++stat_fork_rescue_rounds;
+                            stat_fork_rescue_bonus+=uint64_t(a.count-k);
+                            break;
+                        }
+                    }
+                }
+            }
             proceed=emit(a.emitted_ids,a.count);
             ++rounds;if(!sampling&&!near_deadline&&a.stop_flag)break;
         }
@@ -2623,7 +2732,40 @@ struct Session final : TokenStream {
             <<"\",\"wire\":\""<<test.wire<<"\",\"prompt\":\""<<std::filesystem::path(test.path).filename().string()
             <<"\",\"n\":"<<p<<",\"cached_tokens\":"<<cached<<",\"draft_tp\":"<<ranks[0]->dp<<",\"prefill\":"<<batch<<",\"pp_s\":"<<(started-begin)<<",\"setup_s\":"<<(begin-origin)<<",\"wall_s\":"<<(end-origin)<<",\"seconds\":"<<sec
             <<",\"tok_s\":"<<(sec>0?(ids.size()-1)/sec:0)<<",\"rounds\":"<<rounds<<",\"tau\":"<<double(ids.size()-1)/std::max(rounds,1)
-            <<",\"ms\":"<<sec*1000/std::max(rounds,1)<<",\"ids\":[";
+            <<",\"ms\":"<<sec*1000/std::max(rounds,1);
+        if(want_spec_stats){
+            std::sort(stat_streaks.begin(),stat_streaks.end());
+            auto pct=[&](double q)->int{
+                if(stat_streaks.empty())return 0;
+                const size_t idx=std::min(stat_streaks.size()-1,size_t(q*double(stat_streaks.size()-1)));
+                return stat_streaks[idx];
+            };
+            const double mean_streak=stat_streaks.empty()?0.0:(double(stat_draft_accepted)/double(stat_streaks.size()));
+            const double acc_rate=stat_draft_proposed>0?(double(stat_draft_accepted)/double(stat_draft_proposed)):0.0;
+            const double mean_depth=stat_tree_rounds>0?(double(stat_tree_depth_sum)/double(stat_tree_rounds)):0.0;
+            cout<<",\"spec_stats\":{"
+                <<"\"sampling_mode\":\""<<sampling_mode_name<<"\","
+                <<"\"verify_rounds\":"<<rounds<<","
+                <<"\"spec_rounds\":"<<stat_streaks.size()<<","
+                <<"\"draft_tokens_proposed\":"<<stat_draft_proposed<<","
+                <<"\"draft_tokens_accepted\":"<<stat_draft_accepted<<","
+                <<"\"mean_tokens_per_round\":"<<(double(ids.size()-1)/std::max(rounds,1))<<","
+                <<"\"mean_draft_accepted_per_round\":"<<mean_streak<<","
+                <<"\"acceptance_rate\":"<<acc_rate<<","
+                <<"\"mean_accept_streak\":"<<mean_streak<<","
+                <<"\"p50_accept_streak\":"<<pct(0.50)<<","
+                <<"\"p90_accept_streak\":"<<pct(0.90)<<","
+                <<"\"max_accept_streak\":"<<(stat_streaks.empty()?0:stat_streaks.back())<<","
+                <<"\"streak_hist\":["<<stat_streak_hist[0]<<","<<stat_streak_hist[1]<<","<<stat_streak_hist[2]<<","
+                <<stat_streak_hist[3]<<","<<stat_streak_hist[4]<<","<<stat_streak_hist[5]<<","
+                <<stat_streak_hist[6]<<","<<stat_streak_hist[7]<<","<<stat_streak_hist[8]<<"],"
+                <<"\"fork_rescue_rounds\":"<<stat_fork_rescue_rounds<<","
+                <<"\"fork_rescue_bonus_tokens\":"<<stat_fork_rescue_bonus<<","
+                <<"\"mean_tree_depth\":"<<mean_depth<<","
+                <<"\"max_branching_width\":"<<stat_max_branch_width
+                <<"}";
+        }
+        cout<<",\"ids\":[";
         for(size_t i=0;i<ids.size();++i)cout<<(i?",":"")<<ids[i];
         cout<<"]}"<<std::endl;
     }
@@ -2841,7 +2983,11 @@ int glimmer::runner_main(int argc,char** argv){
         DraftTreeMode draft_tree_mode=kDefaultDraftTreeMode;
         bool has_cli_draft_tree=false;
         double cli_temperature=0.0;
+        double cli_top_p=1.0;
+        double cli_min_p=0.0;
+        int cli_top_k=0;
         uint64_t cli_seed=0;
+        bool cli_spec_stats=false;
         bool serve=false,no_draft=false,vision=true,reuse=true,explicit_devices=false,explicit_capacity=false;
         bool fast_prefill=env("GLIMMER_FAST_PREFILL",0)!=0;
         bool has_cli_tp=false,has_cli_gpus=false;
@@ -2972,6 +3118,38 @@ int glimmer::runner_main(int argc,char** argv){
                 if(used!=val.size()||!std::isfinite(tv)||tv<0.0||tv>2.0)
                     throw InvalidArgExit2("invalid --temperature value '"+val+"' (expected [0, 2])");
                 cli_temperature=tv;
+            }else if(key=="--top-k"||key.rfind("--top-k=",0)==0){
+                const string val=(key=="--top-k")?((++i<argc)?string(argv[i]):string{}):key.substr(8);
+                int kv=0;
+                if(!parse_strict_int(val,kv)||kv<0||kv>V)
+                    throw InvalidArgExit2("invalid --top-k value '"+val+"' (expected [0, "+std::to_string(V)+"])");
+                cli_top_k=kv;
+            }else if(key=="--top-p"||key.rfind("--top-p=",0)==0){
+                const string val=(key=="--top-p")?((++i<argc)?string(argv[i]):string{}):key.substr(8);
+                if(val.empty())throw InvalidArgExit2("missing --top-p value");
+                size_t used=0;
+                double pv=1.0;
+                try{pv=std::stod(val,&used);}
+                catch(const std::exception&){
+                    throw InvalidArgExit2("invalid --top-p value '"+val+"' (expected (0, 1])");
+                }
+                if(used!=val.size()||!std::isfinite(pv)||pv<=0.0||pv>1.0)
+                    throw InvalidArgExit2("invalid --top-p value '"+val+"' (expected (0, 1])");
+                cli_top_p=pv;
+            }else if(key=="--min-p"||key.rfind("--min-p=",0)==0){
+                const string val=(key=="--min-p")?((++i<argc)?string(argv[i]):string{}):key.substr(8);
+                if(val.empty())throw InvalidArgExit2("missing --min-p value");
+                size_t used=0;
+                double mv=0.0;
+                try{mv=std::stod(val,&used);}
+                catch(const std::exception&){
+                    throw InvalidArgExit2("invalid --min-p value '"+val+"' (expected [0, 1])");
+                }
+                if(used!=val.size()||!std::isfinite(mv)||mv<0.0||mv>1.0)
+                    throw InvalidArgExit2("invalid --min-p value '"+val+"' (expected [0, 1])");
+                cli_min_p=mv;
+            }else if(key=="--spec-stats"){
+                cli_spec_stats=true;
             }else if(key=="--seed"||key.rfind("--seed=",0)==0){
                 const string val=(key=="--seed")?((++i<argc)?string(argv[i]):string{}):key.substr(7);
                 if(val.empty())throw InvalidArgExit2("missing --seed value");
@@ -3068,7 +3246,7 @@ int glimmer::runner_main(int argc,char** argv){
             cerr<<"strata-glimmer-sm86 MODEL_ROOT PLAN.txt | MODEL_ROOT 1|2|4|hybrid serial|graph|eager a8|mix|qad|a16 fp32|bf16 TOKENS IDS.json\n"
                 <<"strata-glimmer-sm86 MODEL_ROOT --serve-stdio [--tp|--gpus 1|2|3|4] [--gpu-ids 0,1,...] [--parallel 1..16] [--fast-prefill] [--capacity N]\n"
                 <<"GGUF: --gguf FILE [--draft-gguf FILE | --no-draft] [--draft-tree pastree|chain] [--max-ctx N] [--kv-type|--kv auto|fp16|bf16|fp8|q8|q4] [--vram-budget 12G] [--ubatch 16|64|128|256|512]\n"
-                <<"Options: [--temperature T] [--seed S] [--lora FILE.gguf[:SCALE]] [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST] [--cvec-start N] [--cvec-gate think|always] [--cvec-deadline N]\n";
+                <<"Options: [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S] [--spec-stats] [--lora FILE.gguf[:SCALE]] [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST] [--cvec-start N] [--cvec-gate think|always] [--cvec-deadline N]\n";
             return 2;
         }
         const auto resolved_loras=has_cli_lora?cli_loras:resolve_glimmer_lora_specs({});
@@ -3121,7 +3299,14 @@ int glimmer::runner_main(int argc,char** argv){
             if(active_lora&&t.topology!="1")
                 throw InvalidArgExit2("Muse-Glimmer --lora is not supported with multi-GPU tensor parallelism (TP > 1) in Phase 2A");
             t.temperature=cli_temperature;
+            t.top_k=cli_top_k;
+            t.top_p=cli_top_p;
+            t.min_p=cli_min_p;
             t.seed=cli_seed;
+            t.spec_stats=cli_spec_stats;
+            const bool cli_has_filters=(t.temperature>0.0&&((t.top_k>0&&t.top_k<V)||t.top_p<1.0||t.min_p>0.0));
+            const bool cli_gpu_filtered_ok=(t.topology=="1")&&env("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING",1);
+            if(cli_has_filters&&!cli_gpu_filtered_ok)t.mode="serial";
             t.load();cap=std::max(cap,int(t.ids.size())+t.tokens+16);
         }
         if(serve&&active_lora&&devices>1)
@@ -3210,8 +3395,10 @@ int glimmer::runner_main(int argc,char** argv){
                     if(!std::cin.read(reinterpret_cast<char*>(options.image.data()),bytes))break;
                 }
                 const bool filtered_sampling=options.temperature>0&&
-                                             (options.top_k>0||options.top_p<1.0||options.min_p>0.0);
-                if(filtered_sampling||no_draft)request.mode="serial";
+                                             ((options.top_k>0&&options.top_k<V)||options.top_p<1.0||options.min_p>0.0);
+                const bool gpu_filtered_ok=(devices==1)&&env("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING",1);
+                if((filtered_sampling&&!gpu_filtered_ok)||no_draft)request.mode="serial";
+                request.spec_stats=cli_spec_stats;
                 session.run(request,&options);
             }
             return 0;
