@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "tundra/gpu_plugins/lora_expert.hpp"
+#include "tundra/gpu_plugins/routed_activation.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -102,8 +103,9 @@ static_assert(sizeof(ActivationBlock) == 36);
 __global__ void routed_swiglu(const float* gate, const float* up, float* act, ActivationBlock* hq,
                               const int32_t* start, const int32_t* groups, int ff) {
     using namespace strata::kernels;
-    const int end = start[*groups] * ff;
-    for (int i = start[0] * ff + blockIdx.x * blockDim.x + threadIdx.x; i < end; i += blockDim.x * gridDim.x) {
+    const int64_t end = routed_offset(start[*groups], ff);
+    for (int64_t i = routed_offset(start[0], ff) + int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < end; i += int64_t(blockDim.x) * gridDim.x) {
         const float g = gate[i];
         const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
         act[i] = h;
@@ -676,8 +678,8 @@ bool LoraBankGPU::replicate_to_current_device(std::string& err) {
 cudaError_t routed_activation(const float* gate, const float* up, float* act, void* hq,
                               const int32_t* start, const int32_t* groups, int rows, int ff,
                               cudaStream_t stream) noexcept {
-    const int blocks = (rows * ff + 255) / 256;
-    routed_swiglu<<<(std::min)(blocks, 1024), 256, 0, stream>>>(gate, up, act,
+    const int blocks = routed_blocks(rows, ff);
+    routed_swiglu<<<blocks, 256, 0, stream>>>(gate, up, act,
         static_cast<ActivationBlock*>(hq), start, groups, ff);
     return cudaGetLastError();
 }
