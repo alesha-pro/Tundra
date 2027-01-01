@@ -139,6 +139,17 @@ class FormatTest(unittest.TestCase):
             ch.feed(" to=user<|message|>visible" + tail)
             self.assertEqual(ch.finish()[0]["content"], "visible")
 
+    def test_atem_in_text_channel_is_returned_as_text(self):
+        raw = " to=user<|message|>Visible\n" + CALL + "<|eot|>"
+        for parts in ([raw], list(raw)):
+            ch = Channels(Policy({}), lambda d: None)
+            for part in parts:
+                ch.feed(part)
+            msg, reason = ch.finish()
+            self.assertEqual(reason, "stop")
+            self.assertEqual(msg["content"], "Visible\n" + CALL)
+            self.assertNotIn("tool_calls", msg)
+
     def test_invalid_messages(self):
         for bad in [None, [], [{"role": "user", "content": []}], [{"role": "tool"}]]:
             with self.assertRaises(ValueError):

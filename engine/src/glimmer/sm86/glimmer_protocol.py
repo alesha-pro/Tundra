@@ -223,8 +223,10 @@ class Channels:
             if pos >= 0:
                 self.buffer = self.buffer[:pos]
                 self.stopped = True
-        if not private and re.search(r"</?atem:", self.buffer):
-            fail("unexpected ATEM in text channel")
+        # A malformed recipient header can leave the model's native ATEM tool
+        # markup in the text channel. The hold/split logic below returns it as
+        # text instead of aborting, so a server can still recover a valid tool
+        # call from content.
         # Hold possible prefixes of delimiters until the next fragment.
         hold = 0
         if not self.stopped:
