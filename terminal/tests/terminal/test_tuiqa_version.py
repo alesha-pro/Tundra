@@ -48,10 +48,13 @@ class Readme(unittest.TestCase):
         self.assertIn("Only two commands fetch files", text)
         self.assertIn("`strata launch`", text)
 
-    def test_the_launch_doc_it_points_at_is_in_the_archive(self):
-        self.assertIn("docs/TERMINAL_LAUNCH.md", self.readme("linux-x86_64"))
-        self.assertIn("docs/TERMINAL_LAUNCH.md", package_terminal.PAYLOAD)
-        self.assertTrue((ROOT.parent / "docs" / "TERMINAL_LAUNCH.md").is_file())
+    def test_readme_only_points_at_bundled_docs(self):
+        for target in ("windows-x86_64", "linux-x86_64", "darwin-arm64"):
+            text = self.readme(target)
+            self.assertIn("strata launch", text)
+            for doc in re.findall(r"docs/[\w./-]+\.md", text):
+                self.assertIn(doc, package_terminal.PAYLOAD)
+                self.assertTrue((ROOT.parent / doc).is_file())
 
     def test_free_memory_guidance_fits_the_system(self):
         win, lin, mac = (self.readme(t) for t in ("windows-x86_64", "linux-x86_64", "darwin-arm64"))
