@@ -139,6 +139,28 @@ class AdmissionRetry(tp.FakeEngineCase):
         self.assertIsNone(follower._strata_preslot)
         self.check_clean()
 
+    def test_coalesced_follower_cancelled_while_taking_control_frees_its_slot(self):
+        e, follower = self.engine, threading.Event()
+        follower._strata_preslot = 0
+        follower._strata_co = True
+        lock = e.ctl
+
+        def acquire(timeout):
+            acquired = lock.acquire(timeout=timeout)
+            follower.set()
+            return acquired
+
+        with mock.patch.object(e, "ctl", wraps=lock) as ctl:
+            ctl.acquire.side_effect = acquire
+            list(e.generate_batched([42] * 96, 1, {}, follower))
+
+        self.assertEqual(self.log.read_text(), "")
+        self.assertEqual(e.ctl_epoch, 0)
+        self.assertIsNone(follower._strata_preslot)
+        self.check_clean()
+        tokens = e.generate_batched([42] * 8, 1, {}, threading.Event())
+        self.assertEqual(sum(t is not None for t in tokens), 1)
+
     def test_cancel_or_expire_during_slot_wait(self):
         e = self.engine
         for expired in (False, True):
