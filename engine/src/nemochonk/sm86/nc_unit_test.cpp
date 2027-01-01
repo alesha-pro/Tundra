@@ -15,7 +15,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace strata::nemochonk;
@@ -1102,6 +1105,68 @@ static bool test_split_live(const char* model,const char* profile) {
     return hints.valid && hints.calls>0;
 }
 
+// A weight trained in FP8 is stored as its BF16 master copy and one scale for every 32 values
+// of a row. The model only ever ran with the rounded values, so the reader has to return those,
+// also when a TP4 rank reads its quarter of the rows (wq) or of the columns (wo).
+static bool test_trained_weights() {
+    constexpr int rows=64, cols=128;
+    std::vector<double> e4m3(127);  // every finite magnitude, an even index is an even code
+    for(int c=0;c<127;c++)e4m3[c]=c<8 ? std::ldexp(c,-9) : std::ldexp(8+c%8,c/8-10);
+    std::mt19937 rng(5);
+    std::vector<float> scale(rows*cols/32);
+    std::vector<uint16_t> raw(rows*cols), trained(rows*cols);
+    for(auto& s:scale)s=std::ldexp(1.f,-6-int(rng()%66));
+    for(size_t i=0;i<raw.size();i++){
+        const float s=scale[i/32], x=std::ldexp(1.f+rng()%128/128.f,int(rng()%24)-13);  // 2^-13 to 2^11 scales
+        raw[i]=f32_to_bf16(rng()&1 ? -x*s : x*s);
+        auto up=std::lower_bound(e4m3.begin(),e4m3.end(),double(x));
+        int c=std::min(int(up-e4m3.begin()),126);
+        if(c && x<e4m3[c] && (x-e4m3[c-1]<e4m3[c]-x || (x-e4m3[c-1]==e4m3[c]-x && c%2)))--c;
+        trained[i]=f32_to_bf16(std::copysign(float(e4m3[c])*s,bf16_to_f32(raw[i])));
+    }
+    const std::string names[]={"layers.0.attention.wq","layers.0.attention.wo","layers.0.attention.wo_gate","layers.1.attention.wq"};
+    const auto dir=std::filesystem::temp_directory_path()/"nc86_trained_weights";
+    std::filesystem::create_directories(dir);
+    {
+        std::string head="{", data;
+        auto add=[&](const std::string& name,const char* type,int n,int k,const void* p,size_t bytes){
+            head+=(data.empty()?"\"":",\"")+name+"\":{\"dtype\":\""+type+"\",\"shape\":["+std::to_string(n)+","+std::to_string(k)+
+                  "],\"data_offsets\":["+std::to_string(data.size())+","+std::to_string(data.size()+bytes)+"]}";
+            data.append(static_cast<const char*>(p),bytes);
+        };
+        for(int i=0;i<4;i++){
+            add(names[i]+".weight","BF16",rows,cols,raw.data(),raw.size()*2);
+            if(i!=2)add(names[i]+".qscale_weight","F32",rows,cols/32/(i==3?2:1),scale.data(),scale.size()*(i==3?2:4));
+        }
+        head+="}";
+        const uint64_t n=head.size();
+        std::ofstream f(dir/"model.safetensors",std::ios::binary);
+        f.write(reinterpret_cast<const char*>(&n),8);f<<head<<data;
+    }
+    bool ok=true;
+    std::string err;
+    for(int rank=-1;rank<4;rank++){
+        SafetensorsDir st;
+        ok=ok && st.open(dir.string(),err) && (rank<0 || st.select_rank(rank,true,err));
+        for(int i=0;i<3 && ok;i++){
+            const auto* loc=st.find(names[i]+".weight");
+            const int n=int(loc->shape[0]), k=int(loc->shape[1]);
+            const int row=n<rows ? rank*n : 0, col=k<cols ? rank*k : 0;
+            std::vector<uint16_t> got(n*k);
+            ok=st.read_bf16(names[i]+".weight",got.data(),got.size(),err);
+            const auto& want=i==2 ? raw : trained;  // wo_gate has no scale: its values stay as they are
+            for(int j=0;j<n*k && ok;j++)ok=got[j]==want[(row+j/k)*cols+col+j%k];
+            if(!ok)std::printf("  %s, rank %d %s\n",names[i].c_str(),rank,err.c_str());
+        }
+        // A scale of the wrong shape must stop the load.
+        std::vector<uint16_t> got(rows*cols/(rank<0?1:4));
+        ok=ok && !st.read_bf16(names[3]+".weight",got.data(),got.size(),err);
+    }
+    std::filesystem::remove_all(dir);
+    std::printf("[PASS/CHECK] Weights trained in FP8 load as trained, whole and per rank exact=%d\n",int(ok));
+    return ok;
+}
+
 static bool test_live_cache() {
     NcEngineOpts opts;
     opts.stage_min=512; opts.stage_warm=8; opts.cache_warm=64;
@@ -1334,6 +1399,7 @@ int main(int argc,char** argv) {
     ok &= test_dsa_ordered();
     ok &= test_fp8_block32_linear();
     ok &= test_q8_block32_linear();
+    ok &= test_trained_weights();
     ok &= test_split_q6();
     ok &= test_split_policy();
     ok &= test_grouped_cpu_mxfp4();
