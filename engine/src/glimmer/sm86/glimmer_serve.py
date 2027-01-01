@@ -94,7 +94,10 @@ def timings_from_row(row, prompt_tokens, generated):
                     "predicted_per_second": round((generated - 1) / seconds, 1)
                     if generated > 1 and seconds and seconds > 0 else None})
     rounds = row.get("rounds")
-    if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 0 and generated > 1:
+    # Serial mode has no drafter: `rounds` is just decode steps, so draft
+    # fields would falsely imply speculative decoding happened.
+    if row.get("mode") != "serial" and isinstance(rounds, int) \
+            and not isinstance(rounds, bool) and rounds > 0 and generated > 1:
         accepted = (generated - 1) - rounds
         if accepted >= 0:
             timings["draft_n_accepted"] = accepted

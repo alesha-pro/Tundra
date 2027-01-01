@@ -46,6 +46,15 @@ class TimingsTest(unittest.TestCase):
         self.assertNotIn("draft_n_accepted", t)
         self.assertEqual(t["tok_s"], 0.0)
 
+    def test_serial_mode_omits_draft_fields(self):
+        # No drafter: rounds are decode steps, not draft rounds.
+        t = timings_from_row(row(mode="serial", seconds=0.4, tok_s=10.0,
+                                 rounds=4, tau=1.0, ms=100.0), 100, 5)
+        self.assertNotIn("draft_rounds", t)
+        self.assertNotIn("draft_n_accepted", t)
+        self.assertEqual(t["predicted_per_second"], 10.0)
+        self.assertEqual(t["rounds"], 4)
+
     def test_full_cache_hit(self):
         t = timings_from_row(row(cached_tokens=100), 100, 5)
         self.assertEqual(t["prompt_n"], 0)
