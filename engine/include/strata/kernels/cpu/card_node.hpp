@@ -282,6 +282,19 @@ inline int card_node_pci_node(const std::string& sys_root, const std::string& bd
     return end != text.c_str() && v >= 0 && v < 4096 ? (int) v : -1;
 }
 
+/// The node most of the cards are on.  -1 when no node is known or when two nodes have as many cards.
+inline int card_node_most(const std::vector<int>& nodes) {
+    std::map<int, int> cards;
+    for (int node : nodes)
+        if (node >= 0) ++cards[node];
+    int best = -1, most = 0;
+    for (const auto& [node, n] : cards) {
+        if (n == most) best = -1;
+        if (n > most) { best = node; most = n; }
+    }
+    return best;
+}
+
 // A single-card server sees CUDA0 even when its neighbour is using a different
 // card. Use the physical PCI addresses, independent of CUDA_VISIBLE_DEVICES.
 // For a node-local placement only the cards sharing that node share the CPUs.
@@ -473,5 +486,36 @@ inline std::vector<int> card_node_thread_cpus() {
     return out;
 }
 #endif
+
+/// While it lives the calling thread runs only on `cpus`, so the memory it asks for comes from their node.  Nothing
+/// changes when the thread may use none of them, which is also how an owner's own numactl or taskset keeps its say.
+class ThreadOnCpus {
+public:
+    explicit ThreadOnCpus(const std::vector<int>& cpus) {
+#if defined(__linux__)
+        cpu_set_t to;
+        CPU_ZERO(&to);
+        if (sched_getaffinity(0, sizeof was_, &was_) != 0) return;
+        for (int c : cpus)
+            if (c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, &was_)) CPU_SET(c, &to);
+        moved_ = CPU_COUNT(&to) > 0 && sched_setaffinity(0, sizeof to, &to) == 0;
+#else
+        (void) cpus;
+#endif
+    }
+    ~ThreadOnCpus() {
+#if defined(__linux__)
+        if (moved_) sched_setaffinity(0, sizeof was_, &was_);
+#endif
+    }
+    ThreadOnCpus(const ThreadOnCpus&) = delete;
+    ThreadOnCpus& operator=(const ThreadOnCpus&) = delete;
+
+private:
+#if defined(__linux__)
+    cpu_set_t was_;
+    bool moved_ = false;
+#endif
+};
 
 }  // namespace strata::kernels::cpu

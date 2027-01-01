@@ -6,6 +6,7 @@
 #include <chrono>
 #include <thread>
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_host_near.hpp"
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
 #include "../nc_tekken.hpp"
@@ -71,6 +72,41 @@ static bool test_cvec_project() {
     cudaFree(x);
     ok &= worst < 1e-6f;
     std::printf("[%s] NCV1 orthogonal projection and scaling: max_abs=%.8g\n", ok ? "PASS" : "FAIL", worst);
+    return ok;
+}
+
+// Memory the cards exchange through must come from the socket of most of them, whatever socket the calling thread is on.
+static bool test_host_alloc_near() {
+    bool ok = true;
+    int checked = 0;
+#ifdef __linux__
+    namespace cpu = strata::kernels::cpu;
+    const auto nodes = cpu::card_node_node_cpus("/sys");
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return false;
+    std::vector<int> devs;
+    for (int d = 0; d < n; ++d) devs.push_back(d);
+    const auto own = nodes.find(cards_socket(devs));
+    auto allowed = [](const std::vector<int>& cpus) {
+        const auto mine = cpu::card_node_thread_cpus();
+        return std::any_of(cpus.begin(), cpus.end(), [&](int c) { return std::binary_search(mine.begin(), mine.end(), c); });
+    };
+    if (own != nodes.end() && allowed(own->second)) for (const auto& [from, cpus] : nodes) {
+        if (!allowed(cpus)) continue;
+        { const cpu::ThreadOnCpus there(cpus); }   // moves this thread to that socket, and lets it go again
+        constexpr size_t bytes = 8u << 20;
+        void* p = nullptr;
+        if (host_alloc_near(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable, devs) != cudaSuccess) return false;
+        std::memset(p, 1, bytes);
+        std::ifstream maps("/proc/self/numa_maps");   // one line for each mapping, by address
+        std::string at;
+        for (std::string line; std::getline(maps, line) && std::strtoull(line.c_str(), nullptr, 16) <= reinterpret_cast<uintptr_t>(p);) at = line;
+        for (const auto& [node, _] : nodes)
+            if (at.find(" N" + std::to_string(node) + "=") != std::string::npos) { ++checked; ok &= node == own->first; }
+        cudaFreeHost(p);
+    }
+#endif
+    std::printf("[%s] Host memory comes from the socket of most cards, %d reservations checked\n", ok ? "PASS/CHECK" : "FAIL", checked);
     return ok;
 }
 
@@ -1327,6 +1363,7 @@ int main(int argc,char** argv) {
     bool ok = true;
     ok &= test_live_cache();
     ok &= test_cvec_project();
+    ok &= test_host_alloc_near();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();
