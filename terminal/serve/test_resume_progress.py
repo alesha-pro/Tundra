@@ -59,7 +59,7 @@ def _make_batched_engine(slots: int = 2) -> StrataEngine:
     e.drafter_in_slot_zero = lambda: False
     e.inkling_keep_chats = lambda: False
     e.pen_from_key = lambda orig, cur: ""
-    e._turn_in_slot = lambda prompt, hold_use=0: False
+    e._turn_in_slot = lambda prompt, hold_use=0, lora_key=None: False
     e._may_go_solo = lambda left, solo_again, embeddings: False
 
     def _send(line: str):
