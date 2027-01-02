@@ -16,7 +16,7 @@ jobs:
       CUDAToolkit_ROOT: /usr/local/cuda
       CUDA_VISIBLE_DEVICES: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           apt-get update
           apt-get install -y libssl-dev ninja-build python3-pip
@@ -27,7 +27,7 @@ jobs:
           cd engine
           cmake --preset ampere-first
           cmake --build build/ampere-first --target SpillGate -j 3
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: sm86-resources
