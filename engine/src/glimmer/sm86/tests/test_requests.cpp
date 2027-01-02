@@ -260,6 +260,19 @@ int main() try {
         if (glimmer::resolve_plan_case_wire(true, "bf16", "1", out_wire, err)) {
             throw std::runtime_error("P2-1: PLAN bf16 with TUNDRA_MGPU_FP32=1 must fail");
         }
+        // P2-1: Explicit --mgpu-wire in non-stdio PLAN mode must reject BOTH conflict directions.
+        if (glimmer::resolve_plan_case_wire(true, "bf16", nullptr, out_wire, err, true, "fp32")) {
+            throw std::runtime_error("P2-1: CLI --mgpu-wire fp32 vs PLAN bf16 must fail");
+        }
+        if (glimmer::resolve_plan_case_wire(true, "fp32", nullptr, out_wire, err, true, "bf16")) {
+            throw std::runtime_error("P2-1: CLI --mgpu-wire bf16 vs PLAN fp32 must fail");
+        }
+        if (!glimmer::resolve_plan_case_wire(true, "fp32", nullptr, out_wire, err, true, "fp32") || out_wire != "fp32") {
+            throw std::runtime_error("P2-1: matching CLI fp32 and PLAN fp32 should pass: " + err);
+        }
+        if (!glimmer::resolve_plan_case_wire(true, "bf16", "0", out_wire, err, true, "bf16") || out_wire != "bf16") {
+            throw std::runtime_error("P2-1: matching CLI bf16 and PLAN bf16 should pass: " + err);
+        }
         bool flag = true;
         if (!glimmer::parse_strict_bool_env_value("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING", nullptr, true, flag, err) || !flag) {
             throw std::runtime_error("P2-4: unset env default failed");

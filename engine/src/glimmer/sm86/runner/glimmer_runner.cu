@@ -3573,7 +3573,8 @@ int glimmer::runner_main(int argc,char** argv){
                 t.gpu_ids=std::move(resolved_case_devs[idx]);
                 const int topo_n=int(t.gpu_ids.size());
                 string cw_err;
-                if(!glimmer::resolve_plan_case_wire(spmd_mode,t.wire,getenv("TUNDRA_MGPU_FP32"),t.wire,cw_err))
+                if(!glimmer::resolve_plan_case_wire(spmd_mode,t.wire,getenv("TUNDRA_MGPU_FP32"),t.wire,cw_err,
+                                                    has_mgpu_wire,mgpu_wire))
                     throw InvalidArgExit2(cw_err);
                 if(active_lora&&t.topology!="1")
                     throw InvalidArgExit2("Muse-Glimmer --lora is not supported with multi-GPU tensor parallelism (TP > 1) in Phase 2A");

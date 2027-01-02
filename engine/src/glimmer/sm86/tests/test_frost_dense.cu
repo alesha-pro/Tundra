@@ -217,8 +217,17 @@ void verify_exact_case(DenseCompute &dc, int type, ActMode mode, int N, int K,
     }
   }
   require(max_diff == 0.0, tag + " int_max_diff=" + std::to_string(max_diff));
-  std::printf("  PASS %-32s type=%d act=%s N=%5d K=%5d int_max_diff=%.0f (0-ULP M=1..16 verified)\n",
-              tag.c_str(), type, mode == ActMode::A64 ? "a64" : "a32", N, K, max_diff);
+  std::string m_str;
+  for (size_t i = 0; i < m_list.size(); ++i) {
+    if (i) m_str += ",";
+    m_str += std::to_string(m_list[i]);
+  }
+  const std::string row_cov = (row_stride == 1)
+                                  ? "rows=all"
+                                  : ("row_stride=" + std::to_string(row_stride) + "+{15,N-1}");
+  std::printf("  PASS %-32s type=%d act=%s N=%5d K=%5d int_max_diff=%.0f (0-ULP M={%s}, %s)\n",
+              tag.c_str(), type, mode == ActMode::A64 ? "a64" : "a32", N, K, max_diff,
+              m_str.c_str(), row_cov.c_str());
 }
 
 void test_cold_cuda_graph_capture_and_replay() {
@@ -405,7 +414,7 @@ void test_dense_ffn_and_tp2_shard_equivalence() {
   cu_check(cudaMemcpy(h_zout.data(), zout.ptr, h_zout.size() * sizeof(bf), cudaMemcpyDeviceToHost), "D2H zout");
   for (bf v : h_zout) require(std::isfinite(__bfloat162float(v)), "Job dispatch output non-finite");
 
-  std::printf("  PASS dense FFN FROST3.5 (M=1..16 0-ULP, TP2 rel_err=%.2e, Job dispatch)\n", max_rel);
+  std::printf("  PASS dense FFN FROST3.5 (FP32 M=1 vs M=8 row0 & BF16 M=1 vs M=16 row0 0-ULP, TP2 rel_err=%.2e, Job dispatch)\n", max_rel);
 }
 
 // Regression test for Fix 5: TP3 down/gate collision shape N=6656, K=6656.

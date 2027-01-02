@@ -78,13 +78,30 @@ inline bool resolve_effective_mgpu_wire(bool spmd_mode, bool has_cli_mgpu_wire,
     return true;
 }
 
-// Validate a PLAN case wire against TUNDRA_MGPU_FP32 when running native SPMD.
+// Validate a PLAN case wire against explicit CLI --mgpu-wire and TUNDRA_MGPU_FP32 when running native SPMD.
 inline bool resolve_plan_case_wire(bool spmd_mode, const std::string& case_wire,
                                    const char* env_tundra_mgpu_fp32,
-                                   std::string& out_wire, std::string& err) {
+                                   std::string& out_wire, std::string& err,
+                                   bool has_cli_mgpu_wire = false,
+                                   const std::string& cli_wire = {}) {
     if (case_wire != "fp32" && case_wire != "bf16") {
         err = "invalid wire '" + case_wire + "' (expected fp32 or bf16)";
         return false;
+    }
+    if (has_cli_mgpu_wire) {
+        if (!spmd_mode) {
+            err = "--mgpu-wire requires --mgpu (auto, tp2, or tp2pp2)";
+            return false;
+        }
+        if (cli_wire != "fp32" && cli_wire != "bf16") {
+            err = "--mgpu-wire expects fp32 or bf16, got '" + cli_wire + "'";
+            return false;
+        }
+        if (cli_wire != case_wire) {
+            err = "conflicting wire settings: --mgpu-wire " + cli_wire +
+                  " conflicts with plan case wire " + case_wire;
+            return false;
+        }
     }
     bool force_fp32 = false;
     if (!parse_strict_bool_env_value("TUNDRA_MGPU_FP32", env_tundra_mgpu_fp32, false, force_fp32, err)) {
