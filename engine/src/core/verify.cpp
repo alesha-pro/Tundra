@@ -1770,11 +1770,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
         // the q8_1 activations of one token group (or one column chunk of the head): at most kVerifyMaxT columns
         const int qcols = (int) std::min<uint64_t>(T, (uint64_t) strata::kernels::kVerifyMaxT);
-        // The activation buffer is column-major in contiguous Q8_1 blocks.
-        // Its width is independent of the compiled GEMV column limit.
-        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in) * qcols);
-        sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in) * qcols);
-        size_t il_bytes = strata::kernels::native_q8_1_il_bytes(max_in, std::clamp(qcols, 4, 8));
+        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
+        sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
+        size_t il_bytes = strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols));
 #ifdef STRATA_AMPERE_Q4_WIDE
         if (qcols > 8) il_bytes = std::max(il_bytes, strata::kernels::vhead_q6k16_il_bytes((int) N) + 64);
 #endif
@@ -2876,7 +2874,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
                                                   NG_HC_DIM, N, NG_HC_DIM, n, cs);
                     else {
-                        native_quantize_q8_1(ple_ + tb * N, xq_, (int) N * n, 1, cs);
+                        native_quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, cs);
                         native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
                                     (int) N, NG_HC_DIM, n, cs);
                     }
@@ -3072,7 +3070,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return;
             }
 #endif
-            native_quantize_q8_1(x, xq_, n_in * n, 1, cs);
+            native_quantize_q8_1(x, xq_, n_in, n, cs);
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
@@ -6138,7 +6136,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (head_ != nullptr && head_->loaded()) {
             try {
-                if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N * HT, 1, cs);
+                if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N, HT, cs);
                 if (!single_pass_head) {
                     float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
                     uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
@@ -8326,7 +8324,7 @@ void Verifier::ensure_head_logits(int T, bool sync) const {
     const int step = std::max(1, std::min(max_t_, strata::kernels::kVerifyMaxT));
     for (int h0 = 0; h0 < T; h0 += step) {
         const int HT = std::min(T - h0, step);
-        strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N * HT, 1, cs_);
+        strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
         strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
                                      head_logits_ + (size_t) h0 * (size_t) n_vocab_,
                                      (int) N, (int) n_vocab_, HT, cs_);
@@ -10948,7 +10946,7 @@ bool Verifier::sample_packed(const int* rows, int S, const int32_t* tokens, cons
     }
     const bool draw_all = simple_draws(rows, S);
     try {
-        strata::kernels::native_quantize_q8_1(head_mixed_, xq_, N * S, 1, cs_);
+        strata::kernels::native_quantize_q8_1(head_mixed_, xq_, N, S, cs_);
         strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, N, (int)n_vocab_, S, cs_);
         if (!draw_all) strata::kernels::argmax_rows(head_logits_, S, (int)n_vocab_, arg_scratch_, m_out_, cs_);
         if (nan_guard_on())

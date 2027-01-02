@@ -27,6 +27,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "legacy_mmvq_limits.cuh"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
@@ -973,11 +974,10 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
 // row) value is accumulated over kbx in the same order, summed across warps in the same order and reduced with
 // the same warp tree as the ncols = 1 kernel, so every column is BITWISE equal to a single-column call on that
 // column (checked by bench/micro/native_mmvq_multi.cpp). The ncols = 1 kernels are untouched.
-// Columns one launch takes: 8, the 0.2.7 limit, or 16 where windows are wide (window_limits.hpp: the cases 9..16 are
-// compiled only then, so an engine built with STRATA_WINDOW_MAX_T=8 has exactly the kernels it had).  A window has one
-// column per row.  The wide launches read every weight once for all their columns; running 16 columns as two 8-column
-// passes (native_mmvq below does it for more than MAX_NCOLS) reads the dense weights twice and measured slower than 8 rows.
-constexpr int MAX_NCOLS = STRATA_VERIFY_MAX_T > 16 ? 16 : (STRATA_VERIFY_MAX_T > 8 ? STRATA_VERIFY_MAX_T : 8);
+// Only the scalar multi-column fallback splits at this limit. Wide tensor-core
+// projections and the Q8_1 activation buffer retain the full verifier width.
+constexpr int MAX_NCOLS = STRATA_LEGACY_MMVQ_MAX_T > 16 ? 16 :
+                          (STRATA_LEGACY_MMVQ_MAX_T > 8 ? STRATA_LEGACY_MMVQ_MAX_T : 8);
 
 // Each format splits its dot product into `load` (everything that depends only on the weight block: codes,
 // unpacked scales, block scale) and `apply` (the activation loads and the original *_impl expression). `load` runs
@@ -2765,10 +2765,10 @@ void launch_multi_r97_wide_n(const void* weights, const void* x_q8_1, float* y, 
 }
 #endif
 
-#if STRATA_VERIFY_MAX_T > 8
+#if STRATA_LEGACY_MMVQ_MAX_T > 8
 // Opt-in STRATA_MMVQ_WIDE_EXACT=1 (default 0 = off): single-pass 0-ULP ncols = 9..16 for Q8_0, Q4_K, Q5_K, Q6_K,
 // IQ4_XS via native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, TS, false> + launch_pdl.  Never instantiated when
-// STRATA_VERIFY_MAX_T == 8.
+// STRATA_LEGACY_MMVQ_MAX_T == 8.
 template<typename F>
 struct WideExactTraits {
     static constexpr bool ok = false;
@@ -2815,7 +2815,7 @@ bool try_launch_wide_exact(const void* weights, const void* x_q8_1, float* y, in
             case 10: launch_wide_exact_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); return true;
             case 11: launch_wide_exact_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); return true;
             case 12: launch_wide_exact_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); return true;
-#if STRATA_VERIFY_MAX_T > 12
+#if STRATA_LEGACY_MMVQ_MAX_T > 12
             case 13: launch_wide_exact_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); return true;
             case 14: launch_wide_exact_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); return true;
             case 15: launch_wide_exact_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); return true;
@@ -2870,7 +2870,7 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
         }
     }
 #endif
-#if STRATA_VERIFY_MAX_T > 8
+#if STRATA_LEGACY_MMVQ_MAX_T > 8
     if (ncols > 8 && try_launch_wide_exact<F>(weights, x_q8_1, y, n_in, n_out, ncols, s)) return;
 #endif
     // Avoid instantiating NCOLS=9..16 (which spill registers in b6_mmvq_rows_kernel / native_mmvq_multi_kernel).
@@ -3313,7 +3313,7 @@ struct IlQ6K {
 // =4: as 3 at 5 blocks a SM; =2 / =5: as 3 / 4 with the ring (DB 2: a section's registers reloaded with the next group's
 // blocks right after its dots); unset / 0: the kernel below.
 template <typename I, int NC, int R, int DB, int MINB, bool FAST>
-__launch_bounds__(4 * WARP, MINB)
+STRATA_MMVQ_BOUNDS(4 * WARP, MINB)
 __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict__ w, const int* __restrict__ xq,
                                          const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out) {
     using F = typename I::F;
@@ -3546,12 +3546,29 @@ template <typename I, int NC, int R, int NOUT = NC>
 void launch_il_one(unsigned blocks, const typename I::F::Block* w, const int* xq, const float* xd, float* y, int n_in, int n_out,
                    cudaStream_t s, int pf) {
     if constexpr (I::HAS_PF && NOUT == NC) {
+#if defined(STRATA_RTX30_CUDA) && STRATA_LEGACY_MMVQ_MAX_T == 8
+        // Keep the same dot order but omit the reload ring when it would
+        // compete with the live row accumulators for registers. The two
+        // occupancy variants have identical bounds on this target.
+        constexpr int ring = R <= 2 && NC * R <= 4 ? 2 : 0;
+        constexpr int blocks5 = 4;
+        constexpr bool legacy_pf = NC * R <= STRATA_LEGACY_MMVQ_MAX_T;
+#else
+        constexpr int ring = 2;
+        constexpr int blocks5 = 5;
+        constexpr bool legacy_pf = true;
+#endif
         switch (pf) {
-        case 6: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, false><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
-        case 2: native_mmvq_il_pf_kernel<I, NC, R, 2, 4, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
+        case 6:
+            if constexpr (legacy_pf) {
+                native_mmvq_il_pf_kernel<I, NC, R, 0, 4, false><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out);
+                return;
+            }
+            break;
+        case 2: native_mmvq_il_pf_kernel<I, NC, R, ring, 4, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
         case 3: native_mmvq_il_pf_kernel<I, NC, R, 0, 4, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
-        case 4: native_mmvq_il_pf_kernel<I, NC, R, 0, 5, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
-        case 5: native_mmvq_il_pf_kernel<I, NC, R, 2, 5, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
+        case 4: native_mmvq_il_pf_kernel<I, NC, R, 0, blocks5, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
+        case 5: native_mmvq_il_pf_kernel<I, NC, R, ring, blocks5, true><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); return;
         default: break;
         }
     }
@@ -3757,12 +3774,12 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
         case 6: wave_launch_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 7: wave_launch_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 8: wave_launch_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
-#if STRATA_VERIFY_MAX_T > 8
+#if STRATA_LEGACY_MMVQ_MAX_T > 8
         case 9: wave_launch_n<F, 9>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 10: wave_launch_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 11: wave_launch_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 12: wave_launch_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); break;
-#if STRATA_VERIFY_MAX_T > 12
+#if STRATA_LEGACY_MMVQ_MAX_T > 12
         case 13: wave_launch_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 14: wave_launch_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 15: wave_launch_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); break;
@@ -4025,12 +4042,12 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         case 6: q8_packed_launch<6>(found->second, x, y, s); break;
         case 7: q8_packed_launch<7>(found->second, x, y, s); break;
         case 8: q8_packed_launch<8>(found->second, x, y, s); break;
-#if STRATA_VERIFY_MAX_T > 8
+#if STRATA_LEGACY_MMVQ_MAX_T > 8
         case 9: q8_packed_launch<9>(found->second, x, y, s); break;
         case 10: q8_packed_launch<10>(found->second, x, y, s); break;
         case 11: q8_packed_launch<11>(found->second, x, y, s); break;
         case 12: q8_packed_launch<12>(found->second, x, y, s); break;
-#if STRATA_VERIFY_MAX_T > 12
+#if STRATA_LEGACY_MMVQ_MAX_T > 12
         case 13: q8_packed_launch<13>(found->second, x, y, s); break;
         case 14: q8_packed_launch<14>(found->second, x, y, s); break;
         case 15: q8_packed_launch<15>(found->second, x, y, s); break;
@@ -4987,12 +5004,12 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         case 6: q6_packed_launch<6>(found->second, x, y, s); break;
         case 7: q6_packed_launch<7>(found->second, x, y, s); break;
         case 8: q6_packed_launch<8>(found->second, x, y, s); break;
-#if STRATA_VERIFY_MAX_T > 8
+#if STRATA_LEGACY_MMVQ_MAX_T > 8
         case 9: q6_packed_launch<9>(found->second, x, y, s); break;
         case 10: q6_packed_launch<10>(found->second, x, y, s); break;
         case 11: q6_packed_launch<11>(found->second, x, y, s); break;
         case 12: q6_packed_launch<12>(found->second, x, y, s); break;
-#if STRATA_VERIFY_MAX_T > 12
+#if STRATA_LEGACY_MMVQ_MAX_T > 12
         case 13: q6_packed_launch<13>(found->second, x, y, s); break;
         case 14: q6_packed_launch<14>(found->second, x, y, s); break;
         case 15: q6_packed_launch<15>(found->second, x, y, s); break;

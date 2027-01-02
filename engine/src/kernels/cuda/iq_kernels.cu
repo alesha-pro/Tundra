@@ -6,6 +6,7 @@
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "legacy_mmvq_limits.cuh"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -2483,7 +2484,7 @@ constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 // instead.  Each group's rows are computed by the same warp code in the same order either way, so the results do
 // not depend on gridDim.y (gridDim.y = cap_groups is the one-row-per-group launch).
 template<int TG>
-__global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_MMVQ_BOUNDS(256) native_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups,
                                                         const int32_t* __restrict__ ent_tok,
@@ -2523,7 +2524,7 @@ constexpr int GRP_NC = 4;
 // SUB64: the 16-lane rows also for 64 calls a row (n_embd 2048, the IQ gate/up types; launch_gu sets it where
 // iq_sub64_gu holds, with the 16-row grid of native_expert_grouped's gu_sub16_rows).
 template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true, bool SUB64 = false>
-__global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_MMVQ_BOUNDS(256) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_tok,
@@ -2859,7 +2860,7 @@ __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const floa
 }
 
 template<int TD>
-__global__ void __launch_bounds__(256) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_MMVQ_BOUNDS(256) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                           const int32_t* __restrict__ grp_start,
                                                           const int32_t* __restrict__ n_groups,
                                                           const int32_t* __restrict__ ent_dst,
@@ -2896,7 +2897,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
 // 16 calls a row (n_ff 512; launch_down sets it where iq_sub64_d holds, with native_expert_grouped's 32-row grid);
 // STAGE_TQ then stages the IQ codebook (stage_iq_grid), as for the trellis types.
 template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false, bool NV16_SUB8 = false>
-__global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_MMVQ_BOUNDS(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
                                                                 const int32_t* __restrict__ ent_dst,
@@ -3371,7 +3372,7 @@ template<int TG, int R, int MINB>
 #if defined(__HIPCC__)
 __global__ void __launch_bounds__(256, MINB * 2) expdec_gu_kernel(
 #else
-__global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
+__global__ void STRATA_MMVQ_BOUNDS(256, MINB) expdec_gu_kernel(
 #endif
                                                                             const unsigned long long* __restrict__ grp_ptr,
                                                                             const int32_t* __restrict__ grp_start,
@@ -3587,7 +3588,7 @@ __device__ __forceinline__ void ed_diq_rows(const uint8_t* const* wr, const int4
 
 // down (IQ4_NL: 32 sub-warps of 8 lanes; Q2_0 / IQ3 / IQ2_S: 16 of 16), R rows per lane, `rb` rows per block.
 template<int TD, int R>
-__global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_MMVQ_BOUNDS(256, STRATA_EXPDEC_MINB) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                               const int32_t* __restrict__ grp_start,
                                                                               const int32_t* __restrict__ n_groups,
                                                                               const int32_t* __restrict__ ent_dst,
@@ -3649,7 +3650,7 @@ __global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(co
 // Eliminates native_down_multi_kernel<20>'s 64-byte stack spill by staging up to ED_NC=4 q8_1 hidden rows
 // (n_ff = 640 -> ED_HB = 20 blocks) in shared memory and running 32 sub-warps of 8 lanes via ed_d20_rows<1, NC>.
 // Bit-exact with native_down_multi_kernel<20> (same dp4a order and reduction tree).
-__global__ void __launch_bounds__(256, 4) sm86_down_iq4nl_clean_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_MMVQ_BOUNDS(256, 4) sm86_down_iq4nl_clean_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                        const int32_t* __restrict__ grp_start,
                                                                        const int32_t* __restrict__ n_groups,
                                                                        const int32_t* __restrict__ ent_dst,
@@ -3756,7 +3757,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 // same.  It saves the gate/up round trip through memory and one launch per layer.
 // XB = 64: the 64-call rows of n_embd 2048 (row_dot2_80_sub16's 64-dot form; launch_gu_swiglu takes it where iq_sub64_gu holds).
 template<int TG, bool STAGE_GRID, int XB = 80>
-__global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_MMVQ_BOUNDS(512) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
                                                                const int32_t* __restrict__ ent_tok,
@@ -4944,7 +4945,7 @@ __global__ void __launch_bounds__(256) s27_gu_kernel(const unsigned long long* _
 }
 
 template<int TD, bool LX, int RPW, bool TS>
-__global__ void __launch_bounds__(256) s27_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_MMVQ_BOUNDS(256) s27_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                        const int32_t* __restrict__ grp_start,
                                                        const int32_t* __restrict__ n_groups,
                                                        const int32_t* __restrict__ ent_dst,
@@ -7129,7 +7130,7 @@ constexpr int LDS_RB = 64;    // gate/up rows per block (4 R2 passes of 16)
 constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
 
 template<int TG, int SG, bool TI = false>
-__global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_MMVQ_BOUNDS(256) native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                             const int32_t* __restrict__ grp_start,
                                                             const int32_t* __restrict__ n_groups,
                                                             const int32_t* __restrict__ ent_tok,
@@ -9184,7 +9185,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #endif
 }
 
-#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_LEGACY_MMVQ_MAX_T > 8)
 #include "moe_tc_kq_w64.cuh"
 #endif
 
@@ -9523,7 +9524,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             return;
         }
     }
-#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_LEGACY_MMVQ_MAX_T > 8)
     // Spec K7-2 + KQP multiplicity-bucketed MoE scheduler (T=8..64, all 7 GSQ-RCO/K-quant formats).
     bool w64_tc_gu_done = false;
     bool w64_tc_hot_gu = false;
@@ -9727,7 +9728,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                                                 || L.gu_type == 14
 #endif
                                                                 );   // K-quant / Q8_0 gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_LEGACY_MMVQ_MAX_T > 8)
         if (w64_tc_hot_gu) {
             const int cold_y_cap = w64_kqp_bucketed ? 128 : 96;
             const dim3 gl_cold((unsigned) (L.n_ff / 32), (unsigned) (w64_cold_idx ? (cap_groups < cold_y_cap ? cap_groups : cold_y_cap) : cap_groups));
@@ -10075,7 +10076,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #define STRATA_DOWN_LDS_PDL(T) launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
 #define STRATA_DOWN_LDS_PDL_H(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
 #define STRATA_DOWN_LDS_PDL_512(T) launch_pdl(native_down_lds_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_LEGACY_MMVQ_MAX_T > 8)
         if (w64_tc_hot_dn) {
             const int cold_y_cap = w64_kqp_bucketed ? 128 : 96;
             const dim3 gl_cold((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB),

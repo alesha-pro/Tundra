@@ -3989,7 +3989,12 @@ bool Dflash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                 err = "dflash2: draft_slots gather copy failed";
                 return false;
             }
-            native_quantize_q8_1(bw->fn_draft, bw->xq, N_, M_head, cs);
+            // The combined draft head can exceed one verifier window (eight slots of seven drafts).
+            for (int row = 0; row < M_head; row += kernels::kWindowMaxT) {
+                const int count = std::min(M_head - row, kernels::kWindowMaxT);
+                native_quantize_q8_1(bw->fn_draft + size_t(row) * N_,
+                                     bw->xq + size_t(row) * native_q8_1_bytes(N_), N_, count, cs);
+            }
             df2_quant_rows(bw->fn_draft, N_, M_head, bw->xqp, bw->xdp, cs);
             native_mmvq(head_type_, head_w_, bw->xq, bw->logits, N_, (int) n_dvocab_, M_head, cs);
             df2_topk(bw->logits, (int) n_dvocab_, dvocab_, M_head, bw->topscratch, bw->topval, bw->toptok, cs);

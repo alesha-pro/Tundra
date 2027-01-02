@@ -128,7 +128,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       target_include_directories(ampere_q4_test PRIVATE include)
       target_compile_features(ampere_q4_test PRIVATE cxx_std_20)
       add_test(NAME ampere_q4_test COMMAND ampere_q4_test)
-      foreach(t IN ITEMS route_plan16_parity vhead_q6k16_parity)
+      foreach(t IN ITEMS route_plan16_parity vhead_q6k16_parity native_q8_window_parity)
         add_executable(${t} src/kernels/${t}.cpp)
         target_include_directories(${t} PRIVATE ${_strata_gpu_include_directories})
         target_link_libraries(${t} PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -342,15 +342,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
 
-  if(AMPERE_PROFILE STREQUAL "AMPERE_FIRST" AND STRATA_GEOMETRY STREQUAL "q4_lite"
-      AND STRATA_ENABLE_CUDA AND NOT STRATA_GEOMETRY_FILE AND _strata_window_max_t EQUAL 32)
-    # The old grouped experts and optional exact GEMV variants instantiate
-    # spilling kernels at larger widths. These entry points use scalar sizes,
-    # with no window-sized arrays crossing the TU boundary. The regular INT8
-    # tensor-core path already takes up to 32 columns in a single launch.
+  if(AMPERE_PROFILE STREQUAL "AMPERE_FIRST" AND STRATA_ENABLE_CUDA AND NOT STRATA_GEOMETRY_FILE
+      AND (STRATA_GEOMETRY STREQUAL "q4_lite" OR STRATA_GEOMETRY STREQUAL "agnes_31_flash"))
+    # Limit legacy specializations independently of activation storage and the verifier ABI.
     set_property(SOURCE src/kernels/cuda/iq_kernels.cu src/kernels/cuda/native_mmvq.cu
-                 src/kernels/cuda/dense_i8_tc.cu APPEND PROPERTY COMPILE_OPTIONS
-                 "-USTRATA_VERIFY_MAX_T;-DSTRATA_VERIFY_MAX_T=8")
+                 APPEND PROPERTY COMPILE_DEFINITIONS STRATA_LEGACY_MMVQ_MAX_T=8)
+    if(_strata_window_max_t EQUAL 32)
+      # Avoid register spills in the IQ4_NL wide decode tile on SM86.
+      set_property(SOURCE src/kernels/cuda/dense_i8_tc.cu APPEND PROPERTY COMPILE_OPTIONS
+                   "-Xptxas=--register-usage-level=2")
+    endif()
   endif()
 
   # Qwen4-35B-A3B One-Engine Q4S (.strata S_K) GPU operator-level parity & graph-capture test (CUDA + HIP wave32)

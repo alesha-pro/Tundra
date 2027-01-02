@@ -60,7 +60,7 @@ __device__ __forceinline__ void t32_mma_m8n8k16_z(int32_t (&d)[2], uint32_t a0, 
 // ============================================================================
 // Kernel 1: 512-thread (2 CTAs/SM) 0-ULP Q8_0 Fast T=17..32 (1/2/3-matrix fused)
 // ============================================================================
-__global__ void __launch_bounds__(t32_dense_exact::kThreads, 2)
+__global__ void STRATA_MMVQ_BOUNDS(t32_dense_exact::kThreads, 2)
 q8_0_tc_exact_w32_fast_kernel(const uint8_t* __restrict__ w0, float* y0, int n0, int b0,
                               const uint8_t* __restrict__ w1, float* y1, int n1, int b1,
                               const uint8_t* __restrict__ w2, float* y2, int n2,
@@ -338,7 +338,7 @@ q8_0_tc_exact_w32_fast_kernel(const uint8_t* __restrict__ w0, float* y0, int n0,
 // ============================================================================
 // Kernel 2: 512-thread (2 CTAs/SM) 0-ULP Q6_K Single-Pass T=17..32 (45.25 KiB)
 // ============================================================================
-__global__ void __launch_bounds__(t32_dense_exact::kThreads, 2)
+__global__ void STRATA_MMVQ_BOUNDS(t32_dense_exact::kThreads, 2)
 q6k_tc_exact_w32_kernel(const uint8_t* __restrict__ weights,
                         const Q81Block* xq_,
                         float* y_,
