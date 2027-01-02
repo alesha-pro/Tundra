@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <vector>
 #include <string>
+#include "nc_host_near.hpp"
 #ifdef __linux__
 #include <spawn.h>
 #include <signal.h>
@@ -330,7 +331,8 @@ struct Fabric {
             if(direct){
                 if(cudaMalloc(inbox+r,bytes)||cudaMemset(inbox[r],0,sizeof(Box)))return false;
             }else{
-                if(cudaHostAlloc(inbox+r,bytes,cudaHostAllocMapped|cudaHostAllocPortable))return false;
+                // The cards exchange through these pages, so they come from the socket most of them hang from.
+                if(host_alloc_near(reinterpret_cast<void**>(inbox+r),bytes,cudaHostAllocMapped|cudaHostAllocPortable,ids))return false;
                 *inbox[r]=Box{};
             }
             if(cudaMalloc(state+r,sizeof(Local))||cudaMemset(state[r],0,sizeof(Local))||

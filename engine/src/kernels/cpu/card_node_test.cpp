@@ -408,6 +408,29 @@ static void launches() {
     }
 }
 
+static void most_cards() {
+    expect(cpu::card_node_most({0, 1, 1, 1}) == 1, "most cards: three of four");
+    expect(cpu::card_node_most({2, 2}) == 2, "most cards: all on one node");
+    expect(cpu::card_node_most({0, 1, 1, 0}) == -1, "most cards: two nodes with as many");
+    expect(cpu::card_node_most({-1, 1}) == 1, "most cards: one node is not known");
+    expect(cpu::card_node_most({-1, -1}) == -1 && cpu::card_node_most({}) == -1, "most cards: no node is known");
+}
+
+// The guard moves the calling thread only while it lives, and not at all when none of its CPUs is asked for.
+static void thread_on_cpus() {
+    const std::vector<int> mine = cpu::card_node_thread_cpus();
+    const std::vector<int> last(mine.end() - 1, mine.end());
+    {
+        const cpu::ThreadOnCpus here({last[0], 100000});
+        expect(cpu::card_node_thread_cpus() == last, "thread on CPUs: runs only on the one it may use");
+    }
+    expect(cpu::card_node_thread_cpus() == mine, "thread on CPUs: back to the old set");
+    for (const std::vector<int>& none : {std::vector<int>{}, std::vector<int>{100000}}) {
+        const cpu::ThreadOnCpus here(none);
+        expect(cpu::card_node_thread_cpus() == mine, "thread on CPUs: none to run on, nothing changes");
+    }
+}
+
 // restrict_process_cpus on this process: a second thread exists before the call and must be restricted too
 static void restriction() {
     const std::vector<int> mine = cpu::card_node_thread_cpus();
@@ -451,8 +474,10 @@ int main() {
     decisions();
     partitions();
     readers();
+    most_cards();
 #if defined(__linux__)
     launches();
+    thread_on_cpus();
     restriction();
 #endif
     if (g_fail != 0) {
