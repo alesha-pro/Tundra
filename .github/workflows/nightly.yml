@@ -145,6 +145,7 @@ jobs:
         with:
           cuda: "12.8.1"
           method: local
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvtx", "cuobjdump"]'
       - name: Build and verify the Windows sm_86 archive
         shell: pwsh
         run: |
