@@ -1,6 +1,7 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(_gate "${CMAKE_CURRENT_LIST_DIR}/../../tools/ampere_gate")
-set(CMAKE_CUDA_COMPILER_LAUNCHER "${Python3_EXECUTABLE};${_gate}/capture.py")
+# Capture nvcc diagnostics on both compiler cache hits and misses.
+list(PREPEND CMAKE_CUDA_COMPILER_LAUNCHER "${Python3_EXECUTABLE}" "${_gate}/capture.py")
 add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v;-lineinfo>")
 function(ampere_spill_gate)
   set(products strata strata-vision)

@@ -145,14 +145,34 @@ jobs:
         with:
           cuda: "12.8.1"
           method: local
+      # Repository opt-in. Share compiler outputs across revisions, never a build directory.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        if: vars.TUNDRA_WINDOWS_SCCACHE == 'true'
+        with:
+          version: v0.23.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: vars.TUNDRA_WINDOWS_SCCACHE == 'true'
+        with:
+          path: .sccache
+          key: windows-sm86-cuda12.8-sc023-${{ github.sha }}
+          restore-keys: windows-sm86-cuda12.8-sc023-
       - name: Build and verify the Windows sm_86 archive
+        env:
+          USE_SCCACHE: ${{ vars.TUNDRA_WINDOWS_SCCACHE }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install cmake==3.31.10 ninja -r terminal/requirements.txt
           $env:CUDAToolkit_ROOT = $env:CUDA_PATH.Replace("\","/")
-          cmake -S engine --preset ampere-first -DSTRATA_NANO_SM86=ON
+          $cacheOptions = @()
+          if ($env:USE_SCCACHE -eq "true") {
+            # Store MSVC debug info in each object (/Z7) instead of sharing compiler PDBs.
+            $env:SCCACHE_DIR = Join-Path $env:GITHUB_WORKSPACE ".sccache"
+            $cacheOptions = @("-DSTRATA_KEEP_SYMBOLS=ON", "-DCMAKE_C_COMPILER_LAUNCHER=sccache",
+                              "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache", "-DCMAKE_CUDA_COMPILER_LAUNCHER=sccache")
+          }
+          cmake -S engine --preset ampere-first -DSTRATA_NANO_SM86=ON @cacheOptions
           cmake --build engine/build/ampere-first --target ampere-products -j 3
           python downstream/ci/package.py engine/build/ampere-first --version $env:NIGHTLY_VERSION --channel nightly --arch 86 --out dist
           Get-Content dist/SHA256SUMS | ForEach-Object {
