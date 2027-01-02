@@ -192,14 +192,20 @@ def native_config(cfg):
         selected = native_path(path)
         return str(Path(value).with_name(selected.name)) if selected != path else value
 
-    result = dict(cfg)
+    result = cfg
     if "exe" in cfg:
-        result["exe"] = select(cfg["exe"])
+        exe = select(cfg["exe"])
+        if exe != cfg["exe"]:
+            result = {**cfg, "exe": exe}
     if isinstance(cfg.get("vision"), dict):
-        vision = result["vision"] = dict(cfg["vision"])
+        vision = cfg["vision"]
         for key in ("exe", "cpu_exe"):
             if key in vision:
-                vision[key] = select(vision[key])
+                selected = select(vision[key])
+                if selected != vision[key]:
+                    vision = {**vision, key: selected}
+        if vision is not cfg["vision"]:
+            result = {**result, "vision": vision}
     return result
 
 
