@@ -2,6 +2,8 @@
 """Unit tests for dense Muse-Glimmer FROST validator, Full-K CD-GPTAQ calibrator,
 BF16 layer-stream loader, and 32-byte aligned GGUF exporter."""
 
+import gc
+import inspect
 import json
 import math
 import os
@@ -10,6 +12,7 @@ import struct
 import tempfile
 import unittest
 from unittest import mock
+import weakref
 
 import numpy as np
 
@@ -39,6 +42,8 @@ def _write_gguf(
     omit_cb3: bool = False,
     omit_cb4: bool = False,
     include_frost_meta: bool = True,
+    override_sizes: dict[str, int] | None = None,
+    truncate_bytes: int = 0,
 ) -> None:
     if tensors is None:
         tensors = [
@@ -76,17 +81,22 @@ def _write_gguf(
             out.write(struct.pack("<I" + "Q" * len(dims) + "I", len(dims), *dims, qtype))
             off = cur_off + extra_off
             out.write(struct.pack("<Q", off))
-            if qtype in (160, 161) and len(dims) >= 2 and dims[0] % 128 == 0 and dims[1] % 16 == 0:
-                sz = fg.frost_dense_bytes(qtype, dims[1], dims[0])
+            if override_sizes is not None and name in override_sizes:
+                sz = override_sizes[name]
             else:
-                sz = 1024
+                try:
+                    sz = fg.gguf_tensor_payload_bytes(qtype, dims, name)
+                except ValueError:
+                    sz = 1024
             cur_off = off + sz
             if alignment > 1:
                 cur_off = ((cur_off + alignment - 1) // alignment) * alignment
         pos = out.tell()
         start = ((pos + alignment - 1) // alignment) * alignment if alignment > 1 else pos
-        out.seek(start + cur_off - 1)
-        out.write(b"\x00")
+        total_len = max(start, start + cur_off - truncate_bytes)
+        if total_len > out.tell():
+            out.seek(total_len - 1)
+            out.write(b"\x00")
 
 
 def _write_safetensors(path: Path, tensors: dict[str, tuple[str, tuple[int, ...], bytes]]) -> None:
@@ -209,12 +219,57 @@ class DenseFrostValidatorTests(unittest.TestCase):
                 mixed,
                 tensors=[
                     ("blk.0.ffn_gate.weight", (128, 16), fg.FROST3, 0),
-                    ("blk.0.ffn_up.weight", (128, 16), 12, 0),
+                    ("blk.0.ffn_up.weight", (128, 16), 8, 0),
                     ("blk.0.ffn_down.weight", (128, 16), fg.FROST4, 0),
                 ],
             )
             with self.assertRaises(ValueError):
                 fg.validate_dense_frost_gguf(mixed)
+
+            # P1-1: Reject preserved non-FROST tensor whose type+shape payload overlaps the next tensor
+            # (aux.weight F32 shape=(1024,) needs 4096 B, next tensor starts at offset 1024).
+            overlap_aux = root / "overlap_aux.gguf"
+            _write_gguf(
+                overlap_aux,
+                tensors=[
+                    ("aux.weight", (1024,), 0, 0),
+                    ("blk.0.ffn_gate.weight", (128, 128), fg.FROST3, 0),
+                    ("blk.0.ffn_up.weight", (128, 128), fg.FROST3, 0),
+                    ("blk.0.ffn_down.weight", (128, 128), fg.FROST4, 0),
+                ],
+                override_sizes={"aux.weight": 1024},
+            )
+            with self.assertRaises(ValueError):
+                fg.validate_dense_frost_gguf(overlap_aux)
+
+            # P1-1: Reject truncated final non-FROST tensor and unknown GGUF tensor type.
+            trunc_last = root / "trunc_last.gguf"
+            _write_gguf(
+                trunc_last,
+                tensors=[
+                    ("blk.0.ffn_gate.weight", (128, 128), fg.FROST3, 0),
+                    ("blk.0.ffn_up.weight", (128, 128), fg.FROST3, 0),
+                    ("blk.0.ffn_down.weight", (128, 128), fg.FROST4, 0),
+                    ("tail.weight", (1024,), 0, 0),
+                ],
+                truncate_bytes=64,
+            )
+            with self.assertRaises(ValueError):
+                fg.validate_dense_frost_gguf(trunc_last)
+
+            unknown_qt = root / "unknown_qt.gguf"
+            _write_gguf(
+                unknown_qt,
+                tensors=[
+                    ("mystery.weight", (128,), 999, 0),
+                    ("blk.0.ffn_gate.weight", (128, 128), fg.FROST3, 0),
+                    ("blk.0.ffn_up.weight", (128, 128), fg.FROST3, 0),
+                    ("blk.0.ffn_down.weight", (128, 128), fg.FROST4, 0),
+                ],
+                override_sizes={"mystery.weight": 1024},
+            )
+            with self.assertRaises(ValueError):
+                fg.validate_dense_frost_gguf(unknown_qt)
 
             # Reject profile/type mismatch (down=160 under frost3.5).
             bad_prof = root / "bad_prof.gguf"
@@ -377,7 +432,7 @@ class DenseFullKCalibratorTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Build template GGUF with non-FROST placeholder FFN weights + another preserved tensor.
+            # Build template GGUF with non-FROST placeholder FFN weights (Q8_0, block=32) + preserved BF16 tensor.
             tpl_gguf = root / "template.gguf"
             out_gguf = root / "out_frost.gguf"
             _write_gguf(
@@ -386,12 +441,12 @@ class DenseFullKCalibratorTests(unittest.TestCase):
                 include_frost_meta=False,
                 tensors=[
                     ("token_embd.weight", (128, 32), 30, 0),
-                    ("blk.0.ffn_gate.weight", (hidden, ffn), 12, 0),
-                    ("blk.0.ffn_up.weight", (hidden, ffn), 12, 0),
-                    ("blk.0.ffn_down.weight", (ffn, hidden), 12, 0),
-                    ("blk.1.ffn_gate.weight", (hidden, ffn), 12, 0),
-                    ("blk.1.ffn_up.weight", (hidden, ffn), 12, 0),
-                    ("blk.1.ffn_down.weight", (ffn, hidden), 12, 0),
+                    ("blk.0.ffn_gate.weight", (hidden, ffn), 8, 0),
+                    ("blk.0.ffn_up.weight", (hidden, ffn), 8, 0),
+                    ("blk.0.ffn_down.weight", (ffn, hidden), 8, 0),
+                    ("blk.1.ffn_gate.weight", (hidden, ffn), 8, 0),
+                    ("blk.1.ffn_up.weight", (hidden, ffn), 8, 0),
+                    ("blk.1.ffn_down.weight", (ffn, hidden), 8, 0),
                 ],
             )
 
@@ -504,6 +559,48 @@ class DenseFullKCalibratorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bad_loader.load_layer_ffn(0)
 
+            # P1-9: Separate FFN and norm shards where the declared norm shard is missing on disk
+            # MUST fail audit and load_layer_ffn (never misclassified as absent_in_hf_inherited_from_gguf_template).
+            lost_norm_dir = root / "lost_norm_bf16"
+            lost_norm_dir.mkdir()
+            (lost_norm_dir / "config.json").write_text((bf16_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+            ffn_only = {k: v for k, v in shard_tensors.items() if ".mlp." in k}
+            _write_safetensors(lost_norm_dir / "ffn.safetensors", ffn_only)
+            wmap_lost = {k: "ffn.safetensors" for k in ffn_only}
+            wmap_lost["model.language_model.layers.0.self_attn.q_norm.weight"] = "lost_norms.safetensors"
+            wmap_lost["model.language_model.layers.0.self_attn.k_norm.weight"] = "lost_norms.safetensors"
+            (lost_norm_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": wmap_lost}), encoding="utf-8"
+            )
+            lost_loader = fg.MuseGlimmerBF16Loader(lost_norm_dir)
+            lost_audit = lost_loader.audit_layer_tensors(0)
+            self.assertFalse(lost_audit["audit_ok"])
+            self.assertFalse(lost_audit["qk_norm"]["qk_norm_ok"])
+            self.assertNotIn("note", lost_audit["qk_norm"])
+            self.assertIn("model.language_model.layers.0.self_attn.q_norm.weight", lost_audit["missing"])
+            self.assertIn("model.language_model.layers.0.self_attn.k_norm.weight", lost_audit["missing"])
+            with self.assertRaises(FileNotFoundError):
+                lost_loader.load_layer_ffn(0)
+
+            # Also verify a declared norm tensor missing inside an existing norm shard fails.
+            _write_safetensors(lost_norm_dir / "lost_norms.safetensors", {})
+            empty_norm_audit = lost_loader.audit_layer_tensors(0)
+            self.assertFalse(empty_norm_audit["audit_ok"])
+            self.assertFalse(empty_norm_audit["qk_norm"]["qk_norm_ok"])
+            self.assertIn("model.language_model.layers.0.self_attn.q_norm.weight", empty_norm_audit["missing"])
+            with self.assertRaises(FileNotFoundError):
+                lost_loader.load_layer_ffn(0)
+
+            # Truly undeclared q_norm/k_norm (absent from weight_map) remains allowed as template-inherited.
+            (lost_norm_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {k: "ffn.safetensors" for k in ffn_only}}), encoding="utf-8"
+            )
+            inh_loader = fg.MuseGlimmerBF16Loader(lost_norm_dir)
+            inh_audit = inh_loader.audit_layer_tensors(0)
+            self.assertTrue(inh_audit["audit_ok"])
+            self.assertTrue(inh_audit["qk_norm"]["qk_norm_ok"])
+            self.assertEqual(inh_audit["qk_norm"]["note"], "absent_in_hf_inherited_from_gguf_template")
+
     def test_p0_1_and_p1_1_export_safety_codebooks_and_atomic_replace(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -514,12 +611,12 @@ class DenseFullKCalibratorTests(unittest.TestCase):
                 include_frost_meta=False,
                 tensors=[
                     ("token_embd.weight", (128, 32), 30, 0),
-                    ("blk.0.ffn_gate.weight", (128, 128), 12, 0),
-                    ("blk.0.ffn_up.weight", (128, 128), 12, 0),
-                    ("blk.0.ffn_down.weight", (128, 128), 12, 0),
-                    ("blk.1.ffn_gate.weight", (128, 128), 12, 0),
-                    ("blk.1.ffn_up.weight", (128, 128), 12, 0),
-                    ("blk.1.ffn_down.weight", (128, 128), 12, 0),
+                    ("blk.0.ffn_gate.weight", (128, 128), 8, 0),
+                    ("blk.0.ffn_up.weight", (128, 128), 8, 0),
+                    ("blk.0.ffn_down.weight", (128, 128), 8, 0),
+                    ("blk.1.ffn_gate.weight", (128, 128), 8, 0),
+                    ("blk.1.ffn_up.weight", (128, 128), 8, 0),
+                    ("blk.1.ffn_down.weight", (128, 128), 8, 0),
                 ],
             )
             codes3 = np.full((128, 128), 3, dtype=np.uint8)
@@ -627,6 +724,59 @@ class DenseFullKCalibratorTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 fg.main(["--output-gguf", str(root / "only_out.gguf"), "--memory-plan"])
 
+            # P1-1g: Corrupt template with overlapping aux.weight (F32 (1024,) = 4096 B at offset 0,
+            # next tensor at 1024) AND truncated final tensor MUST fail export & preserve old output!
+            tpl_overlap = root / "tpl_overlap.gguf"
+            _write_gguf(
+                tpl_overlap,
+                alignment=32,
+                include_frost_meta=False,
+                tensors=[
+                    ("aux.weight", (1024,), 0, 0),
+                    ("blk.1.ffn_gate.weight", (128, 128), 8, 0),
+                    ("blk.1.ffn_up.weight", (128, 128), 8, 0),
+                    ("blk.1.ffn_down.weight", (128, 128), 8, 0),
+                ],
+                override_sizes={"aux.weight": 1024},
+            )
+            with self.assertRaises(ValueError):
+                fg.export_dense_frost_gguf(tpl_overlap, preexisting, rep_l1, profile="frost3.5", zero=True)
+            self.assertEqual(preexisting.read_bytes(), preexisting_bytes)
+
+            tpl_trunc = root / "tpl_trunc.gguf"
+            _write_gguf(
+                tpl_trunc,
+                alignment=32,
+                include_frost_meta=False,
+                tensors=[
+                    ("blk.1.ffn_gate.weight", (128, 128), 8, 0),
+                    ("blk.1.ffn_up.weight", (128, 128), 8, 0),
+                    ("blk.1.ffn_down.weight", (128, 128), 8, 0),
+                    ("tail.weight", (1024,), 0, 0),
+                ],
+                truncate_bytes=128,
+            )
+            with self.assertRaises(ValueError):
+                fg.export_dense_frost_gguf(tpl_trunc, preexisting, rep_l1, profile="frost3.5", zero=True)
+            self.assertEqual(preexisting.read_bytes(), preexisting_bytes)
+
+            tpl_unk = root / "tpl_unk.gguf"
+            _write_gguf(
+                tpl_unk,
+                alignment=32,
+                include_frost_meta=False,
+                tensors=[
+                    ("unknown.weight", (128,), 999, 0),
+                    ("blk.1.ffn_gate.weight", (128, 128), 8, 0),
+                    ("blk.1.ffn_up.weight", (128, 128), 8, 0),
+                    ("blk.1.ffn_down.weight", (128, 128), 8, 0),
+                ],
+                override_sizes={"unknown.weight": 1024},
+            )
+            with self.assertRaises(ValueError):
+                fg.export_dense_frost_gguf(tpl_unk, preexisting, rep_l1, profile="frost3.5", zero=True)
+            self.assertEqual(preexisting.read_bytes(), preexisting_bytes)
+
     def test_p1_2_and_p1_3_validation_cond_h_inf_fp64_retry_and_verify_skipped(self):
         # P1-3a: H=[[1,10],[10,101]] has L diag = [1, 1] -> l_diag_ratio_sq == 1.0,
         # while true condition number cond_h_inf = ||H||_inf * ||H^-1||_inf = 111 * 111 = 12321!
@@ -654,13 +804,109 @@ class DenseFullKCalibratorTests(unittest.TestCase):
             {"max_shift": float("nan")},
             {"max_rel_residual": float("nan")},
             {"max_rel_residual": 0.0},
+            {"max_rel_residual": 0.01},
             {"max_rel_residual": 0.5},
             {"down_local_aq": float("nan")},
+            {"down_local_aq": 0.0},
+            {"down_local_aq": 0.49},
             {"down_local_aq": 0.75},
             {"down_local_aq": -0.1},
+            {"fit_backend": "bogus"},
         ):
             with self.assertRaises(ValueError):
                 fg._validate_calibration_params(**bad_kwargs)
+
+        # P1-3: Real ill-conditioned counterexample [[1,100],[100,10001]] with max_rel_residual=0.01
+        # MUST be rejected in acceptance mode (and CLI must reject 0.01 and down_local_aq=0.49).
+        h_ce = t.tensor([[1.0, 100.0], [100.0, 10001.0]], dtype=t.float32)
+        wct_ce = t.tensor([[0.1234, 0.789]], dtype=t.float32)
+        with self.assertRaises(ValueError):
+            fg.safe_cholesky_gptq(h_ce, wct_ce, ridge=0.0, shrink=0.0, max_rel_residual=0.01, chol_device="cpu")
+        with self.assertRaises(SystemExit):
+            fg.main(["--synthetic-layer", "--hidden", "128", "--ffn", "256", "--max-rel-residual", "0.01"])
+        with self.assertRaises(SystemExit):
+            fg.main(["--synthetic-layer", "--hidden", "128", "--ffn", "256", "--down-local-aq", "0.49"])
+
+        # Explicit research override allows ablations, marks acceptance_eligible=False, and forbids GGUF export.
+        res_ov = fg.run_synthetic_layer_dry_run(
+            hidden=128, ffn=256, tokens=32, chunk_tokens=16,
+            down_local_aq=0.0, max_rel_residual=0.01, cd_passes=0,
+            device_str="cpu", chol_device="cpu", allow_research_overrides=True,
+        )
+        self.assertFalse(res_ov["acceptance_eligible"])
+        self.assertTrue(res_ov["allow_research_overrides"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                fg.run_bf16_layer_stream(
+                    bf16_dir=root,
+                    layer_indices=[0],
+                    template_gguf=root / "t.gguf",
+                    output_gguf=root / "o.gguf",
+                    synthetic_activations=True,
+                    allow_research_overrides=True,
+                )
+            with self.assertRaises(SystemExit):
+                fg.main([
+                    "--layer-stream", "--bf16-dir", str(root),
+                    "--template-gguf", str(root / "t.gguf"),
+                    "--output-gguf", str(root / "o.gguf"),
+                    "--synthetic-activations", "--allow-research-overrides",
+                ])
+
+        # P1-2: Verify BOTH:
+        #   (1) safe_cholesky_gptq deletes H_perm/WCt_perm from its own frame locals before calling
+        #       safe_cholesky_gptq_from_cpu; and
+        #   (2) the two-phase GPU/CPU API releases both input tensors completely (weakrefs dead)
+        #       BEFORE entering safe_cholesky_gptq_from_cpu (no aliasing because copy=True).
+        observed_wrapper_locals: list[tuple[bool, bool]] = []
+        orig_from_cpu = fg.safe_cholesky_gptq_from_cpu
+
+        def spy_wrapper(*args, **kwargs):
+            frame = inspect.currentframe().f_back
+            while frame is not None and frame.f_code.co_name != "safe_cholesky_gptq":
+                frame = frame.f_back
+            assert frame is not None
+            observed_wrapper_locals.append(("H_perm" in frame.f_locals, "WCt_perm" in frame.f_locals))
+            return orig_from_cpu(*args, **kwargs)
+
+        with mock.patch.object(fg, "safe_cholesky_gptq_from_cpu", side_effect=spy_wrapper):
+            fg.safe_cholesky_gptq(
+                t.eye(4, dtype=t.float32),
+                t.eye(4, dtype=t.float32),
+                ridge=0.0,
+                shrink=0.0,
+                chol_device="cpu",
+                force_dtype="float64",
+            )
+        self.assertEqual(observed_wrapper_locals, [(False, False)])
+
+        refs: list[weakref.ref] = []
+        observed_alive: list[tuple[bool, bool]] = []
+
+        def spy_two_phase(*args, **kwargs):
+            gc.collect()
+            observed_alive.append((refs[0]() is not None, refs[1]() is not None))
+            return orig_from_cpu(*args, **kwargs)
+
+        a_in = t.eye(4, dtype=t.float32)
+        b_in = t.eye(4, dtype=t.float32)
+        refs.append(weakref.ref(a_in))
+        refs.append(weakref.ref(b_in))
+        h_cpu, wct_cpu, dmean = fg.prepare_regularized_hessian_cpu(a_in, b_in, ridge=0.0, shrink=0.0)
+        del a_in, b_in
+        with mock.patch.object(fg, "safe_cholesky_gptq_from_cpu", side_effect=spy_two_phase):
+            fg.safe_cholesky_gptq_from_cpu(
+                h_cpu, wct_cpu, dmean, t.device("cpu"),
+                ridge=0.0, shrink=0.0, chol_device="cpu", force_dtype="float64",
+            )
+        self.assertEqual(observed_alive, [(False, False)])
+
+        # P1-2: safe_cholesky_gptq rejects non-CPU tensors to prevent silent GPU coexistence.
+        fake_cuda = mock.MagicMock()
+        fake_cuda.device = t.device("cuda", 0)
+        with self.assertRaises(ValueError):
+            fg.safe_cholesky_gptq(fake_cuda, t.eye(2, dtype=t.float32), ridge=0.0, shrink=0.0)
 
         # P1-3c: verify_decode=False returns explicit skipped status and None (not fake 0.0).
         _, st_skip = fg.quantize_matrix_full_k_cd_gptaq(
@@ -671,14 +917,44 @@ class DenseFullKCalibratorTests(unittest.TestCase):
         self.assertIsNone(st_skip["decode_max_diff"])
         self.assertIsNone(st_skip["dequant_max_diff"])
 
-        # P1-2: Forced FP64 retry path uses float64 solver cleanly via CPU-staged inputs.
+        # P1-2: Forced FP64 retry path uses float64 solver cleanly via CPU-staged inputs and logs attempts.
         _, st_fp64 = fg.quantize_matrix_full_k_cd_gptaq(
             w, [(ac, big_delta)], bits=3, zero=True, act_mode="a32",
             cd_passes=1, chol_device="cpu", force_chol_dtype="float64",
         )
         self.assertIn("float64", st_fp64["chol_solver"])
+        self.assertTrue(len(st_fp64["chol_attempts"]) >= 1)
+        self.assertEqual(st_fp64["chol_attempts"][-1]["status"], "passed")
+        self.assertEqual(st_fp64["fit_backend_effective"], "torch")
         self.assertEqual(st_fp64["dequant_max_diff"], 0.0)
         self.assertLessEqual(st_fp64["rel_residual"], 1e-4)
+
+        # fit_backend='cuda' rejected cleanly on CPU target device.
+        with self.assertRaises(RuntimeError):
+            fg.quantize_matrix_full_k_cd_gptaq(
+                w, [(ac, t.zeros_like(ac))], bits=3, zero=True, act_mode="a32",
+                cd_passes=0, chol_device="cpu", device="cpu", fit_backend="cuda",
+            )
+
+    def test_cuda_k128_fitter_parity_if_available(self):
+        if not t.cuda.is_available() or fg._get_cuda_fitter() is None:
+            self.skipTest("CUDA GPU + libtundra_frost_fit_dense.so required")
+        device = t.device("cuda", t.cuda.current_device())
+        gen = t.Generator(device="cpu").manual_seed(2027)
+        for bits, zero in ((3, False), (3, True), (4, False)):
+            book = t.tensor(fg.codebook_table(bits, zero=zero), device=device, dtype=t.int8)
+            w_blk = (t.randn((64, 128), generator=gen) * 0.2).to(device)
+            wt = (t.rand((128,), generator=gen) + 0.1).to(device)
+            q_ref, c_ref, tid_ref, s_ref = fg._fit_k128_block(w_blk, bits, book, diag_weights=wt, fit_backend="torch")
+            q_cu, c_cu, tid_cu, s_cu = fg._fit_k128_block(w_blk, bits, book, diag_weights=wt, fit_backend="cuda")
+            # Compare weighted least-squares objective and exact decode consistency.
+            loss_ref = (((w_blk - q_ref) ** 2) * wt[None, :]).sum(dim=1)
+            loss_cu = (((w_blk - q_cu) ** 2) * wt[None, :]).sum(dim=1)
+            rel_gap = float(((loss_cu - loss_ref).abs() / loss_ref.clamp_min(1e-12)).max().item())
+            self.assertLess(rel_gap, 1e-4)
+            packed = fg.pack_dense_tiles(bits, c_cu.cpu().numpy(), tid_cu.cpu().numpy(), s_cu.cpu().numpy()[:, None])
+            dec_w = fg.decode_dense_matrix_f32(packed, bits, 64, 128, fg.codebook_table(bits, zero=zero))
+            self.assertEqual(float(np.max(np.abs(dec_w - q_cu.cpu().numpy()))), 0.0)
 
 
 if __name__ == "__main__":
