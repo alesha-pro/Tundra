@@ -231,12 +231,17 @@ inline uint64_t embed_table_bytes(int vocab, int hidden, int qtype) noexcept {
         if ((hidden % 256) != 0) return 0;
         return static_cast<uint64_t>(vocab) * (static_cast<uint64_t>(hidden) / 256ull) * 144ull;
     }
+    if (qtype == 18) {
+        if ((hidden % 256) != 0) return 0;
+        return static_cast<uint64_t>(vocab) * (static_cast<uint64_t>(hidden) / 256ull) * 98ull;
+    }
     return 0;
 }
 
 inline const char* embed_qtype_name(int qtype) noexcept {
     if (qtype == 30) return "BF16";
     if (qtype == 12) return "Q4_K";
+    if (qtype == 18) return "IQ3_XXS";
     if (qtype == 0) return "INT4";
     return "unknown";
 }

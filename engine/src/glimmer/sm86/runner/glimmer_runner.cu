@@ -124,6 +124,35 @@ static void launch_embed_lookup(const l::Weight& w,const vector<uint8_t>& host_e
         CU(cudaStreamSynchronize(st));
         return;
     }
+    if(w.l.ggml==18){
+        if(w.codes){
+            glimmer::embed_lookup_iq3xxs<<<rows,512,0,st>>>(
+                w.codes,ids,out,from?&from->pos:nullptr,w.l.n,raw);
+            return;
+        }
+        cudaStreamCaptureStatus cap_status=cudaStreamCaptureStatusNone;
+        CU(cudaStreamIsCapturing(st,&cap_status));
+        require(cap_status==cudaStreamCaptureStatusNone,
+                "CPU IQ3_XXS embedding fallback cannot run inside CUDA Graph capture");
+        int base=0;
+        if(from)CU(cudaMemcpyAsync(&base,&from->pos,sizeof(int),cudaMemcpyDeviceToHost,st));
+        CU(cudaStreamSynchronize(st));
+        vector<int> h_ids(static_cast<size_t>(rows));
+        CU(cudaMemcpy(h_ids.data(),ids+base,static_cast<size_t>(rows)*sizeof(int),cudaMemcpyDeviceToHost));
+        vector<uint16_t> h_out(static_cast<size_t>(rows)*static_cast<size_t>(H));
+        const bool has_skip=std::any_of(h_ids.begin(),h_ids.end(),[&](int id){
+            return unsigned(id)>=unsigned(w.l.n);
+        });
+        if(has_skip){
+            CU(cudaMemcpy(h_out.data(),out,h_out.size()*sizeof(uint16_t),cudaMemcpyDeviceToHost));
+        }
+        require(glimmer::embed_lookup_iq3xxs_host_bf16(
+                    host_embed.data(),h_ids.data(),rows,w.l.n,H,h_out.data(),raw),
+                "CPU IQ3_XXS embedding lookup failed");
+        CU(cudaMemcpyAsync(out,h_out.data(),h_out.size()*sizeof(uint16_t),cudaMemcpyHostToDevice,st));
+        CU(cudaStreamSynchronize(st));
+        return;
+    }
     if(w.l.ggml==30&&!w.codes){
         cudaStreamCaptureStatus cap_status=cudaStreamCaptureStatusNone;
         CU(cudaStreamIsCapturing(st,&cap_status));
@@ -544,7 +573,7 @@ struct Arena {
     l::Weight weight(Matrix w){return weight(w,{0,w.n,0,w.k});}
     l::Weight embed(Matrix a){
         embed_qtype=a.ggml;
-        if(a.ggml!=30&&a.ggml!=12){
+        if(a.ggml!=30&&a.ggml!=12&&a.ggml!=18){
             const size_t before=bytes;
             auto w=weight(a);
             embed_vram_bytes=bytes-before;
@@ -552,7 +581,8 @@ struct Arena {
             return w;
         }
         const size_t size=size_t(embed_table_bytes(a.n,a.k,a.ggml));
-        require(size>0&&(a.ggml!=12||a.bytes256==144),"invalid GGUF embedding layout");
+        require(size>0&&(a.ggml!=12||a.bytes256==144)&&(a.ggml!=18||a.bytes256==98),
+                "invalid GGUF embedding layout");
         if(env("GLIMMER_GPU_EMBED",0)){
             embed_vram_bytes=size;
             embed_loc="vram";

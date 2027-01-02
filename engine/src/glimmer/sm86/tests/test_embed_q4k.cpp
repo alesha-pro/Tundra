@@ -240,6 +240,94 @@ void test_host_lookup_raw_rmsnorm_and_negative_ids() {
     }
 }
 
+void test_iq3xxs_embed_lookup() {
+    constexpr int V = 2;
+    constexpr int H = glimmer::kQ4kEmbedHidden;
+    constexpr size_t kRowBytes = glimmer::kIq3xxsEmbedRowBytes;
+    require(glimmer::embed_table_bytes(202048, H, 18) == 202048ull * kRowBytes,
+            "IQ3_XXS embed bytes mismatch");
+    require(glimmer::embed_table_bytes(V, 100, 18) == 0ull,
+            "unaligned IQ3_XXS hidden must return 0");
+    require(std::string(glimmer::embed_qtype_name(18)) == "IQ3_XXS", "qtype name IQ3_XXS");
+
+    std::mt19937 rng(0x1C3u);
+    std::vector<uint8_t> table(static_cast<size_t>(V) * kRowBytes);
+    for (int r = 0; r < V; ++r) {
+        uint8_t* row = table.data() + static_cast<size_t>(r) * kRowBytes;
+        for (int b = 0; b < glimmer::kIq3xxsEmbedSuperblocks; ++b) {
+            uint8_t* blk = row + static_cast<size_t>(b) * glimmer::kIq3xxsSuperblockBytes;
+            blk[0] = 0x00;  // d = 0.5 as FP16 0x3800
+            blk[1] = 0x38;
+            for (int i = 2; i < glimmer::kIq3xxsSuperblockBytes; ++i) {
+                blk[i] = static_cast<uint8_t>(rng() & 0xFFu);
+            }
+        }
+    }
+
+    std::vector<float> expected(static_cast<size_t>(V) * H);
+    const uint32_t* grid = strata::nemochonk::iq::iq3xxs_grid;
+    const uint8_t* signs = strata::nemochonk::iq::ksigns_iq2xs;
+    for (int r = 0; r < V; ++r) {
+        const uint8_t* row = table.data() + static_cast<size_t>(r) * kRowBytes;
+        float* out = expected.data() + static_cast<size_t>(r) * H;
+        for (int b = 0; b < glimmer::kIq3xxsEmbedSuperblocks; ++b) {
+            const uint8_t* blk = row + static_cast<size_t>(b) * glimmer::kIq3xxsSuperblockBytes;
+            const float d = 0.5f;
+            const uint8_t* qs = blk + 2;
+            const uint8_t* ss = blk + 66;
+            float* y = out + static_cast<size_t>(b) * 256;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t aux = static_cast<uint32_t>(ss[ib * 4 + 0]) |
+                                     (static_cast<uint32_t>(ss[ib * 4 + 1]) << 8) |
+                                     (static_cast<uint32_t>(ss[ib * 4 + 2]) << 16) |
+                                     (static_cast<uint32_t>(ss[ib * 4 + 3]) << 24);
+                const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t sgn = signs[(aux >> (7 * l)) & 127u];
+                    const uint32_t g0 = grid[qs[l * 2 + 0]];
+                    const uint32_t g1 = grid[qs[l * 2 + 1]];
+                    for (int j = 0; j < 4; ++j) {
+                        const float m0 = db * static_cast<float>((g0 >> (8 * j)) & 0xFFu);
+                        const float m1 = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                        y[j] = ((sgn >> j) & 1u) ? -m0 : m0;
+                        y[j + 4] = ((sgn >> (j + 4)) & 1u) ? -m1 : m1;
+                    }
+                    y += 8;
+                }
+                qs += 8;
+            }
+        }
+    }
+
+    std::vector<int> ids = {1, 0, -1, V};
+    std::vector<float> out_f(ids.size() * H, 0.0f);
+    require(glimmer::embed_lookup_iq3xxs_host_f32(
+                table.data(), ids.data(), static_cast<int>(ids.size()), V, H, out_f.data(), true),
+            "IQ3_XXS raw lookup failed");
+    for (size_t r = 0; r < ids.size(); ++r) {
+        if (ids[r] < 0 || ids[r] >= V) continue;
+        const float* want = expected.data() + static_cast<size_t>(ids[r]) * H;
+        const float* got = out_f.data() + r * H;
+        for (int i = 0; i < H; ++i) {
+            require(got[i] == want[i], "IQ3_XXS dequant mismatch");
+        }
+    }
+    std::vector<float> out_norm(ids.size() * H, 0.0f);
+    require(glimmer::embed_lookup_iq3xxs_host_f32(
+                table.data(), ids.data(), static_cast<int>(ids.size()), V, H, out_norm.data(), false),
+            "IQ3_XXS normalized lookup failed");
+    for (size_t r : {0u, 1u}) {
+        const float* got = out_norm.data() + r * H;
+        double sum = 0.0;
+        for (int i = 0; i < H; ++i) {
+            require(std::isfinite(got[i]), "nonfinite normalized IQ3_XXS embedding");
+            sum += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+        }
+        const double rms = std::sqrt(sum / static_cast<double>(H));
+        require(std::abs(rms - 1.0) < 0.01, "IQ3_XXS normalized row RMS not ~1.0");
+    }
+}
+
 void test_sm86_vram_planner_and_ubatch() {
     constexpr int V = 202048;
     constexpr int H = 6656;
@@ -434,6 +522,7 @@ int main() {
         test_scale_min_bit_exact();
         test_dequant_row_bit_exact();
         test_host_lookup_raw_rmsnorm_and_negative_ids();
+        test_iq3xxs_embed_lookup();
         test_sm86_vram_planner_and_ubatch();
         test_portable_planner_and_protocol();
     } catch (const std::exception& e) {

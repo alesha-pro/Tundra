@@ -85,7 +85,7 @@ void Weights::load_gguf(const filesystem::path& path,bool draft){
         const auto& t=find(name+".weight",{uint64_t(k),uint64_t(n)});
         static const set<uint32_t> allowed={8,10,11,12,13,14,16,17,18,19,21,22,23,29,42};
         if(embed){
-            expect(t.type==30||t.type==12,"matrix type (expected BF16=30 or Q4_K=12): "+name);
+            expect(t.type==30||t.type==12||t.type==18,"matrix type (expected BF16=30, Q4_K=12 or IQ3_XXS=18): "+name);
         }else{
             expect(allowed.count(t.type)!=0,"matrix type: "+name);
         }
@@ -96,7 +96,13 @@ void Weights::load_gguf(const filesystem::path& path,bool draft){
     // Small dense draft projections use the existing BF16 selector and convolution kernels.
     auto aux=[&](string key,string name,uint64_t n,uint64_t k){
         const auto& t=find(name+".weight",{k,n});
-        expect(t.type==12,"expected Q4_K: "+name);
+        if(t.type==30){
+            // Official Meta DFlash-2 drafters store the selector and codebook
+            // projections as BF16; the existing kernels consume BF16 directly.
+            tensors[key]={file->tensor_data(t),size_t(t.elements())*2,{n,k},"BF16"};
+            return;
+        }
+        expect(t.type==12,"expected Q4_K or BF16: "+name);
         auto data=shared_ptr<uint16_t[]>(new uint16_t[n*k]);
         dequant_q4k(file->tensor_data(t),n*k/256,data.get());
         maps.emplace_back(data,reinterpret_cast<const uint8_t*>(data.get()));
