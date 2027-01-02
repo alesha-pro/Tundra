@@ -223,8 +223,10 @@ class Runner:
             cmd.extend(["--tp", str(tp_arg)])
         elif gpus_arg is not None:
             cmd.extend(["--gpus", str(gpus_arg)])
-        elif not gpu_ids_arg:
+        elif not gpu_ids_arg and not getattr(args, "mgpu", None):
             cmd.extend(["--gpus", "1"])
+        if getattr(args, "mgpu", None):
+            cmd.extend(["--mgpu", args.mgpu])
         if gpu_ids_arg:
             cmd.extend(["--gpu-ids", str(gpu_ids_arg)])
         if self.multi_slot:
@@ -841,6 +843,7 @@ def main():
                         help="Concurrent continuous batching slots (1..64)")
     parser.add_argument("--gpu-embed", action="store_true", help="Keep GGUF token embeddings on each device")
     parser.add_argument("--runner", type=Path, default=default_runner())
+    parser.add_argument("--mgpu", choices=("auto", "tp2", "tp2pp2"), help="Use native transport on one or two GPU pairs")
     parser.add_argument("--tp", type=int, choices=(1, 2, 3, 4), default=None,
                         help="Tensor parallel degree (1, 2, 3, or 4)")
     parser.add_argument("--gpus", type=int, choices=(1, 2, 3, 4), default=None)

@@ -158,6 +158,7 @@ __global__ void commit_tree_kv_regular_kernel(
     const int count=*committed_count;
     if(count<=0)return;
     const int layer=blockIdx.x;
+    if(!dst_k[layer])return; // Owned by the other pipeline stage.
     const bool is_global=(layer%4==3);
     const size_t head_bytes=is_global?kv_global_head_bytes(global_fmt):size_t(256);
     const size_t row_words=(size_t(kv_heads)*head_bytes)>>2;

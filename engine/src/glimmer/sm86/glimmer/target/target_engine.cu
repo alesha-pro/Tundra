@@ -115,8 +115,9 @@ void Engine::shadow(int m,cudaStream_t s,bool output,bool is_prefill,const draft
         if(!linear.sum_norm(op,m,w,post,pre,q,last,s))
             norm(m,w.res,w.branch,post,pre,w.x,q,last,s);
     };
-    norm(m,w.res,nullptr,nullptr,c.layers[0].input,w.x,c.no_quant?none:w.z,false,s);
-    for(int i=0;i<52;i++) {
+    if(c.first_layer)linear.boundary(m,w,output,false);
+    norm(m,w.res,nullptr,nullptr,c.layers[c.first_layer].input,w.x,c.no_quant?none:w.z,false,s);
+    for(int i=c.first_layer;i<c.end_layer;i++) {
         auto a=c.layers[i];
         Cache kv{w.keys[i],w.values[i],&w.state->pos,c.bucket,c.heads,i%4==3,&w.state->error,w.wide_kv,w.cells};
         kv.fine=w.fine;
@@ -144,7 +145,7 @@ void Engine::shadow(int m,cudaStream_t s,bool output,bool is_prefill,const draft
             attention(kv,m,c.chunk,w.q,w.gate,w.x,w.partial,z,s);
         }
         linear.mark("verify");
-        if(stop)return;
+        if(stop)break;
         if(tp&&!no_row) {
             linear.maximum(Op::o,m,w.z.amax,s);
             quantize(m,c.heads*128,w.x,w.z,s);
@@ -190,7 +191,9 @@ void Engine::shadow(int m,cudaStream_t s,bool output,bool is_prefill,const draft
             if(e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
         }
     }
-    linear.project(Op::head,52,m,hidden,w,s);
+    if(c.end_layer<52)linear.boundary(m,w,output,false);
+    if(c.first_layer||c.end_layer<52)linear.boundary(m,w,output,true);
+    if(!w.split8||output)linear.project(Op::head,52,m,hidden,w,s);
 }
 void Engine::commit_tree(const int *committed_count,const int8_t *path_indices,
                          const int *commit_k,cudaStream_t s) {

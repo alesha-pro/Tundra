@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "tundra/parallel/transport.hpp"
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <functional>
+#include "glimmer/runtime/graph.cuh"
+#include <stdexcept>
+#include <vector>
+
+namespace glimmer::spmd {
+struct Partition {
+    int stage, lane, begin, end;
+    static constexpr Partition for_rank(int ranks, int rank) {
+        if ((ranks != 2 && ranks != 4) || rank < 0 || rank >= ranks)
+            throw std::invalid_argument("Glimmer requires a pair per stage");
+        return {rank / 2, rank % 2, (rank / 2) * 26, ranks == 2 ? 52 : (rank / 2 + 1) * 26};
+    }
+};
+
+// Coordinate enqueue only. One rank submits the common transport operation
+// after both producers have finished recording their local work. No host
+// rendezvous is executed by a replayed graph.
+class Rendezvous {
+    std::mutex mutex;
+    std::condition_variable ready;
+    unsigned generation = 0;
+    int arrived = 0;
+    std::exception_ptr failure;
+public:
+    void cancel(std::exception_ptr error) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!failure) failure = error;
+        ready.notify_all();
+    }
+    template<class F> void meet(int ranks, F submit) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (failure) std::rethrow_exception(failure);
+        const unsigned before = generation;
+        if (++arrived == ranks) {
+            try { submit(); }
+            catch (...) { failure = std::current_exception(); }
+            arrived = 0;
+            ++generation;
+            ready.notify_all();
+        } else {
+            ready.wait(lock, [&]{ return failure || before != generation; });
+        }
+        if (failure) std::rethrow_exception(failure);
+    }
+};
+
+class Group {
+    using Transport = tundra::mgpu::Transport;
+    struct Buffers {
+        float* partial{};
+        void* send{};
+        void* recv{};
+        void* residual{};
+        void* taps{};
+        void* norm{};
+    } data[4];
+    std::vector<int> devices;
+    cudaStream_t streams[4]{};
+    cudaEvent_t edge[4]{};
+    std::unique_ptr<Transport> pair[2], link[2];
+    Rendezvous world, stage[2], column[2];
+    int count;
+    void connect(int from, int to);
+public:
+    static constexpr int hidden = 6656;
+    Group(const std::vector<int>& ids, int rows, tundra::mgpu::TransportConfig config);
+    ~Group();
+    void bind(int rank, cudaStream_t stream, float* partial);
+    void reduce(int rank, int rows, bool prefill);
+    void exchange(int rank, void* send, void* recv, size_t bytes);
+    void boundary(int rank, int rows, void* residual, void* norm, void* taps, bool output, bool returning);
+    void verify() const;
+    void cancel(std::exception_ptr error);
+    // Event-based DMA and stage transfers must belong to the same capture.
+    // Rank zero owns the executable and its stream orders successive launches.
+    cudaError_t capture(int rank, Graph& graph, const std::function<void()>& enqueue);
+};
+} // namespace glimmer::spmd

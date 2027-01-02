@@ -17,6 +17,7 @@ struct Config {
     const float* add_decode_scales=nullptr;
     uint64_t add_layer_mask=0;
     bool no_row_quant=false,no_quant=false,fused=false,wide_a8=false,gathered_tp=false,fast_swiglu=false;
+    int first_layer=0, end_layer=52;
     void* user=nullptr;
     bool (*residual)(void*,int,void*,int,void*)=nullptr;
 };
@@ -62,6 +63,7 @@ struct Linear {
     virtual bool sum_norm(Op,int,Workspace&,const B*,const B*,Quant,bool,cudaStream_t){return false;}
     // The same for the last step of attention8, which writes x.
     virtual bool gather(int,Workspace&,const Means&,cudaStream_t){return false;}
+    virtual void boundary(int,Workspace&,bool,bool) {}
     virtual void maximum(Op,int rows,float*,cudaStream_t)=0;
 };
 class Engine {

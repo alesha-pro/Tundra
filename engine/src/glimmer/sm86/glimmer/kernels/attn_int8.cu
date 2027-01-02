@@ -791,6 +791,7 @@ __global__ void commit_tree_kv_split8_kernel(
     const int count=*committed_count;
     if(count<=0)return;
     const int layer=blockIdx.x;
+    if(!dst_kv[layer])return; // Owned by the other pipeline stage.
     const int g=blockIdx.y;
     const int d=threadIdx.x;
     const bool is_global=(layer%4==3);

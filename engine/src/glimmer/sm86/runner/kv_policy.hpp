@@ -266,6 +266,7 @@ struct FitMemoryInput {
     bool allow_step_down = false;
     bool gguf_tiles = true;
     KvChoice requested_kv = KvChoice::Auto;
+    bool two_stages = false;
 };
 
 struct FitMemoryPlan {
@@ -292,8 +293,12 @@ inline std::array<double, 4> estimate_rank_memory_mib(
     const double rank_w = (in.rank_weights_bytes > 0.0)
                               ? in.rank_weights_bytes
                               : (in.weights_bytes / static_cast<double>(devices));
-    const double rank_gkv = static_cast<double>(kv_global_rank_bytes(choice, cap, in.gguf_tiles, attn_tp));
-    const double rank_lkv = static_cast<double>(kv_local_rank_bytes(choice, in.gguf_tiles, attn_tp));
+    // Bound both stages: 0..25 owns 6 global and 20 sliding layers,
+    // 26..51 owns 7 global and 19 sliding layers.
+    const double rank_gkv = static_cast<double>(kv_global_rank_bytes(choice, cap, in.gguf_tiles, attn_tp))
+                            * (in.two_stages ? 7.0 / 13.0 : 1.0);
+    const double rank_lkv = static_cast<double>(kv_local_rank_bytes(choice, in.gguf_tiles, attn_tp))
+                            * (in.two_stages ? 20.0 / 39.0 : 1.0);
     const double rank_kv = rank_gkv + rank_lkv;
     const double scratch = estimate_compute_scratch_bytes(batch, devices, in.has_draft);
     const double total_mib = (rank_w + rank_kv + scratch) / kMiB +

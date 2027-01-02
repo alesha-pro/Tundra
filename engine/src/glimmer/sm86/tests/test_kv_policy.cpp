@@ -234,6 +234,15 @@ void test_memory_planner_and_tp4_counterexample() {
     constexpr double kDraftTP1  = 1852.275879 * kMiB;
     constexpr double kEmbedBytes = 2565.0625 * kMiB;
 
+    {
+        FitMemoryInput in;
+        in.devices = in.attention_tp = 2;
+        const auto pair = estimate_rank_memory_mib(in, 262144, KvChoice::Q8, 512);
+        in.two_stages = true;
+        const auto stage = estimate_rank_memory_mib(in, 262144, KvChoice::Q8, 512);
+        require(std::abs(stage[2]*13 - pair[2]*7) < 1e-6, "stage global KV");
+        require(std::abs(stage[3]*39 - pair[3]*20) < 1e-6, "stage local KV");
+    }
     auto plan_tp1 = [&](KvChoice ch, double budget_mib, double weights_b,
                         bool has_draft, bool allow_step_down, int req_cap = 262144, int forced_batch = 0) {
         FitMemoryInput in;

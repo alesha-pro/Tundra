@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT
+#include "spmd.hpp"
+#include "strata/tp/comm.hpp"
+#include <cstdio>
+
+namespace glimmer::spmd {
+using strata::tp::check;
+using strata::tp::Restore;
+using namespace tundra::mgpu;
+
+Group::Group(const std::vector<int>& ids, int rows, TransportConfig config)
+    : devices(ids), count(int(ids.size())) {
+    Partition::for_rank(count, 0);
+    if (rows < 16 || rows > 512) throw std::invalid_argument("invalid Glimmer transport capacity");
+    for (int i = 0; i < count / 2; ++i) {
+        pair[i] = std::make_unique<Transport>(2, ids.data()+2*i, rows*hidden, config);
+        auto p = pair[i]->links();
+        std::fprintf(stderr, "Glimmer TP2 stage=%d devices=%d,%d peer=%d verified=%d spin=%d decode=%s prefill=%s\n",
+            i, ids[2*i], ids[2*i+1], int(p.peer), p.verified, int(p.spin),
+            p.spin ? (p.peer ? "Posted" : "MappedHostSpin") : (p.peer ? "UvaD2D" : "PinnedDma"),
+            p.peer ? "UvaD2D" : "PinnedDma");
+        if (count == 4) {
+            const int column_ids[]{ids[i], ids[i+2]};
+            link[i] = std::make_unique<Transport>(2, column_ids, rows*hidden, config);
+        }
+    }
+}
+Group::~Group() {
+    int original=-1;
+    cudaGetDevice(&original);
+    for (int i = 0; i < count; ++i) if (edge[i]) {
+        cudaSetDevice(devices[i]);
+        cudaEventDestroy(edge[i]);
+    }
+    if(original>=0)cudaSetDevice(original);
+}
+void Group::bind(int rank, cudaStream_t stream, float* partial) {
+    streams[rank] = stream;
+    data[rank].partial = partial;
+    check(cudaEventCreateWithFlags(&edge[rank], cudaEventDisableTiming), "Glimmer graph edge");
+}
+void Group::connect(int from, int to) {
+    Restore restore;
+    check(cudaSetDevice(devices[from]), "capture producer");
+    check(cudaEventRecord(edge[from], streams[from]), "capture fork");
+    check(cudaSetDevice(devices[to]), "capture consumer");
+    check(cudaStreamWaitEvent(streams[to], edge[from]), "capture join");
+}
+void Group::reduce(int rank, int rows, bool prefill) {
+    const int i = rank / 2, base = i * 2;
+    stage[i].meet(2, [&] {
+        float* values[]{data[base].partial, data[base+1].partial};
+        pair[i]->all_reduce(values, rows*hidden, streams+base,
+                            prefill ? SizeClass::LargePrefill : SizeClass::SmallDecode);
+    });
+}
+void Group::exchange(int rank, void* send, void* recv, size_t bytes) {
+    const int i = rank / 2, base = i * 2;
+    data[rank].send = send;
+    data[rank].recv = recv;
+    stage[i].meet(2, [&] {
+        for (int r = 0; r < 2; ++r)
+            pair[i]->transfer(r, data[base+r].send, 1-r, data[base+1-r].recv, bytes, streams+base);
+    });
+}
+void Group::boundary(int rank, int rows, void* res, void* norm, void* taps, bool output, bool returning) {
+    const int lane = rank % 2;
+    auto& local = data[rank];
+    local.residual = res;
+    local.norm = norm;
+    local.taps = taps;
+    column[lane].meet(2, [&] {
+        auto& a = data[lane];
+        auto& b = data[lane+2];
+        cudaStream_t s[]{streams[lane], streams[lane+2]};
+        const size_t bytes = size_t(rows)*hidden*2;
+        const size_t stride = size_t(rows < 16 ? 16 : rows)*hidden*2;
+        auto& bus = *link[lane];
+        if (!returning) {
+            bus.transfer(0,a.residual,1,b.residual,bytes,s);
+        } else if (output) {
+            bus.transfer(1,b.norm,0,a.norm,bytes,s);
+        }
+        // The drafter is replicated. Both copies append identical taps,
+        // while each target stage keeps its own KV and rollback state.
+        for (int j = returning ? 3 : 0; j < (returning ? 5 : 3); ++j) {
+            auto x = static_cast<char*>(a.taps) + j*stride;
+            auto y = static_cast<char*>(b.taps) + j*stride;
+            if (returning) bus.transfer(1,y,0,x,bytes,s);
+            else bus.transfer(0,x,1,y,bytes,s);
+        }
+    });
+}
+cudaError_t Group::capture(int rank, Graph& graph, const std::function<void()>& enqueue) {
+    auto barrier = [&]{ world.meet(count, []{}); };
+    if (rank) {
+        barrier();
+        enqueue();
+        barrier();
+        return cudaSuccess;
+    }
+    return graph.capture(streams[0], [&](cudaStream_t) {
+        for (int i = 1; i < count; ++i) connect(0, i);
+        barrier();
+        enqueue();
+        barrier();
+        for (int i = 1; i < count; ++i) connect(i, 0);
+        return cudaGetLastError();
+    });
+}
+void Group::verify() const {
+    for (auto& b : pair) if (b) b->check_faults();
+    for (auto& b : link) if (b) b->check_faults();
+}
+void Group::cancel(std::exception_ptr error) {
+    world.cancel(error);
+    for (auto& gate : stage) gate.cancel(error);
+    for (auto& gate : column) gate.cancel(error);
+}
+} // namespace glimmer::spmd
