@@ -589,14 +589,34 @@ private:
         for (const auto& t : tensors_) {
             if (!tundra::frost::known(t.type)) continue;
             frost = true;
-            const bool down = t.name.find(".ffn_down_exps.weight") != std::string::npos;
-            const bool gu = t.name.find(".ffn_gate_exps.weight") != std::string::npos ||
-                            t.name.find(".ffn_up_exps.weight") != std::string::npos;
-            if (!(gu || down) || t.shape.size() != 3 || t.shape[0] != (down ? 512u : 2048u) ||
-                t.shape[1] != (down ? 2048u : 512u) || t.shape[2] != 256 || t.offset % 16 ||
-                t.offset > size_ - data_start_ || (data_start_ + t.offset) % 16 ||
-                2097152ull * tundra::frost::bytes(t.type) > size_ - data_start_ - t.offset)
-                throw std::runtime_error("FROST: invalid expert tensor " + t.name);
+            const bool down_exps = t.name.find(".ffn_down_exps.weight") != std::string::npos;
+            const bool gu_exps = t.name.find(".ffn_gate_exps.weight") != std::string::npos ||
+                                 t.name.find(".ffn_up_exps.weight") != std::string::npos;
+            if (gu_exps || down_exps) {
+                if (t.shape.size() != 3 || t.shape[0] != (down_exps ? 512u : 2048u) ||
+                    t.shape[1] != (down_exps ? 2048u : 512u) || t.shape[2] != 256 || t.offset % 16 ||
+                    t.offset > size_ - data_start_ || (data_start_ + t.offset) % 16 ||
+                    2097152ull * tundra::frost::bytes(t.type) > size_ - data_start_ - t.offset)
+                    throw std::runtime_error("FROST: invalid expert tensor " + t.name);
+            } else {
+                const bool dense_ffn =
+                    t.name.find(".ffn_gate.weight") != std::string::npos ||
+                    t.name.find(".ffn_up.weight") != std::string::npos ||
+                    t.name.find(".ffn_down.weight") != std::string::npos;
+                bool unit_tail = t.shape.size() >= 2;
+                for (size_t d = 2; d < t.shape.size(); ++d) unit_tail = unit_tail && (t.shape[d] == 1);
+                const uint64_t k_in = unit_tail ? t.shape[0] : 0;
+                const uint64_t n_out = unit_tail ? t.shape[1] : 0;
+                const uint64_t need =
+                    (unit_tail && k_in <= uint64_t((std::numeric_limits<int64_t>::max)()) &&
+                     n_out <= uint64_t((std::numeric_limits<int64_t>::max)()))
+                        ? tundra::frost::dense_bytes(t.type, static_cast<int64_t>(n_out), static_cast<int64_t>(k_in))
+                        : 0;
+                if (!dense_ffn || !unit_tail || need == 0 || t.offset % 16 ||
+                    t.offset > size_ - data_start_ || (data_start_ + t.offset) % 16 ||
+                    need > size_ - data_start_ - t.offset)
+                    throw std::runtime_error("FROST: invalid dense tensor " + t.name);
+            }
         }
         // A split model can put all expert data after its metadata shard.
         // Only a numbered continuation may defer version checks to GgufModel.
@@ -608,6 +628,15 @@ private:
         if (version || (frost && !continuation)) {
             if (!version || version->type != MetaType::U32 || version->u != 1)
                 throw std::runtime_error("FROST: unsupported container version");
+            if (const auto* profile = get("tundra.frost.profile")) {
+                if (profile->type != MetaType::STRING ||
+                    (profile->s != "frost3" && profile->s != "frost3.5" && profile->s != "frost4"))
+                    throw std::runtime_error("FROST: unsupported profile metadata");
+            }
+            if (const auto* method = get("tundra.frost.method")) {
+                if (method->type != MetaType::STRING || method->s.empty())
+                    throw std::runtime_error("FROST: invalid method metadata");
+            }
             auto books = tundra::frost::defaults;
             auto read_book = [&](const char* key, auto& dst, bool magnitudes) {
                 const auto* table = get(key);

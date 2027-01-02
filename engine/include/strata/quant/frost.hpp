@@ -8,13 +8,38 @@
 
 namespace tundra::frost {
 constexpr int FROST3 = 160, FROST4 = 161;
-constexpr bool known(int t) { return t == 160 || t == 161; }
-constexpr int bytes(int t) { return t == 160 ? 60 : t == 161 ? 74 : 0; }
-constexpr bool pair(int g, int d, int64_t n, int64_t ff) {
+constexpr int kTileRows = 16, kTileCols = 128;
+constexpr bool known(int t) noexcept { return t == 160 || t == 161; }
+constexpr int bytes(int t) noexcept { return t == 160 ? 60 : t == 161 ? 74 : 0; }
+constexpr int tile_bytes(int t) noexcept { return kTileRows * bytes(t); }
+constexpr bool pair(int g, int d, int64_t n, int64_t ff) noexcept {
   return known(g) && known(d) && n == 2048 && ff == 512;
+}
+constexpr bool dense_shape(int t, int64_t n_out, int64_t k_in) noexcept {
+  return known(t) && n_out > 0 && k_in > 0 && (n_out % kTileRows) == 0 &&
+         (k_in % kTileCols) == 0;
+}
+constexpr bool dense_ffn_pair(int g, int u, int d, int64_t hidden,
+                              int64_t ffn) noexcept {
+  return dense_shape(g, ffn, hidden) && dense_shape(u, ffn, hidden) &&
+         dense_shape(d, hidden, ffn);
+}
+constexpr uint64_t dense_bytes(int t, int64_t n_out, int64_t k_in) noexcept {
+  if (!dense_shape(t, n_out, k_in)) return 0;
+  const uint64_t rg = static_cast<uint64_t>(n_out / kTileRows);
+  const uint64_t kt = static_cast<uint64_t>(k_in / kTileCols);
+  const uint64_t tb = static_cast<uint64_t>(tile_bytes(t));
+  if (rg > (~uint64_t(0)) / kt) return 0;
+  const uint64_t tiles = rg * kt;
+  if (tiles > (~uint64_t(0)) / tb) return 0;
+  return tiles * tb;
 }
 constexpr bool routed_lora_supported(int gu_type, int d_type) noexcept {
   return !known(gu_type) && !known(d_type);
+}
+constexpr bool dense_lora_supported(int g_type, int u_type,
+                                    int d_type) noexcept {
+  return !known(g_type) && !known(u_type) && !known(d_type);
 }
 
 // Version 1. One tile is 16 output rows by K128. Each K64 half starts
@@ -83,6 +108,44 @@ inline constexpr Books defaults = {
      4, 8,  14, 24, 31, 41, 51, 62, 7, 17, 27, 40, 53, 67, 95,  113,
      2, 10, 17, 23, 35, 42, 57, 67, 5, 15, 26, 39, 52, 70, 101, 127,
      3, 10, 18, 26, 33, 46, 62, 74, 7, 19, 30, 42, 61, 76, 104, 126}};
+
+inline constexpr Books defaults_zero = {
+    {-69, -35, -17, 0,   9,   21,  38,  75,  -8,  -5,  -2,  0,   1,   3,   6,
+     9,   -15, -9,  -4,  0,   2,   4,   8,   13,  -18, -12, -6,  -2,  0,   6,
+     11,  17,  -21, -13, -7,  0,   3,   7,   13,  20,  -24, -16, -9,  -4,  0,
+     8,   16,  24,  -28, -17, -9,  0,   5,   10,  18,  28,  -31, -20, -12, -5,
+     0,   11,  20,  32,  -37, -22, -10, 0,   5,   12,  22,  34,  -37, -25, -13,
+     0,   6,   15,  26,  39,  -46, -26, -16, -7,  0,   13,  26,  41,  -43, -30,
+     -16, 0,   8,   19,  31,  46,  -51, -34, -16, 0,   7,   16,  29,  55,  -53,
+     -32, -20, -9,  0,   18,  36,  50,  -54, -35, -19, -8,  0,   21,  37,  65,
+     -64, -41, -23, -10, 0,   15,  34,  55,  -59, -43, -25, 0,   11,  26,  41,
+     61,  -66, -42, -28, -12, 0,   23,  47,  65,  -75, -50, -18, 0,   13,  28,
+     46,  68,  -72, -47, -27, -12, 0,   23,  44,  87,  -89, -43, -21, 0,   13,
+     30,  53,  77,  -84, -56, -31, 0,   12,  28,  45,  76,  -79, -56, -36, -14,
+     0,   34,  59,  84,  -88, -54, -29, -12, 0,   22,  58,  97,  -110,-60, -24,
+     0,   13,  31,  50,  87,  -110,-48, -28, -12, 0,   20,  45,  116, -94, -70,
+     -25, 0,   18,  39,  59,  110, -97, -58, -37, 0,   16,  43,  69,  98,  -107,
+     -75, -43, -19, 0,   28,  64,  103, -127,-60, -34, -16, 0,   32,  66,  112,
+     -127,-57, -25, 0,   18,  45,  77,  127, -114,-80, -42, 0,   19,  42,  81,
+     117, -75, -38, -21, -9,  0,   17,  35,  69,  -10, -5,  -2,  -1,  0,   3,
+     6,   9,   -13, -8,  -4,  0,   2,   5,   9,   15,  -17, -11, -6,  0,   3,
+     7,   12,  18,  -20, -13, -7,  -3,  0,   7,   13,  22,  -24, -16, -8,  0,
+     4,   9,   16,  24,  -28, -18, -11, -5,  0,   9,   17,  28,  -32, -20, -10,
+     0,   5,   11,  20,  31,  -34, -22, -12, 0,   5,   12,  22,  39,  -39, -26,
+     -15, -6,  0,   13,  25,  37,  -41, -26, -13, 0,   7,   16,  26,  47,  -46,
+     -31, -19, -8,  0,   16,  30,  43,  -54, -28, -12, 0,   7,   17,  34,  50,
+     -50, -36, -18, 0,   9,   20,  32,  53,  -64, -37, -20, 0,   8,   19,  35,
+     54,  -55, -34, -16, 0,   10,  22,  41,  64,  -61, -41, -26, -11, 0,   25,
+     43,  59,  -65, -47, -22, 0,   12,  28,  42,  66,  -68, -46, -28, -13, 0,
+     19,  50,  75,  -88, -43, -23, 0,   12,  27,  47,  71,  -77, -53, -29, -12,
+     0,   23,  42,  85,  -75, -45, -24, 0,   13,  31,  56,  90,  -84, -60, -34,
+     0,   15,  36,  56,  79,  -97, -58, -19, 0,   12,  27,  52,  85,  -86, -51,
+     -31, -13, 0,   26,  60,  110, -116,-45, -21, 0,   12,  28,  47,  109, -111,
+     -59, -38, -18, 0,   28,  70,  93,  -98, -69, -43, -16, 0,   38,  58,  95,
+     -101,-66, -27, 0,   19,  43,  75,  107, -112,-64, -32, 0,   16,  35,  62,
+     127, -127,-77, -45, -17, 0,   25,  57,  127, -117,-81, -41, -19, 0,   42,
+     81,  116},
+    defaults.four};
 // The native runner uses one model per process. Do not replace a book
 // under an already captured graph or a CPU worker.
 inline const Books &books(const Books *requested = nullptr) {
