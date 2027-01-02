@@ -32,6 +32,9 @@ namespace {
 
 struct FakeCuda {
     uintptr_t next = 0x1000;             // handles: never dereferenced
+    cudaError_t host_error = cudaSuccess;
+    cudaError_t map_error = cudaSuccess;
+    int host_frees = 0;
     bool capturing = false;
     cudaError_t last = cudaSuccess;      // the thread's error slot: a failed call leaves its error until it is read
     int fail = 0;                        // fail this many of the next instantiations ...
@@ -83,9 +86,15 @@ cudaError_t __wrap_cudaMalloc(void** p, size_t n) {
     return *p ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 cudaError_t __wrap_cudaFree(void* p) { std::free(p); return cudaSuccess; }
-cudaError_t __wrap_cudaHostAlloc(void** p, size_t n, unsigned) { return __wrap_cudaMalloc(p, n); }
-cudaError_t __wrap_cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }
-cudaError_t __wrap_cudaHostGetDevicePointer(void** d, void* h, unsigned) { *d = h; return cudaSuccess; }
+cudaError_t __wrap_cudaHostAlloc(void** p, size_t n, unsigned) {
+    return fake.host_error != cudaSuccess ? fake.host_error : __wrap_cudaMalloc(p, n);
+}
+cudaError_t __wrap_cudaFreeHost(void* p) { if (p) ++fake.host_frees; std::free(p); return cudaSuccess; }
+cudaError_t __wrap_cudaHostGetDevicePointer(void** d, void* h, unsigned) {
+    if (fake.map_error != cudaSuccess) return fake.map_error;
+    *d = h;
+    return cudaSuccess;
+}
 cudaError_t __wrap_cudaMemset(void* d, int v, size_t n) { std::memset(d, v, n); return cudaSuccess; }
 cudaError_t __wrap_cudaMemsetAsync(void*, int, size_t, cudaStream_t) { return cudaSuccess; }
 cudaError_t __wrap_cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind) { std::memcpy(d, s, n); return cudaSuccess; }
@@ -196,7 +205,7 @@ struct Rig {
         return w;
     }
 
-    explicit Rig(int max_t = 4) {
+    explicit Rig(int max_t = 4, cudaError_t host_error = cudaSuccess, cudaError_t map_error = cudaSuccess) {
         fake = {};
         g.n_layers = 1;   // one QSA layer, its experts all in VRAM: the host has no layer to serve
         g.qsa_interval = 1;
@@ -247,7 +256,14 @@ struct Rig {
         check(providers.initialize(1, true, strata::cuda_provider::read_startup(), {}, CUDART_VERSION), "the card has a provider");
         ver.bind_providers(providers);
 #endif
-        if (!ver.init(weights, g, session, hits, nullptr, max_t, err)) {
+        fake.host_error = host_error;
+        fake.map_error = map_error;
+        const bool ok = ver.init(weights, g, session, hits, nullptr, max_t, err);
+        if (host_error != cudaSuccess || map_error != cudaSuccess) {
+            check(!ok, "a mandatory staging failure stops init");
+            return;
+        }
+        if (!ok) {
             std::fprintf(stderr, "init: %s\n", err.c_str());
             std::exit(1);
         }
@@ -505,6 +521,27 @@ void other_errors_are_reported() {
     check(alive(one) && alive(split) && fake.destroyed.empty(), "no split graph is freed for it");
 }
 
+void staging_errors() {
+    {
+        Rig r(4, cudaErrorMemoryAllocation);
+        check(r.err.find("host_alloc_guarded") != std::string::npos &&
+              r.err.find("mapped staging allocation failed [pinned-memory-exhausted]") != std::string::npos,
+              "host OOM retains the pin hint");
+        check(fake.host_frees == 0, "failed allocation has no host buffer to release");
+    }
+    {
+        Rig r(4, cudaSuccess, cudaErrorInvalidValue);
+        check(r.err.find("cudaHostGetDevicePointer") != std::string::npos &&
+              r.err.find("tok") != std::string::npos && r.err.find("16 bytes") != std::string::npos &&
+              r.err.find("code " + std::to_string((int) cudaErrorInvalidValue)) != std::string::npos,
+              "name the first buffer, size and mapping failure");
+        check(r.err.find("[pinned-memory-exhausted]") == std::string::npos &&
+              r.err.find("mapped staging") == std::string::npos, "mapping failure is not pin exhaustion");
+        check(fake.host_frees == 1, "release the host buffer before returning to a caller that can fall back");
+    }
+    check(fake.host_frees == 1, "the verifier destructor must not release the same buffer again");
+}
+
 // Without the option there is one graph per width and the usual eviction, whatever the context.
 void off_by_default() {
     unsetenv("STRATA_TOPK_SPLIT_AT");
@@ -547,7 +584,7 @@ int main(int argc, char** argv) {
         setenv("STRATA_SELECT_LONG", "1", 1);
         select_long_is_unchanged();
     } else {
-        for (void (*test)() : {both_graphs_fit, only_split_graphs_dropped, prepare_falls_back,
+        for (void (*test)() : {staging_errors, both_graphs_fit, only_split_graphs_dropped, prepare_falls_back,
                                split_graphs_give_way, each_variant_frees_its_own, retries_are_bounded,
                                prelaunched_width_is_protected, pinned_graphs_free_nothing, tree_graphs_stay,
                                failed_eviction_is_reported, records_follow_the_freed_graph, other_errors_are_reported,

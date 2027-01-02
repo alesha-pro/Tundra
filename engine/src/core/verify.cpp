@@ -782,19 +782,43 @@ bool one_token_self_commit() {
 #endif
 }
 
-bool mapped(size_t bytes, void** h, void** d) {
+bool mapped(size_t bytes, void** h, void** d, std::string* err = nullptr, const char* staging = nullptr) {
+    void* host = nullptr;
+    void* device = nullptr;
+    const char* operation = "host_alloc_guarded";
+    cudaError_t status;
 #if defined(STRATA_USE_HIP)
     if (g_coherent) {
-        if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
-                                        (peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess)
-            return false;
-        std::memset(*h, 0, bytes);
-        return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
-    }
+        operation = "hipHostMalloc";
+        status = hipHostMalloc(&host, bytes, hipHostMallocMapped | hipHostMallocCoherent |
+                                             (peer_portable() ? hipHostMallocPortable : 0));
+    } else
 #endif
-    if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;   // portable: safe for any peer GPU / strict Linux IOMMU mapping
-    std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    {
+        status = host_alloc_guarded(&host, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    }
+    const bool allocated = status == cudaSuccess;
+    if (allocated) {
+        std::memset(host, 0, bytes);
+        operation = "cudaHostGetDevicePointer";
+        status = cudaHostGetDevicePointer(&device, host, 0);
+        if (status == cudaSuccess) {
+            *h = host;
+            *d = device;
+            return true;
+        }
+        // A caller may fall back and discard both pointers (e.g. the PCIe skip array).
+        host_free_guarded(host);
+    }
+    if (err) {
+        // The app also treats the legacy words "mapped staging" as pin exhaustion.
+        const bool oom = !allocated && status == cudaErrorMemoryAllocation;
+        *err = oom ? std::string("verify: mapped ") + (staging ? "staging" : "plan") + " allocation failed " +
+                     pin_exhausted_hint() + ". " : "verify: ";
+        *err += std::string(staging ? staging : "plan") + " failed in " + operation + " (" +
+                std::to_string(bytes) + " bytes, code " + std::to_string((int) status) + "): " + cudaGetErrorString(status);
+    }
+    return false;
 }
 
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
@@ -1512,35 +1536,35 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
     // ---- mapped staging
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
-              mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
-              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
-              mapped(2 * kTreeCap * 4, (void**) &h_tree_parent_, (void**) &m_tree_parent_) &&
-              mapped(kTreeCap * 4, (void**) &h_tree_anc_, (void**) &m_tree_anc_) &&
-              mapped(64 * 4, (void**) &h_tree_commit_, (void**) &m_tree_commit_) &&
-              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
-              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
+    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_, &err, "tok") &&
+              mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_, &err, "step") &&
+              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, &err, "pos") &&
+              mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, &err, "commit") &&
+              mapped(2 * kTreeCap * 4, (void**) &h_tree_parent_, (void**) &m_tree_parent_, &err, "tree_parent") &&
+              mapped(kTreeCap * 4, (void**) &h_tree_anc_, (void**) &m_tree_anc_, &err, "tree_anc") &&
+              mapped(64 * 4, (void**) &h_tree_commit_, (void**) &m_tree_commit_, &err, "tree_commit") &&
+              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_, &err, "ple") &&
+              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_, &err, "out") &&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
-                     (void**) &m_nf_) &&
-              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
-              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
-              mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
-              mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
-              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
-              mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+                     (void**) &m_nf_, &err, "nf") &&
+              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_, &err, "x") &&
+              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_, &err, "ids") &&
+              mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_, &err, "w") &&
+              mapped(64, (void**) &h_seq_, (void**) &m_seq_, &err, "seq") &&
+              mapped(64, (void**) &h_flag_, (void**) &m_flag_, &err, "flag") &&
+              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_, &err, "flagA") &&
+              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_, &err, "flagB") &&
+              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_, &err, "plan_err") &&
+              mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_, &err, "mk_stall") &&
+              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_, &err, "ymiss");
 #ifdef STRATA_WITH_LOOP
     if (ok && strata::kernels::loop_adapter().loaded()) {
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
-        ok = mapped(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
+        ok = mapped(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_, &err, "cd_omega");
         if (ok && h_cd_omega_ != nullptr) std::memset(h_cd_omega_, 0, cd_cap * 4);
     }
 #endif
-    if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
+    if (!ok) return false;
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
@@ -1657,10 +1681,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const int64_t ptr_off = (i32 + 1) & ~1ll;
         dst2_off_ = (ptr_off + 4 * cap + (cap + 1) + 1 + 1) & ~1ll;
         plan_i32_ = dst2_off_ + 2 * staging_blobs_;
-        if (!mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
-            err = "verify: mapped plan allocation failed " + strata::core::pin_exhausted_hint();
+        if (!mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_, &err))
             return false;
-        }
         sink_.counts = h_plan_;
         sink_.start = h_plan_ + 4;
         sink_.dst = sink_.start + cap + 1;
