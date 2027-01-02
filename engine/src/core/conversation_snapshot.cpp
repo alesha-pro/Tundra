@@ -1,3 +1,6 @@
+#ifdef STRATA_QSA_EXT
+#include "strata/core/kv_ext_snapshot.hpp"
+#endif
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -124,7 +127,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
-    const int flags = kv_type::snapshot_flags(st.storage == memory::KvFormat::Bf16, st.idx_pooled_f16, st.kv_ring_cells > 0);
+    const int flags = kv_type::snapshot_flags(st.storage == memory::KvFormat::Bf16, st.idx_pooled_f16, st.kv_ring_cells > 0, bool(st.ext));
     l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) | rotated | fp8 | flags, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
@@ -134,6 +137,9 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
+#ifdef STRATA_QSA_EXT
+    if (st.is_kvarn_codec()) l.data=0; // Tiles are serialized with the exact ring.
+#endif
     l.value_data = l.data;
     l.value_scales = l.scales;
     if (st.kv_hybrid) {
@@ -464,6 +470,9 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     bytes = 0;
+#ifdef STRATA_QSA_EXT
+    if (st.ext) bytes=kv_ext_snapshot_bytes(*st.ext,upto);
+#endif
     for (size_t i = 0; i < buffers.size(); ++i) {
         const size_t n = buffers[i]->allocation_peak(sizes[i]);
         if (n == SIZE_MAX || !conversation_detail::add(bytes, n)) {
@@ -486,6 +495,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
+#ifdef STRATA_QSA_EXT
+    if (st.ext) {
+        if (!kv_ext_save(*st.ext,upto,image.kv_ext,error)) return false;
+    } else image.kv_ext.clear();
+#endif
     if (st.kv_ring_cells > 0 && upto > st.kv_ring_cells) unchanged_tokens = 0;
     if (unchanged_tokens < 0 || unchanged_tokens > upto || unchanged_tokens > image.cells) {
         error = "conversation snapshot: invalid unchanged prefix";
@@ -667,6 +681,9 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
+#ifdef STRATA_QSA_EXT
+    if (st.ext && !kv_ext_restore(*st.ext,upto,image.kv_ext,error,true)) return false;
+#endif
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     if (image.format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
@@ -769,6 +786,12 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
+#ifdef STRATA_QSA_EXT
+    if (from.ext && to.ext) {
+        std::vector<uint8_t> payload;
+        if (!kv_ext_save(*from.ext,upto,payload,error) || !kv_ext_restore(*to.ext,upto,payload,error)) return false;
+    }
+#endif
     // The same bytes conversation_kv_save + conversation_kv_restore move, without the host image: each part
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
@@ -831,6 +854,9 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+#ifdef STRATA_QSA_EXT
+    if (st.ext && !kv_ext_restore(*st.ext,upto,image.kv_ext,error)) return false;
+#endif
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     if (st.shared_kv) {
@@ -905,6 +931,13 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
+#ifdef STRATA_QSA_EXT
+    if (st.ext) {
+        if (captured==upto) return conversation_kv_restore(image,st,g,upto,index,error);
+        error="extended KV prefix requires a matching frontier snapshot";
+        return false;
+    }
+#endif
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
     if (slot == nullptr) conversation_park_join();
     if (upto < 0 || upto > captured) {
@@ -1252,6 +1285,10 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
                             int64_t upto, bool index, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (st.ext) {
+        error="legacy session files cannot represent an extended KV snapshot";
+        return false;
+    }
     SessionKvSource s;
     s.format = l.format; s.cells = l.cells; s.heads = g.n_head_kv; s.head_dim = g.head_dim;
     s.page_size = l.page_size; s.pooled_rows = l.pooled_rows; s.idx_dim = g.idx_key_dim;
@@ -1274,6 +1311,17 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
+#ifdef STRATA_QSA_EXT
+    if (st.ext) {
+        std::vector<uint8_t> payload;
+        if (!kv_ext_save(*st.ext,upto,payload,error)) return false;
+        if (payload!=image.kv_ext) {
+            error="conversation snapshot: extended KV bytes differ";
+            return false;
+        }
+        for (auto byte:payload) { hash^=byte; hash*=1099511628211ull; }
+    }
+#endif
     auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
         for (size_t offset = 0; offset < bytes;) {
             const size_t n = std::min(buffer.size(), bytes - offset);

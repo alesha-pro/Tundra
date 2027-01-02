@@ -209,7 +209,10 @@ bool layer_shared_early();
 /// `max_cells` is the sequence capacity the arena was sized for, and it fixes the rope table's length: a table
 /// shorter than the sequence would have `rope_neox_apply` read past it, which is a wrong rotation rather than a
 /// fault.
+struct QsaExtState;
 struct QsaState {
+    std::shared_ptr<QsaExtState> ext;
+    bool is_kvarn_codec() const;
     memory::KvFormat storage=memory::KvFormat::Fp16;
     uint16_t* k_pool = nullptr;      ///< [page][kv_head][page_size][head_dim] fp16 (null in INT8 mode)
     uint16_t* v_pool = nullptr;

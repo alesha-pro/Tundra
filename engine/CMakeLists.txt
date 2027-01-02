@@ -1078,6 +1078,7 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
+include(cmake/strata_kv_ext.cmake)
 if(TARGET strata_kernels)
   strata_configure_moe_provider()
 endif()

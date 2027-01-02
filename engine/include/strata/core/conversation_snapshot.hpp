@@ -15,6 +15,8 @@ size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int6
 // A nonzero unchanged_tokens is valid only for storage retained from an image
 // actually restored into this session, bounded by every subsequent rewrite.
 // Equal token IDs alone do not establish that its K/V bytes are unchanged.
+// Extended snapshots include the versioned tile and exact-ring payload.
+// Only a committed frontier can be captured or restored.
 bool conversation_kv_save(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error,
                           int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr);
