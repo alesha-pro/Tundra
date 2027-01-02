@@ -35,6 +35,15 @@ void dequant_q4k(const uint8_t* src,size_t blocks,uint16_t* dst){
     }
 }
 }
+bool has_explicit_dense_frost_codebooks(const strata::GgufFile& file) noexcept {
+    return file.get("tundra.frost.codebook3") != nullptr &&
+           file.get("tundra.frost.codebook4") != nullptr;
+}
+void require_dense_frost_codebooks(const strata::GgufFile& file, const string& tensor_name) {
+    expect(file.frost_books() != nullptr && has_explicit_dense_frost_codebooks(file),
+           "FROST dense weights require tundra.frost.version=1 with explicit tundra.frost.codebook3 and tundra.frost.codebook4 metadata: " +
+               tensor_name);
+}
 void Weights::load_gguf(const filesystem::path& path,bool draft){
     auto file=make_shared<strata::GgufFile>(path.string());
     maps.emplace_back(file,static_cast<const uint8_t*>(nullptr));
@@ -90,7 +99,7 @@ void Weights::load_gguf(const filesystem::path& path,bool draft){
         const auto& t=find(name+".weight",{uint64_t(k),uint64_t(n)});
         if(allow_frost&&tundra::frost::known(t.type)){
             expect(!permute&&!embed,"FROST tensor must be dense FFN without RoPE permutation: "+name);
-            expect(frost_books_.has_value(),"FROST weights require tundra.frost.version=1 metadata: "+name);
+            require_dense_frost_codebooks(*file,name);
             expect(tundra::frost::dense_shape(t.type,n,k),"invalid FROST dense shape: "+name);
             has_frost_ffn_=true;
             linear[key]={n,k,file->tensor_data(t),nullptr,nullptr,int(t.type),tundra::frost::tile_bytes(t.type),false};

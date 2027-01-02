@@ -7,7 +7,12 @@
 #include <vector>
 #include <filesystem>
 #include <string>
+namespace strata { class GgufFile; }
 namespace glimmer {
+// Glimmer dense FROST requires explicit codebook3 and codebook4 GGUF arrays
+// (do not silently fall back to FREE defaults on ZERO-quantized dense weights).
+bool has_explicit_dense_frost_codebooks(const strata::GgufFile& file) noexcept;
+void require_dense_frost_codebooks(const strata::GgufFile& file, const std::string& tensor_name);
 struct Tensor {
     const uint8_t* data;
     size_t bytes;

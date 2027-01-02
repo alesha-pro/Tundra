@@ -246,6 +246,35 @@ inline const char* embed_qtype_name(int qtype) noexcept {
     return "unknown";
 }
 
+inline double estimate_wide_extra_bytes(
+    int batch, int capacity, bool has_draft, bool fast_prefill,
+    bool gguf_tiles, bool wide_rank, bool wide_need_up) noexcept {
+    if (!fast_prefill || !gguf_tiles) return 0.0;
+    constexpr double kH = 6656.0;
+    constexpr double kI = 19968.0;
+    constexpr double kMiB = 1048576.0;
+    // Fixed FastPrefill mbarrier workspace (150 MiB) + extra compute scratch (32 MiB).
+    double extra = (150.0 + 32.0) * kMiB;
+    if (!wide_rank) return extra;
+    // Match Rank::Rank() exact wide activation allocations for the candidate batch and capacity:
+    //   act_rows = max(batch, min(2048, capacity))
+    //   res_rows = has_draft ? max(act_rows, 5 * max(16, min(batch, 512))) : act_rows
+    //   up_rows  = wide_need_up ? act_rows : batch
+    const int act_rows = std::max(batch, std::min(2048, capacity));
+    const int res_rows = has_draft
+        ? std::max(act_rows, 5 * std::max(16, std::min(batch, 512)))
+        : act_rows;
+    const int up_rows = wide_need_up ? act_rows : batch;
+    const int extra_act_rows = std::max(0, act_rows - batch);
+    const int extra_up_rows = std::max(0, up_rows - batch);
+    const int extra_res_rows = std::max(0, res_rows - act_rows);
+    const double base_act_cols = 7.0 * kH + 2.0 * kI + 2.0 * 4096.0 + 2.0 * 256.0;
+    extra += static_cast<double>(extra_act_rows) * base_act_cols * 2.0;
+    extra += static_cast<double>(extra_up_rows) * kI * 2.0;
+    extra += static_cast<double>(extra_res_rows) * kH * 2.0;
+    return extra;
+}
+
 inline double estimate_compute_scratch_bytes(int batch, int devices, bool has_draft) noexcept {
     constexpr double kH = 6656.0;
     constexpr double kI = 19968.0;
@@ -306,6 +335,9 @@ struct FitMemoryInput {
     KvChoice requested_kv = KvChoice::Auto;
     bool two_stages = false;
     int stage_cut = kGlimmerDefaultStageCut;
+    bool fast_prefill = false;
+    bool wide_rank = false;     // true when Rank::Rank allocates wide act_rows (non-spmd, non-multi-slot, <=3 GPUs)
+    bool wide_need_up = false;  // true when up_rows == act_rows (LoRA, cvec, devices>1, or FROST)
 };
 
 struct FitMemoryPlan {
@@ -342,7 +374,9 @@ inline std::array<double, 4> estimate_rank_memory_mib(
     const double rank_lkv = static_cast<double>(kv_local_rank_bytes(choice, in.gguf_tiles, attn_tp))
                             * (static_cast<double>(max_l) / static_cast<double>(kGlimmerLocalLayers));
     const double rank_kv = rank_gkv + rank_lkv;
-    const double scratch = estimate_compute_scratch_bytes(batch, devices, in.has_draft);
+    const double scratch = estimate_compute_scratch_bytes(batch, devices, in.has_draft) +
+                           estimate_wide_extra_bytes(batch, cap, in.has_draft, in.fast_prefill,
+                                                     in.gguf_tiles, in.wide_rank, in.wide_need_up);
     const double total_mib = (rank_w + rank_kv + scratch) / kMiB +
                              (in.has_draft ? 755.0 : 685.0);
     return {total_mib, rank_kv / kMiB, rank_gkv / kMiB, rank_lkv / kMiB};
@@ -421,7 +455,9 @@ inline FitMemoryPlan plan_gguf_memory_multi(const std::vector<FitMemoryInput>& t
                 double worst_scratch = 0.0;
                 for (const auto& topo : topologies) {
                     const double s_mib =
-                        estimate_compute_scratch_bytes(batch, topo.devices, topo.has_draft) / 1048576.0;
+                        (estimate_compute_scratch_bytes(batch, topo.devices, topo.has_draft) +
+                         estimate_wide_extra_bytes(batch, cap, topo.has_draft, topo.fast_prefill,
+                                                   topo.gguf_tiles, topo.wide_rank, topo.wide_need_up)) / 1048576.0;
                     if (s_mib > worst_scratch) worst_scratch = s_mib;
                 }
                 plan.compute_scratch_mib = worst_scratch;
@@ -465,31 +501,69 @@ inline FitMemoryPlan plan_gguf_memory(const FitMemoryInput& in) {
     return plan_gguf_memory_multi({in});
 }
 
-// Choose 2 (TP2) or 4 (TP2xPP2) devices for `--mgpu auto`.
-// Prefer TP2 whenever it fits the requested VRAM budget without stepping down
-// (avoiding PP2 stage bubbles on single-stream decode); escalate to TP2xPP2
-// only when TP2 cannot fit or when 4 GPUs were explicitly requested.
+struct AutoMgpuChoice {
+    int devices = 0;
+    FitMemoryPlan plan{};
+};
+
+// Choose 2 (TP2) or 4 (TP2xPP2) devices for `--mgpu auto` and return the selected
+// FitMemoryPlan together with the device count (preserving batch/capacity/KV choices).
+// Evaluates `make_pp2_in()` lazily ONLY when 4 GPUs are needed (explicit_four or TP2 does not fit).
+// Returns `plan.ok == false` when neither topology fits the VRAM budget.
+template <class MakePp2Fn>
+inline AutoMgpuChoice choose_auto_mgpu_plan(
+    int available_gpus,
+    bool explicit_four,
+    const FitMemoryInput& tp2_in,
+    MakePp2Fn&& make_pp2_in) {
+    if (available_gpus < 2) {
+        AutoMgpuChoice fail{};
+        fail.devices = available_gpus;
+        fail.plan.ok = false;
+        fail.plan.error = "--mgpu requires at least two GPUs";
+        return fail;
+    }
+    if (available_gpus < 4) {
+        return AutoMgpuChoice{2, plan_gguf_memory(tp2_in)};
+    }
+    if (explicit_four) {
+        const FitMemoryInput pp2_in = make_pp2_in();
+        return AutoMgpuChoice{4, plan_gguf_memory(pp2_in)};
+    }
+    FitMemoryInput tp2_strict = tp2_in;
+    tp2_strict.allow_step_down = false;
+    const auto tp2_strict_plan = plan_gguf_memory(tp2_strict);
+    if (tp2_strict_plan.ok) {
+        return AutoMgpuChoice{2, tp2_strict_plan};
+    }
+    const FitMemoryInput pp2_in = make_pp2_in();
+    FitMemoryInput pp2_strict = pp2_in;
+    pp2_strict.allow_step_down = false;
+    const auto pp2_strict_plan = plan_gguf_memory(pp2_strict);
+    if (pp2_strict_plan.ok) {
+        return AutoMgpuChoice{4, pp2_strict_plan};
+    }
+    if (tp2_in.allow_step_down) {
+        const auto tp2_plan = plan_gguf_memory(tp2_in);
+        const auto pp2_plan = plan_gguf_memory(pp2_in);
+        if (tp2_plan.ok && (!pp2_plan.ok || tp2_plan.capacity >= pp2_plan.capacity)) {
+            return AutoMgpuChoice{2, tp2_plan};
+        }
+        if (pp2_plan.ok) {
+            return AutoMgpuChoice{4, pp2_plan};
+        }
+        return AutoMgpuChoice{0, pp2_plan};
+    }
+    return AutoMgpuChoice{0, pp2_strict_plan};
+}
+
 inline int choose_auto_mgpu_devices(
     int available_gpus,
     bool explicit_four,
     const FitMemoryInput& tp2_in,
-    const FitMemoryInput& tp2pp2_in) noexcept {
-    if (available_gpus < 4) return (available_gpus >= 2) ? 2 : available_gpus;
-    if (explicit_four) return 4;
-    FitMemoryInput tp2_strict = tp2_in;
-    tp2_strict.allow_step_down = false;
-    if (plan_gguf_memory(tp2_strict).ok) return 2;
-    FitMemoryInput pp2_strict = tp2pp2_in;
-    pp2_strict.allow_step_down = false;
-    if (plan_gguf_memory(pp2_strict).ok) return 4;
-    if (tp2_in.allow_step_down) {
-        const auto tp2_plan = plan_gguf_memory(tp2_in);
-        const auto pp2_plan = plan_gguf_memory(tp2pp2_in);
-        if (tp2_plan.ok && (!pp2_plan.ok || tp2_plan.capacity >= pp2_plan.capacity)) {
-            return 2;
-        }
-    }
-    return 4;
+    const FitMemoryInput& tp2pp2_in) {
+    const auto res = choose_auto_mgpu_plan(available_gpus, explicit_four, tp2_in, [&] { return tp2pp2_in; });
+    return res.plan.ok ? res.devices : 0;
 }
 
 } // namespace glimmer

@@ -304,6 +304,94 @@ void test_memory_planner_and_tp4_counterexample() {
         tp2.budget_mib = pp2.budget_mib = 8192.0;
         require(choose_auto_mgpu_devices(4, false, tp2, pp2) == 4,
                 "--mgpu auto on 4x8G escalates to TP2xPP2 when TP2 does not fit");
+
+        // P1-4: Exact counterexample -- 24576 MiB budget, 21621 MiB rank weights, explicit Q8, draft,
+        // cap=262144, forced_batch=0, allow_step_down=false.
+        // TP2 fits ONLY at batch=256 (batch=512 exceeds 96% usable=23592.96 MiB).
+        // choose_auto_mgpu_plan MUST return devices=2 with plan.batch==256 AND MUST NOT probe PP2!
+        {
+            FitMemoryInput tight_tp2{};
+            tight_tp2.budget_mib = 24576.0;
+            tight_tp2.rank_weights_bytes = 21621.0 * kMiB;
+            tight_tp2.devices = tight_tp2.attention_tp = 2;
+            tight_tp2.requested_capacity = 262144;
+            tight_tp2.forced_batch = 0;
+            tight_tp2.has_draft = true;
+            tight_tp2.allow_step_down = false;
+            tight_tp2.gguf_tiles = true;
+            tight_tp2.requested_kv = KvChoice::Q8;
+            int pp2_probe_calls = 0;
+            const auto res = choose_auto_mgpu_plan(4, false, tight_tp2, [&] {
+                ++pp2_probe_calls;
+                return pp2;
+            });
+            require(res.plan.ok && res.devices == 2 && res.plan.batch == 256 &&
+                        res.plan.capacity == 262144 && res.plan.choice == KvChoice::Q8,
+                    "P1-4: auto mgpu preserves selected batch=256 and Q8 without losing FitMemoryPlan");
+            require(pp2_probe_calls == 0,
+                    "P1-4: auto mgpu must not probe second GPU pair when TP2 fits");
+        }
+
+        // P1-4: When NEITHER TP2 nor TP2xPP2 fits, reject cleanly (plan.ok==false, never silently return 4).
+        {
+            FitMemoryInput impossible = tp2;
+            impossible.budget_mib = 2048.0;
+            impossible.allow_step_down = false;
+            FitMemoryInput impossible_pp2 = pp2;
+            impossible_pp2.budget_mib = 2048.0;
+            impossible_pp2.allow_step_down = false;
+            int pp2_probe_calls = 0;
+            const auto res = choose_auto_mgpu_plan(4, false, impossible, [&] {
+                ++pp2_probe_calls;
+                return impossible_pp2;
+            });
+            require(!res.plan.ok && res.devices == 0 && !res.plan.error.empty(),
+                    "P1-4: auto mgpu rejects no-fit cleanly instead of silently returning 4");
+            require(pp2_probe_calls == 1, "P1-4: probes PP2 once after TP2 fails");
+        }
+    }
+
+    // P2-2: Parameterized wide-prefill scratch estimator for batch in {16, 128, 512}, with/without draft and FROST.
+    {
+        constexpr double kH = 6656.0;
+        constexpr double kI = 19968.0;
+        constexpr double kActCols = 7.0 * kH + 2.0 * kI + 2.0 * 4096.0 + 2.0 * 256.0;
+        for (int b : {16, 128, 512}) {
+            for (bool has_draft : {false, true}) {
+                for (bool need_up : {false, true}) {
+                    const int cap = 2048;
+                    const double got = estimate_wide_extra_bytes(
+                        b, cap, has_draft, /*fast_prefill=*/true, /*gguf_tiles=*/true,
+                        /*wide_rank=*/true, /*wide_need_up=*/need_up);
+                    const int act_rows = std::max(b, std::min(2048, cap));
+                    const int res_rows = has_draft ? std::max(act_rows, 5 * std::max(16, std::min(b, 512))) : act_rows;
+                    const int up_rows = need_up ? act_rows : b;
+                    const double expected = (182.0 * kMiB) +
+                        double(act_rows - b) * kActCols * 2.0 +
+                        double(up_rows - b) * kI * 2.0 +
+                        double(res_rows - act_rows) * kH * 2.0;
+                    require(std::fabs(got - expected) < 1e-3,
+                            "P2-2 wide_extra mismatch for b=" + std::to_string(b));
+                }
+            }
+        }
+        // Exact check for batch=128, TP1 FROST (need_up=true), no draft, cap=2048.
+        // Difference vs old fixed-512 base is exactly 384 * 115200 * 2 B = 84.375 MiB!
+        const double w128 = estimate_wide_extra_bytes(128, 2048, false, true, true, true, true);
+        const double w512 = estimate_wide_extra_bytes(512, 2048, false, true, true, true, true);
+        require(std::fabs((w128 - w512) / kMiB - 84.375) < 1e-6,
+                "P2-2: batch=128 vs batch=512 wide_extra gap is exact 84.375 MiB for FROST");
+
+        // Draft extra res_rows uses 5*batch (not fixed 2560): at cap=512, batch=128 -> 640-512=128 rows!
+        const double d128_c512 = estimate_wide_extra_bytes(128, 512, true, true, true, true, false);
+        const double nd128_c512 = estimate_wide_extra_bytes(128, 512, false, true, true, true, false);
+        require(std::fabs((d128_c512 - nd128_c512) - 128.0 * kH * 2.0) < 1e-3,
+                "P2-2: draft extra res_rows at batch=128 cap=512 uses 5*128=640 (128 extra rows)");
+
+        // SPMD mode (wide_rank=false) includes ONLY fixed 182 MiB, zero variable extra rows.
+        const double spmd_extra = estimate_wide_extra_bytes(128, 262144, true, true, true, false, true);
+        require(std::fabs(spmd_extra / kMiB - 182.0) < 1e-6,
+                "P2-2: wide_rank=false has zero variable extra rows");
     }
     auto plan_tp1 = [&](KvChoice ch, double budget_mib, double weights_b,
                         bool has_draft, bool allow_step_down, int req_cap = 262144, int forced_batch = 0) {

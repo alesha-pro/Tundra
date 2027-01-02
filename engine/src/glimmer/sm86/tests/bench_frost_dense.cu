@@ -56,10 +56,24 @@ double bench_us(Fn fn, uint32_t *flush_buf, size_t flush_words, int warmup,
   return static_cast<double>(ms_list[ms_list.size() / 2]) * 1000.0;
 }
 
-void fill_random_bytes(void *dev_ptr, size_t bytes, uint32_t seed) {
+// Fill synthetic FROST tiles with random codes/table-ids and finite positive/negative FP16 scales
+// (avoiding NaN/Inf exponent patterns in random bytes).
+void fill_synthetic_frost_tiles(void *dev_ptr, size_t bytes, int tile_bytes, uint32_t seed) {
   std::mt19937 rng(seed);
-  std::vector<uint32_t> host((bytes + 3) / 4);
-  for (auto &v : host) v = rng();
+  std::vector<uint8_t> host(bytes);
+  for (size_t i = 0; i < bytes; ++i) host[i] = static_cast<uint8_t>(rng() & 0xFFu);
+  const size_t n_tiles = bytes / size_t(tile_bytes);
+  for (size_t t = 0; t < n_tiles; ++t) {
+    uint8_t *tile = host.data() + t * size_t(tile_bytes);
+    auto *scales = reinterpret_cast<uint16_t *>(tile + tile_bytes - 32);
+    for (int r = 0; r < 16; ++r) {
+      // Exponent in [10..18] (finite normal FP16 magnitudes), random sign bit (bank selector).
+      const uint16_t sign = static_cast<uint16_t>((rng() & 1u) << 15);
+      const uint16_t exp = static_cast<uint16_t>((10u + (rng() % 9u)) << 10);
+      const uint16_t mant = static_cast<uint16_t>(rng() & 0x3FFu);
+      scales[r] = static_cast<uint16_t>(sign | exp | mant);
+    }
+  }
   ck(cudaMemcpy(dev_ptr, host.data(), bytes, cudaMemcpyHostToDevice));
 }
 
@@ -103,9 +117,9 @@ int main() {
   ck(cudaMalloc(&d_wg, w_gu_f4));
   ck(cudaMalloc(&d_wu, w_gu_f4));
   ck(cudaMalloc(&d_wd, w_dn_f4));
-  fill_random_bytes(d_wg, w_gu_f4, 11);
-  fill_random_bytes(d_wu, w_gu_f4, 12);
-  fill_random_bytes(d_wd, w_dn_f4, 13);
+  fill_synthetic_frost_tiles(d_wg, w_gu_f4, tundra::frost::tile_bytes(161), 11);
+  fill_synthetic_frost_tiles(d_wu, w_gu_f4, tundra::frost::tile_bytes(161), 12);
+  fill_synthetic_frost_tiles(d_wd, w_dn_f4, tundra::frost::tile_bytes(161), 13);
 
   bf *d_x = nullptr, *d_y_gu0 = nullptr, *d_y_gu1 = nullptr, *d_y_dn = nullptr;
   ck(cudaMalloc(&d_x, size_t(MaxM) * FF * sizeof(bf)));
@@ -121,65 +135,66 @@ int main() {
   DenseCompute dc(tundra::frost::defaults_zero);
   dc.prepare();
 
-  std::puts("\n--- Dense FROST Microbenchmark (cold L2 per iter, RTX 3090 peak = 936.2 GB/s) ---");
-  std::printf("%-28s %4s %9s %9s %7s %8s\n", "Kernel / Shape", "M", "Med(us)", "Eff GB/s", "%Peak", "TFLOP/s");
+  std::puts("\n--- SYNTHETIC Dense FROST Microbenchmark (random tiles, cold L2, RTX 3090 peak = 936.2 GB/s) ---");
+  std::puts("NOTE: Standalone kernel microbench on synthetic tiles; NOT real Rank::project runner A/B timing.");
+  std::printf("%-32s %4s %9s %9s %7s %8s\n", "Kernel / Shape (Act)", "M", "Med(us)", "Eff GB/s", "%Peak", "TFLOP/s");
 
   auto report = [](const char *name, int m, double us, double bytes, double flops) {
     const double gbs = (bytes / 1e9) / (us / 1e6);
     const double pct = 100.0 * gbs / kRtx3090PeakGbs;
     const double tflops = (flops / 1e12) / (us / 1e6);
-    std::printf("%-28s %4d %9.1f %9.1f %6.1f%% %8.2f\n", name, m, us, gbs, pct, tflops);
+    std::printf("%-32s %4d %9.1f %9.1f %6.1f%% %8.2f\n", name, m, us, gbs, pct, tflops);
   };
 
   for (int m : {1, 8, 16, 128, 256}) {
     const int iters = (m <= 16) ? 31 : 15;
-    // 1) FROST3 (160) gate_up fused dual [2 x 19968 x 6656]
+    // 1) FROST3 (160) gate_up fused dual [2 x 19968 x 6656] (A32)
     {
       glimmer::linear::Job j{};
-      j.m = m; j.x = d_x; j.count = 2;
+      j.m = m; j.x = d_x; j.count = 2; j.frost_a64 = false;
       j.w[0] = {{FF, D, 0, 160}, d_wg, nullptr, nullptr};
       j.w[1] = {{FF, D, 0, 160}, d_wu, nullptr, nullptr};
       j.direct[0] = d_y_gu0; j.direct[1] = d_y_gu1;
       const double us = bench_us([&] { dc.run(j, scratch, ws_bytes, st); },
                                  flush_buf, flush_words, 5, iters, st);
-      report("FROST3 gate+up 19968x6656", m, us, 2.0 * double(w_gu_f3),
+      report("FROST3 gate+up 19968x6656 (A32)", m, us, 2.0 * double(w_gu_f3),
              2.0 * 2.0 * double(m) * double(FF) * double(D));
     }
-    // 2) FROST4 (161) gate_up fused dual [2 x 19968 x 6656]
+    // 2) FROST4 (161) gate_up fused dual [2 x 19968 x 6656] (A32)
     {
       glimmer::linear::Job j{};
-      j.m = m; j.x = d_x; j.count = 2;
+      j.m = m; j.x = d_x; j.count = 2; j.frost_a64 = false;
       j.w[0] = {{FF, D, 0, 161}, d_wg, nullptr, nullptr};
       j.w[1] = {{FF, D, 0, 161}, d_wu, nullptr, nullptr};
       j.direct[0] = d_y_gu0; j.direct[1] = d_y_gu1;
       const double us = bench_us([&] { dc.run(j, scratch, ws_bytes, st); },
                                  flush_buf, flush_words, 5, iters, st);
-      report("FROST4 gate+up 19968x6656", m, us, 2.0 * double(w_gu_f4),
+      report("FROST4 gate+up 19968x6656 (A32)", m, us, 2.0 * double(w_gu_f4),
              2.0 * 2.0 * double(m) * double(FF) * double(D));
     }
-    // 3) FROST3 (160) down [6656 x 19968]
+    // 3) FROST3 (160) down [6656 x 19968] (A64, matching runner down projection)
     {
       glimmer::linear::Job j{};
-      j.m = m; j.x = d_x; j.count = 1;
+      j.m = m; j.x = d_x; j.count = 1; j.frost_a64 = true;
       j.w[0] = {{D, FF, 0, 160}, d_wd, nullptr, nullptr};
       j.rounded = d_y_dn;
       const double us = bench_us([&] { dc.run(j, scratch, ws_bytes, st); },
                                  flush_buf, flush_words, 5, iters, st);
-      report("FROST3 down 6656x19968", m, us, double(w_dn_f3),
+      report("FROST3 down 6656x19968 (A64)", m, us, double(w_dn_f3),
              2.0 * double(m) * double(D) * double(FF));
     }
-    // 4) FROST4 (161) down [6656 x 19968]
+    // 4) FROST4 (161) down [6656 x 19968] (A64, matching runner down projection)
     {
       glimmer::linear::Job j{};
-      j.m = m; j.x = d_x; j.count = 1;
+      j.m = m; j.x = d_x; j.count = 1; j.frost_a64 = true;
       j.w[0] = {{D, FF, 0, 161}, d_wd, nullptr, nullptr};
       j.rounded = d_y_dn;
       const double us = bench_us([&] { dc.run(j, scratch, ws_bytes, st); },
                                  flush_buf, flush_words, 5, iters, st);
-      report("FROST4 down 6656x19968", m, us, double(w_dn_f4),
+      report("FROST4 down 6656x19968 (A64)", m, us, double(w_dn_f4),
              2.0 * double(m) * double(D) * double(FF));
     }
-    // 5) Full FFN FROST3.5 (gate+up 160 + SwiGLU + down 161)
+    // 5) Full FFN FROST3.5 (gate+up 160 A32 + SwiGLU + down 161 A64)
     {
       glimmer::linear::Weight wg{{FF, D, 0, 160}, d_wg, nullptr, nullptr};
       glimmer::linear::Weight wu{{FF, D, 0, 160}, d_wu, nullptr, nullptr};
@@ -187,7 +202,7 @@ int main() {
       const double us = bench_us(
           [&] { dc.run_dense_ffn(wg, wu, wd, d_x, m, true, d_y_dn, nullptr, scratch, ws_bytes, st); },
           flush_buf, flush_words, 5, iters, st);
-      report("FROST3.5 full FFN (TP1)", m, us, 2.0 * double(w_gu_f3) + double(w_dn_f4),
+      report("FROST3.5 full FFN TP1 (A32+A64)", m, us, 2.0 * double(w_gu_f3) + double(w_dn_f4),
              3.0 * 2.0 * double(m) * double(D) * double(FF));
     }
     // 6) TP2 shard FROST3.5 (FF/2 = 9984)
@@ -201,14 +216,14 @@ int main() {
       const double bytes_tp2 =
           2.0 * double(tundra::frost::dense_bytes(160, FF / 2, D)) +
           double(tundra::frost::dense_bytes(161, D, FF / 2));
-      report("FROST3.5 full FFN (TP2)", m, us, bytes_tp2,
+      report("FROST3.5 full FFN TP2 (A32+A64)", m, us, bytes_tp2,
              3.0 * 2.0 * double(m) * double(D) * double(FF / 2));
     }
   }
 
-  // Baseline comparison: Glimmer GGUF Q4_K (12) and IQ3_XXS (18) on the same shapes.
-  std::puts("\n--- Baseline glimmer::gguf::Compute (Q4_K=12, IQ3_XXS=18) ---");
-  std::printf("%-28s %4s %9s %9s %7s %8s\n", "Kernel / Shape", "M", "Med(us)", "Eff GB/s", "%Peak", "TFLOP/s");
+  // Baseline comparison: SYNTHETIC zeroed Glimmer GGUF Q4_K (12) and IQ3_XXS (18) on the same shapes.
+  std::puts("\n--- SYNTHETIC Baseline glimmer::gguf::Compute (ZEROED tiles, Q4_K=12, IQ3_XXS=18; no SwiGLU) ---");
+  std::printf("%-32s %4s %9s %9s %7s %8s\n", "Kernel / Shape (Zeroed)", "M", "Med(us)", "Eff GB/s", "%Peak", "TFLOP/s");
   glimmer::gguf::Compute gguf_exec(st);
   float *d_norm = nullptr;
   ck(cudaMalloc(&d_norm, size_t(FF) * sizeof(float)));
