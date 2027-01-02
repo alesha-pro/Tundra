@@ -6,6 +6,7 @@
 #include <chrono>
 #include <thread>
 #include "nc_cpu_mxfp4.hpp"
+#include "../nc_cpu_pool_test.hpp"
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
 #include "../nc_tekken.hpp"
@@ -1476,6 +1477,9 @@ int main(int argc,char** argv) {
         return test_split_pipe(argv[2]) ? 0 : 1;
     bool ok = true;
     ok &= test_live_cache();
+    ok &= test_cpu_pool_late_threads(false, false);
+    ok &= test_cpu_pool_late_threads(true, false);
+    ok &= test_cpu_pool_late_threads(true, true);
     ok &= test_cvec_project();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();

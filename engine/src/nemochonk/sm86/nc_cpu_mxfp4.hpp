@@ -96,6 +96,7 @@ public:
 private:
     void worker_loop(int tid);
     void async_loop();
+    bool run_async();
     void run_single_range(int tid);
 
     int num_threads_ = 1;
@@ -107,7 +108,7 @@ private:
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
-    std::atomic<int> done_count_{0};
+    std::atomic<int> inside_{1};   // twice the threads at work, plus 1 while the job is closed
 
     const CpuExpertGroup* cur_groups_ = nullptr;
     int cur_n_groups_ = 0;
@@ -127,6 +128,7 @@ private:
     std::vector<int> grp_inter_off_; // starting slot in inter_buf_ per group
     std::vector<float> inter_buf_;   // [total_group_toks * inter_dim]
     std::vector<float> tls_out_;     // [num_threads * n_tokens * latent_dim]
+    std::vector<uint8_t> tls_used_;  // the threads that wrote to it in this job
     std::atomic<int> phase_{0};
     alignas(64) std::atomic<int> next_work_{0};
 
@@ -134,6 +136,7 @@ private:
     std::thread async_thread_;
     alignas(64) std::atomic<uint64_t> async_epoch_{0};
     std::atomic<bool> async_done_{true};
+    std::atomic<bool> async_free_{false};   // nobody has started the job yet
     const CpuExpertGroup* async_groups_ = nullptr;
     int async_n_groups_ = 0;
     const float* async_latent_all_ = nullptr;

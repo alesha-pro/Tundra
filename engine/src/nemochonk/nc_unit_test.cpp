@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_unit_test.cpp - Mathematical unit tests for all NemoChonk primitives (CPU + CUDA).
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_cpu_pool_test.hpp"
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
@@ -3206,6 +3207,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();
+    ok &= test_cpu_pool_late_threads();
     ok &= test_f32_to_bf16_cpu();
     ok &= test_mxfp4_cpu_gpu_parity();
     ok &= test_grouped_gpu_vs_cpu_mxfp4();

@@ -100,6 +100,7 @@ public:
 private:
     void worker_loop(int tid);
     void async_loop();
+    bool run_async();
     void run_single_range(int tid);
 
     int num_threads_ = 1;
@@ -107,7 +108,7 @@ private:
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
-    std::atomic<int> done_count_{0};
+    std::atomic<int> inside_{1};   // twice the threads at work, plus 1 while the job is closed
     std::atomic<int> sleeping_workers_{0};
     std::mutex worker_mu_;
     std::condition_variable worker_cv_;
@@ -131,6 +132,7 @@ private:
     std::vector<int> grp_inter_off_;
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
+    std::vector<uint8_t> tls_used_;  // the threads that wrote to it in this job
     std::atomic<int> phase_{0};
     std::atomic<int> next_work_{0};
 
@@ -138,6 +140,7 @@ private:
     std::thread async_thread_;
     std::atomic<uint64_t> async_epoch_{0};
     std::atomic<bool> async_done_{true};
+    std::atomic<bool> async_free_{false};   // nobody has started the job yet
     std::atomic<int> async_sleeping_{0};
     std::mutex async_mu_;
     std::condition_variable async_cv_;
