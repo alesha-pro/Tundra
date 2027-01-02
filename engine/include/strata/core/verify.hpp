@@ -385,9 +385,7 @@ public:
         }
         control_count_ = n;
     }
-    bool indirect_ready() const {
-        return indirect_ && ar_on() && !next_ && !lb_ && !staging_deferred_ && !layer_ar_.active;
-    }
+    bool indirect_ready() const;
     int n_slots() const { return (int) slots_.size(); }
     /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the greedy pick after it.
     bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,

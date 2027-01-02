@@ -11317,7 +11317,9 @@ int main(int argc, char** argv) {
             const auto& formats = strata::kernels::cpu::expert_layout().fmt;
             const bool all_frost = formats.size() >= size_t(g.n_layers) &&
                 std::all_of(formats.begin(), formats.begin() + g.n_layers, [](const auto& f) {
-                    return tundra::frost::pair(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                    if (!tundra::frost::pair(f.gu_type, f.d_type, f.n_embd, f.n_ff)) return false;
+                    const auto layout = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                    return layout.bytes == f.bytes && layout.up_off == f.up_off && layout.down_off == f.down_off;
                 });
             if (all_frost && use_shared_k && o.serve && fit >= 2 && fit <= 32 && !multi_gpu && stages.empty() &&
                 !o.vram_elastic && o.peer_device < 0 && !g_q4_add_cvec_loaded && !strata::kernels::cvec().loaded() &&
@@ -11546,6 +11548,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
             release_bslot_tail(0);
+#ifdef STRATA_RTX30_CUDA
+            batch_pool.reset();
+#endif
             if (batch_direct_slot) bslot_bufs.clear();
             bslot_ss.clear();
             if (slot_kv_elastic || slot_gdn_elastic) {
@@ -37545,7 +37550,8 @@ int main(int argc, char** argv) {
                 // its generated suffix with the same verifier as live rows.
                 if (!replay_slot && replay_at == 1 && admit_slot >= 0 && batch_pool && ver.indirect_ready() &&
                     !bs[admit_slot].cached && !bs[admit_slot].partial && !bs[admit_slot].active &&
-                    !gm_on && !batch_direct_slot && !clone_admission && !sfx_on && !gated_proposal &&
+                    !gm_on && !req_mask && !o.lookup_chain && !batch_direct_slot && !clone_admission &&
+                    !sfx_on && !gated_proposal &&
                     !srv_round_tree && !fol && T == 1) {
                     if (!ver.wait_commit(err) || !direct_slot_copy(true, admit_slot, consumed, err) ||
                         !ver.set_slot_logit_bias(admit_slot, req_bias, err)) {

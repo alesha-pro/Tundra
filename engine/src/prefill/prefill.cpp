@@ -12406,9 +12406,11 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
 #ifdef STRATA_RTX30_CUDA
         core::BatchPool* pool = nullptr;
         int writers = 0;
-        if (step_error && !frost->exact && sb.slices.size() > 1 && sb.slices.size() <= 33 &&
-            sb.slices.size() - 1 <= size_t(m.sel_batch) && T_tot <= 512) {
-            const int count = int(sb.slices.size()) - 1;
+        const int count = sb.slices.size() <= sk::kBatchStepMaxRows + 1 ? int(sb.slices.size()) - 1 : 0;
+        const int bucket = sk::batch_bucket_for_rows(count);
+        // Attention also zeroes the padded output rows. Smaller arenas use the per-slice path.
+        if (step_error && !frost->exact && bucket && bucket <= m.T && bucket <= m.attn_batch &&
+            count <= m.sel_batch && T_tot <= 512) {
             int slots[32];
             int64_t positions[32];
             for (int i = 0; i < count; ++i) {
@@ -12432,7 +12434,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                          reader->qsa_states[0].host.present())) pool = nullptr;
             if (pool) {
                 writers = count;
-                if (!pool->begin(slots, positions, writers, sk::batch_bucket_for_rows(writers), s, true, err) ||
+                if (!pool->begin(slots, positions, writers, bucket, s, true, err) ||
                     !pool->upload(cs, err)) return false;
                 // Eager attention only touches the dense prefix of writer rows.
                 // The reader owns the remaining rows in the shared projection.

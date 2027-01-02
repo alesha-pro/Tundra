@@ -2909,8 +2909,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 : strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_DF_PLE", true);
 #endif  // STRATA_RTX30_CUDA
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            const bool ple_post = (recording_indirect_ && batched) || ((ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
-                                  (ple_post_env || tree_rec_));
+            const bool ple_post = (recording_indirect_ && (ple_batch_kv || batched)) ||
+                                  ((ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
+                                   (ple_post_env || tree_rec_));
 #else
             const bool ple_r97 = (strata::core::r9700_q4_active() &&
                                   strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_PLE_POST", true)) ||
@@ -2920,6 +2921,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             if (tree_rec_ && !ple_post) {
                 err = "verify: tree PLE requires BF16 or native key and BF16 value projections";
+                return false;
+            }
+            if (recording_indirect_ && !ple_post) {
+                err = "verify: indirect PLE requires batched postops";
                 return false;
             }
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
@@ -10887,6 +10892,19 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     { err = "verify batch: the penalty-history copy failed"; return -1; }
     hist = slot_hist_d_ + (size_t) t * (size_t) hlen;
     return 1;
+}
+
+bool Verifier::indirect_ready() const {
+    if (!indirect_ || !ar_on() || tmask_ || tree_rec_ || next_ || lb_ || staging_deferred_ || layer_ar_.active)
+        return false;
+    // Adapters can change after the pool was allocated. Recheck before choosing a graph.
+#ifdef TUNDRA_WITH_LORA
+    if (tundra::gpu_plugins::global_lora_bank().active()) return false;
+#endif
+#ifdef STRATA_WITH_LOOP
+    if (kernels::loop_adapter().loaded()) return false;
+#endif
+    return true;
 }
 
 #ifdef STRATA_RTX30_CUDA

@@ -1,4 +1,5 @@
 #include <string>
+#include <stdexcept>
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #include "strata/core/emulate.hpp"
 #include "strata/execution/runtime_policy.hpp"
@@ -11989,9 +11990,11 @@ void qsa_scores_indirect(const BatchStepDesc* step, int rows, int layer, const f
                          const float* query, const int32_t* steps, int64_t max_blocks,
                          const QsaShapes& s, float* out, void* stream) {
     const int shift = memory::PagedKvLayout::for_cells(s.page_size).shift();
-    const unsigned bx = unsigned(std::min<int64_t>(256, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
+    const unsigned bx = unsigned(std::min<int64_t>(256, std::max<int64_t>(1, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS)));
     scores_runs<<<dim3(bx, rows), SCORE_WARPS * 32, 0, static_cast<cudaStream_t>(stream)>>>(
         step, layer, shift, pooled, query, steps, max_blocks, out);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(std::string("qsa_scores_indirect: ") + cudaGetErrorString(error));
 }
 #endif
 

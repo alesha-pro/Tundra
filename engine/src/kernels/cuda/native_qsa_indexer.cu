@@ -32,6 +32,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -963,6 +964,8 @@ void qsa_indexer_indirect(const BatchStepDesc* step, int runs, int layer, const 
     else
         append_runs<false><<<runs, THREADS, 0, st>>>(step, layer, raw, pos, stride, gamma, epsilon,
             pooled, journal, max_cells, scale, k, mrope_table(), rt, shift, replay);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(std::string("qsa_indexer_indirect: ") + cudaGetErrorString(error));
 }
 #endif
 
