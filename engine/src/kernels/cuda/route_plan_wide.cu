@@ -99,7 +99,7 @@ __device__ __forceinline__ int32_t rpw_topk_256x8_warp(const float* __restrict__
 #pragma unroll
     for (int i = 0; i < kWideV; ++i) {
         const float v = logits[lane + i * 32];
-        values[i] = __isnanf(v) ? -FLT_MAX : (FAST_MATH ? rpw_fast_ftz(v) : v);
+        values[i] = !isfinite(v) ? -FLT_MAX : (FAST_MATH ? rpw_fast_ftz(v) : v);
     }
     float sel_logit = -FLT_MAX;
     float top0_logit = -FLT_MAX;
@@ -363,6 +363,8 @@ route_plan_wide_kernel(const float* __restrict__ logits,
                     (cache.blob_bytes & 15ull) != 0ull ||
                     cache.cache_bytes < cache.blob_bytes ||
                     (base_addr & 15ull) != 0ull ||
+                    (cache.slot_off != nullptr &&
+                     (reinterpret_cast<uintptr_t>(cache.slot_off) & 7u) != 0u) ||
                     base_addr > (UINT64_MAX - cache.cache_bytes)) {
                     e = kRouteErrBounds;
                 }
