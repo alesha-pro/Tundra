@@ -515,7 +515,7 @@ class FamilyTests(unittest.TestCase):
     def test_the_support_table_names_what_each_engine_takes(self):
         table = mf.FAMILY_SUPPORT
         self.assertEqual({name: rules.tp for name, rules in table.items() if rules.tp != (1,)},
-                         {"hy41": (1, 2, 4), "glimmer": (1, 2, 3, 4), "dsv41": (1, 2, 4)})
+                         {"hy41": (1, 2, 4), "glimmer": (1, 2, 3, 4), "dsv41": (1, 2, 4), "nano": (1, 4)})
         self.assertEqual({name: rules.ep for name, rules in table.items() if rules.ep != (1,)},
                          {"hy41": (1, 2, 4)})                                     # expert parallel: Hy4.1
         self.assertTrue(all(rules.context and rules.context[0].startswith("--") for rules in table.values()))   # every engine has a context flag

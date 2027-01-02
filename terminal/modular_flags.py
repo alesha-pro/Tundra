@@ -401,8 +401,8 @@ FAMILY_SUPPORT = {
         multi_gpu="it is a dense model; two cards are a layer split set in the profile (--gpus 2)",
         notes={"offload": "a dense model has no experts to move"}),
     "nano": FamilySupport(
-        "Nano", cvec=1, lora=MANY, offload=("vram", "ram"), specdec=("auto", "mtp", "off"), context=("--ctx",),
-        multi_gpu="it serves on one or two cards set in the profile (--gpus 2)",
+        "Nano", tp=(1, 4), cvec=1, lora=MANY, offload=("vram", "ram"), specdec=("auto", "mtp", "off"), context=("--ctx",),
+        multi_gpu="it serves on one card, on two set in the profile (--gpus 2) or on four (--tp 4)",
         notes={"offload": "the experts the card cannot hold stay in RAM; there is no NVMe tier"}),
     "inkling": FamilySupport(
         "Inkling", offload=OFFLOAD_TIERS, specdec=("auto", "dspark", "off"), cvec=1, context=("--max-context", "--ctx"),

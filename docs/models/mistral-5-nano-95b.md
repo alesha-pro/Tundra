@@ -75,7 +75,7 @@ How to read it:
 | --- | --- | --- |
 | 1 × 24 GB | MXFP4, `prepare.py nano` | The README profile. Needs about 28 GiB of free RAM |
 | 2 × 24 GB | MXFP4, `"--gpus", "2"` in the profile's `args` | More experts in VRAM |
-| 4 × 24 GB | MXFP4, `"--placement", "tp4"` in the profile's `args` | All four cards compute every layer. Measured on Linux |
+| 4 × 24 GB | MXFP4, `--tp 4` on the start command | All four cards compute every layer. Measured on Linux |
 | GGUF tools | Unsloth UD-Q4_K_XL, `prepare.py nano-gguf` | External MTP and vision files, no steering |
 
 | Flag | What it does |
