@@ -10,12 +10,24 @@
 #include <vector>
 
 namespace glimmer::spmd {
+inline constexpr int kTotalLayers = 52;
+inline constexpr int kDefaultStageCut = 26;
+inline constexpr int kTapLayers[5] = {1, 13, 25, 37, 49};
+
 struct Partition {
     int stage, lane, begin, end;
-    static constexpr Partition for_rank(int ranks, int rank) {
+    static constexpr Partition for_rank(int ranks, int rank, int cut = kDefaultStageCut) {
         if ((ranks != 2 && ranks != 4) || rank < 0 || rank >= ranks)
             throw std::invalid_argument("Glimmer requires a pair per stage");
-        return {rank / 2, rank % 2, (rank / 2) * 26, ranks == 2 ? 52 : (rank / 2 + 1) * 26};
+        if (ranks == 4 && (cut <= 0 || cut >= kTotalLayers))
+            throw std::invalid_argument("Glimmer stage cut must be in (0, 52)");
+        const int st = rank / 2;
+        return {st, rank % 2, st == 0 ? 0 : cut, ranks == 2 ? kTotalLayers : (st == 0 ? cut : kTotalLayers)};
+    }
+    static constexpr int forward_taps(int cut = kDefaultStageCut) noexcept {
+        int n = 0;
+        for (int layer : kTapLayers) if (layer < cut) ++n;
+        return n;
     }
 };
 
@@ -67,11 +79,14 @@ class Group {
     std::unique_ptr<Transport> pair[2], link[2];
     Rendezvous world, stage[2], column[2];
     int count;
+    int cut_;
     void connect(int from, int to);
 public:
     static constexpr int hidden = 6656;
-    Group(const std::vector<int>& ids, int rows, tundra::mgpu::TransportConfig config);
+    Group(const std::vector<int>& ids, int rows, tundra::mgpu::TransportConfig config,
+          int stage_cut = kDefaultStageCut);
     ~Group();
+    int cut() const noexcept { return cut_; }
     void bind(int rank, cudaStream_t stream, float* partial);
     void reduce(int rank, int rows, bool prefill);
     void exchange(int rank, void* send, void* recv, size_t bytes);

@@ -687,10 +687,13 @@ void DenseCompute::run(const linear::Job &j, void *scratch, size_t bytes,
   }
   auto *q_buf = static_cast<Q8Pair *>(scratch);
 
-  // FFN down projection reads SwiGLU activations (K=19968 on TP1 and gathered
-  // TP2/TP3, K=9984 on standard TP2, K=4992 on standard TP4; gate/up use K=6656).
-  const bool use_a64 = (j.count == 1 && !j.swiglu && k != 6656 &&
-                        (k == 19968 || k == 9984 || k == 4992));
+  // Caller specifies A64 explicitly for FFN down (SwiGLU output) vs A32 for
+  // gate/up so TP3 (K=6656 == hidden) and arbitrary dense shapes never collide.
+  const bool use_a64 = j.frost_a64;
+  if (use_a64 && j.swiglu) {
+    throw std::invalid_argument(
+        "FROST dense run: fused SwiGLU job requires A32 input mode");
+  }
   if (use_a64) {
     quantize_bf16_a64(j.x, j.m, k, q_buf, st);
   } else {

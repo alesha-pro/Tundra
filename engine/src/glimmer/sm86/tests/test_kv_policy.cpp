@@ -253,9 +253,57 @@ void test_memory_planner_and_tp4_counterexample() {
         in.devices = in.attention_tp = 2;
         const auto pair = estimate_rank_memory_mib(in, 262144, KvChoice::Q8, 512);
         in.two_stages = true;
-        const auto stage = estimate_rank_memory_mib(in, 262144, KvChoice::Q8, 512);
-        require(std::abs(stage[2]*13 - pair[2]*7) < 1e-6, "stage global KV");
-        require(std::abs(stage[3]*39 - pair[3]*20) < 1e-6, "stage local KV");
+        const auto stage26 = estimate_rank_memory_mib(in, 262144, KvChoice::Q8, 512);
+        require(std::abs(stage26[2]*13 - pair[2]*7) < 1e-6, "stage cut=26 global KV (7/13)");
+        require(std::abs(stage26[3]*39 - pair[3]*20) < 1e-6, "stage cut=26 local KV (20/39)");
+
+        // Cut parameterization: cut=24 and cut=28 have 21 SWA layers in the heavier stage.
+        require(stage_max_kv_layers(24) == std::pair<int, int>{7, 21}, "cut=24 max KV layers");
+        require(stage_max_kv_layers(26) == std::pair<int, int>{7, 20}, "cut=26 max KV layers");
+        require(stage_max_kv_layers(28) == std::pair<int, int>{7, 21}, "cut=28 max KV layers");
+        in.stage_cut = 24;
+        const auto stage24 = estimate_rank_memory_mib(in, 262144, KvChoice::Q8, 512);
+        require(std::abs(stage24[2]*13 - pair[2]*7) < 1e-6, "stage cut=24 global KV (7/13)");
+        require(std::abs(stage24[3]*39 - pair[3]*21) < 1e-6, "stage cut=24 local KV (21/39)");
+        in.stage_cut = 28;
+        const auto stage28 = estimate_rank_memory_mib(in, 262144, KvChoice::Q8, 512);
+        require(std::abs(stage28[2]*13 - pair[2]*7) < 1e-6, "stage cut=28 global KV (7/13)");
+        require(std::abs(stage28[3]*39 - pair[3]*21) < 1e-6, "stage cut=28 local KV (21/39)");
+    }
+    // owned_kv_groups helper covers TP1 (32->2), TP2/TP3 r0/r2 (16->1), legacy TP4 (8->1), TP3 r1 (0->0).
+    require(owned_kv_groups(32) == 2, "owned_kv_groups(32) == 2");
+    require(owned_kv_groups(16) == 1, "owned_kv_groups(16) == 1");
+    require(owned_kv_groups(8) == 1, "owned_kv_groups(8) == 1");
+    require(owned_kv_groups(0) == 0, "owned_kv_groups(0) == 0");
+
+    // --mgpu auto selection: prefer TP2 whenever TP2 fits (e.g. 4x 24 GiB), escalate to TP2xPP2 when tight or explicit.
+    {
+        FitMemoryInput tp2{}, pp2{};
+        tp2.budget_mib = 24000.0;
+        tp2.rank_weights_bytes = (kTargetTP1 * 0.52 + kDraftTP1);
+        tp2.devices = tp2.attention_tp = 2;
+        tp2.requested_capacity = 262144;
+        tp2.has_draft = true;
+        tp2.allow_step_down = true;
+        tp2.requested_kv = KvChoice::Auto;
+
+        pp2 = tp2;
+        pp2.rank_weights_bytes = (kTargetTP1 * 0.27 + kDraftTP1);
+        pp2.two_stages = true;
+
+        require(choose_auto_mgpu_devices(4, false, tp2, pp2) == 2,
+                "--mgpu auto on 4x24G prefers TP2 when TP2 fits");
+        require(choose_auto_mgpu_devices(4, true, tp2, pp2) == 4,
+                "--mgpu tp2pp2 explicit picks 4 GPUs");
+        require(choose_auto_mgpu_devices(2, false, tp2, pp2) == 2,
+                "--mgpu auto on 2x24G picks 2 GPUs");
+        require(choose_auto_mgpu_devices(3, false, tp2, pp2) == 2,
+                "--mgpu auto on 3x24G picks 2 GPUs");
+
+        // Tight 8 GiB cards: TP2 does not fit, TP2xPP2 fits -> escalate to 4 GPUs.
+        tp2.budget_mib = pp2.budget_mib = 8192.0;
+        require(choose_auto_mgpu_devices(4, false, tp2, pp2) == 4,
+                "--mgpu auto on 4x8G escalates to TP2xPP2 when TP2 does not fit");
     }
     auto plan_tp1 = [&](KvChoice ch, double budget_mib, double weights_b,
                         bool has_draft, bool allow_step_down, int req_cap = 262144, int forced_batch = 0) {

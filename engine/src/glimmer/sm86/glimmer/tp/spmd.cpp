@@ -8,15 +8,16 @@ using strata::tp::check;
 using strata::tp::Restore;
 using namespace tundra::mgpu;
 
-Group::Group(const std::vector<int>& ids, int rows, TransportConfig config)
-    : devices(ids), count(int(ids.size())) {
-    Partition::for_rank(count, 0);
+Group::Group(const std::vector<int>& ids, int rows, TransportConfig config, int stage_cut)
+    : devices(ids), count(int(ids.size())), cut_(stage_cut) {
+    Partition::for_rank(count, 0, cut_);
     if (rows < 16 || rows > 512) throw std::invalid_argument("invalid Glimmer transport capacity");
+    const char* wire_name = (config.wire == WireFormat::FP32_Strict) ? "fp32" : "bf16";
     for (int i = 0; i < count / 2; ++i) {
         pair[i] = std::make_unique<Transport>(2, ids.data()+2*i, rows*hidden, config);
         auto p = pair[i]->links();
-        std::fprintf(stderr, "Glimmer TP2 stage=%d devices=%d,%d peer=%d verified=%d spin=%d decode=%s prefill=%s\n",
-            i, ids[2*i], ids[2*i+1], int(p.peer), p.verified, int(p.spin),
+        std::fprintf(stderr, "Glimmer TP2 stage=%d devices=%d,%d peer=%d verified=%d spin=%d wire=%s cut=%d decode=%s prefill=%s\n",
+            i, ids[2*i], ids[2*i+1], int(p.peer), p.verified, int(p.spin), wire_name, cut_,
             p.spin ? (p.peer ? "Posted" : "MappedHostSpin") : (p.peer ? "UvaD2D" : "PinnedDma"),
             p.peer ? "UvaD2D" : "PinnedDma");
         if (count == 4) {
@@ -83,7 +84,8 @@ void Group::boundary(int rank, int rows, void* res, void* norm, void* taps, bool
         }
         // The drafter is replicated. Both copies append identical taps,
         // while each target stage keeps its own KV and rollback state.
-        for (int j = returning ? 3 : 0; j < (returning ? 5 : 3); ++j) {
+        const int fwd_taps = Partition::forward_taps(cut_);
+        for (int j = returning ? fwd_taps : 0; j < (returning ? 5 : fwd_taps); ++j) {
             auto x = static_cast<char*>(a.taps) + j*stride;
             auto y = static_cast<char*>(b.taps) + j*stride;
             if (returning) bus.transfer(1,y,0,x,bytes,s);

@@ -227,6 +227,8 @@ class Runner:
             cmd.extend(["--gpus", "1"])
         if getattr(args, "mgpu", None):
             cmd.extend(["--mgpu", args.mgpu])
+        if getattr(args, "mgpu_wire", None):
+            cmd.extend(["--mgpu-wire", args.mgpu_wire])
         if gpu_ids_arg:
             cmd.extend(["--gpu-ids", str(gpu_ids_arg)])
         if self.multi_slot:
@@ -844,6 +846,8 @@ def main():
     parser.add_argument("--gpu-embed", action="store_true", help="Keep GGUF token embeddings on each device")
     parser.add_argument("--runner", type=Path, default=default_runner())
     parser.add_argument("--mgpu", choices=("auto", "tp2", "tp2pp2"), help="Use native transport on one or two GPU pairs")
+    parser.add_argument("--mgpu-wire", dest="mgpu_wire", choices=("fp32", "bf16"), default=None,
+                        help="Wire format for --mgpu native transport (default: fp32)")
     parser.add_argument("--tp", type=int, choices=(1, 2, 3, 4), default=None,
                         help="Tensor parallel degree (1, 2, 3, or 4)")
     parser.add_argument("--gpus", type=int, choices=(1, 2, 3, 4), default=None)

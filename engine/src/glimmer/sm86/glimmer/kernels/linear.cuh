@@ -34,6 +34,7 @@ struct Job {
     bf *rounded=nullptr;     // optional BF16 linear output, same shape
     bool swiglu=false;       // count=2, N0=N1, output width N0. BF16 silu(gate)*up
     bool single_silu=false;  // Glimmer target: round only after the product
+    bool frost_a64=false;    // FROST dense activation quant: true = K64 FP32 (down), false = K32 FP16 (gate/up)
     bf *direct[4]{};         // optional separate row-major outputs for QKV or QKVG
     int split=1;             // 1..16. Ordered integer terms unless compact.
     bool compact=false;       // one FP32 term per partition, altered summation order

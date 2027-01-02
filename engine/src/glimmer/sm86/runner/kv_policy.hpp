@@ -259,6 +259,39 @@ inline double estimate_compute_scratch_bytes(int batch, int devices, bool has_dr
     return rows + fixed;
 }
 
+// Actual owned KV head groups for a rank given its local query head count.
+// Muse-Glimmer has 32 Q heads / 2 KV heads (GQA 16:1):
+//   heads == 32 (TP1)              -> 2 KV groups
+//   heads == 16 (TP2, TP3 r0/r2)   -> 1 KV group
+//   heads == 8  (legacy TP4)       -> 1 KV group (1 full KV head per rank)
+//   heads == 0  (gathered TP3 r1)  -> 0 KV groups (gate-only rank)
+constexpr int owned_kv_groups(int local_heads) noexcept {
+    if (local_heads <= 0) return 0;
+    return (local_heads >= 32) ? 2 : 1;
+}
+
+constexpr int kGlimmerTotalLayers = 52;
+constexpr int kGlimmerGlobalLayers = 13;
+constexpr int kGlimmerLocalLayers = 39;
+constexpr int kGlimmerDefaultStageCut = 26;
+
+// Maximum (global, local SWA) layer counts across Stage 0 [0, cut) and Stage 1 [cut, 52).
+inline std::pair<int, int> stage_max_kv_layers(int cut) noexcept {
+    if (cut <= 0 || cut >= kGlimmerTotalLayers) {
+        return {kGlimmerGlobalLayers, kGlimmerLocalLayers};
+    }
+    int g0 = 0, l0 = 0, g1 = 0, l1 = 0;
+    for (int i = 0; i < cut; ++i) {
+        if (i % 4 == 3) ++g0;
+        else ++l0;
+    }
+    for (int i = cut; i < kGlimmerTotalLayers; ++i) {
+        if (i % 4 == 3) ++g1;
+        else ++l1;
+    }
+    return {std::max(g0, g1), std::max(l0, l1)};
+}
+
 struct FitMemoryInput {
     double budget_mib = 0.0;
     double weights_bytes = 0.0;      // Aggregate weights fallback when rank_weights_bytes == 0
@@ -272,6 +305,7 @@ struct FitMemoryInput {
     bool gguf_tiles = true;
     KvChoice requested_kv = KvChoice::Auto;
     bool two_stages = false;
+    int stage_cut = kGlimmerDefaultStageCut;
 };
 
 struct FitMemoryPlan {
@@ -298,12 +332,15 @@ inline std::array<double, 4> estimate_rank_memory_mib(
     const double rank_w = (in.rank_weights_bytes > 0.0)
                               ? in.rank_weights_bytes
                               : (in.weights_bytes / static_cast<double>(devices));
-    // Bound both stages: 0..25 owns 6 global and 20 sliding layers,
-    // 26..51 owns 7 global and 19 sliding layers.
+    // Bound both pipeline stages from the configured cut (e.g. cut=26 -> 7 global / 20 SWA;
+    // cut=24 or 28 -> 7 global / 21 SWA).
+    const auto [max_g, max_l] = in.two_stages
+        ? stage_max_kv_layers(in.stage_cut)
+        : std::pair<int, int>{kGlimmerGlobalLayers, kGlimmerLocalLayers};
     const double rank_gkv = static_cast<double>(kv_global_rank_bytes(choice, cap, in.gguf_tiles, attn_tp))
-                            * (in.two_stages ? 7.0 / 13.0 : 1.0);
+                            * (static_cast<double>(max_g) / static_cast<double>(kGlimmerGlobalLayers));
     const double rank_lkv = static_cast<double>(kv_local_rank_bytes(choice, in.gguf_tiles, attn_tp))
-                            * (in.two_stages ? 20.0 / 39.0 : 1.0);
+                            * (static_cast<double>(max_l) / static_cast<double>(kGlimmerLocalLayers));
     const double rank_kv = rank_gkv + rank_lkv;
     const double scratch = estimate_compute_scratch_bytes(batch, devices, in.has_draft);
     const double total_mib = (rank_w + rank_kv + scratch) / kMiB +
@@ -426,6 +463,33 @@ inline FitMemoryPlan plan_gguf_memory_multi(const std::vector<FitMemoryInput>& t
 
 inline FitMemoryPlan plan_gguf_memory(const FitMemoryInput& in) {
     return plan_gguf_memory_multi({in});
+}
+
+// Choose 2 (TP2) or 4 (TP2xPP2) devices for `--mgpu auto`.
+// Prefer TP2 whenever it fits the requested VRAM budget without stepping down
+// (avoiding PP2 stage bubbles on single-stream decode); escalate to TP2xPP2
+// only when TP2 cannot fit or when 4 GPUs were explicitly requested.
+inline int choose_auto_mgpu_devices(
+    int available_gpus,
+    bool explicit_four,
+    const FitMemoryInput& tp2_in,
+    const FitMemoryInput& tp2pp2_in) noexcept {
+    if (available_gpus < 4) return (available_gpus >= 2) ? 2 : available_gpus;
+    if (explicit_four) return 4;
+    FitMemoryInput tp2_strict = tp2_in;
+    tp2_strict.allow_step_down = false;
+    if (plan_gguf_memory(tp2_strict).ok) return 2;
+    FitMemoryInput pp2_strict = tp2pp2_in;
+    pp2_strict.allow_step_down = false;
+    if (plan_gguf_memory(pp2_strict).ok) return 4;
+    if (tp2_in.allow_step_down) {
+        const auto tp2_plan = plan_gguf_memory(tp2_in);
+        const auto pp2_plan = plan_gguf_memory(tp2pp2_in);
+        if (tp2_plan.ok && (!pp2_plan.ok || tp2_plan.capacity >= pp2_plan.capacity)) {
+            return 2;
+        }
+    }
+    return 4;
 }
 
 } // namespace glimmer

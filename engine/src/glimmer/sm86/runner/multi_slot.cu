@@ -688,8 +688,8 @@ struct MsRank {
         }
         has_frost_ffn = wt.has_frost();
         if (has_frost_ffn) {
-            const auto& active_books = tundra::frost::books(wt.frost_books());
-            mem.frost = std::make_unique<frost::DenseCompute>(active_books);
+            ms_require(wt.frost_books() != nullptr, "FROST FFN weights missing tundra.frost metadata books");
+            mem.frost = std::make_unique<frost::DenseCompute>(*wt.frost_books());
             mem.frost->prepare();
         }
 
@@ -763,7 +763,7 @@ struct MsRank {
         compute_scratch_bytes = mem.bytes - scratch_start;
 
         // Allocate local SWA rings on ranks that hold KV heads (ashard.heads > 0).
-        const int groups = ashard.heads / 16;
+        const int groups = owned_kv_groups(ashard.heads);
         kv_view.groups = groups;
         kv_view.max_slots = max_slots;
         kv_view.max_pages_per_slot = max_pages_per_slot;
@@ -789,7 +789,7 @@ struct MsRank {
         use();
         total_pages = pages;
         kv_view.total_pages = pages;
-        const int groups = ashard.heads / 16;
+        const int groups = owned_kv_groups(ashard.heads);
         if (groups <= 0) return;
         const size_t blks = size_t(pages) * t::kGlobalLayers * t::kBlocksPerPage * size_t(groups);
         if (kv_view.packed_global) {
@@ -802,7 +802,15 @@ struct MsRank {
     }
 
     void run_job(l::Job& j, bool allow_fast) {
-        if (tundra::frost::known(j.w[0].l.ggml)) {
+        bool any_frost = false;
+        bool all_frost = (j.count > 0);
+        for (int wi = 0; wi < j.count; ++wi) {
+            const bool is_f = tundra::frost::known(j.w[wi].l.ggml);
+            any_frost = any_frost || is_f;
+            all_frost = all_frost && is_f;
+        }
+        ms_require(!any_frost || all_frost, "mixed FROST and non-FROST weights in one linear::Job");
+        if (all_frost) {
             if (mem.native) mem.native->forget();
             if (mem.fast) mem.fast->forget();
             ms_require(mem.frost != nullptr, "FROST dense executor not initialized");
@@ -1121,6 +1129,7 @@ struct MsRank {
                 j.x = x;
                 j.count = 1;
                 j.w[0] = L.down;
+                j.frost_a64 = true;
                 j.rounded = (ng == 1) ? branch : shard_buf;
                 run_job(j, true);
 #ifdef TUNDRA_WITH_LORA
@@ -1430,7 +1439,7 @@ int run_multi_slot_stdio(int devices, const std::vector<int>& explicit_gpu_ids,
         int worst_rank = 0;
         for (int i = 0; i < devices; ++i) {
             const auto ashard = tg::attn_shard(i, devices);
-            const int groups = ashard.heads / 16;
+            const int groups = owned_kv_groups(ashard.heads);
             const size_t page_bytes = (groups > 0)
                 ? (size_t(t::kGlobalLayers) * t::kBlocksPerPage * size_t(groups) * blk_bytes)
                 : 0;

@@ -9,6 +9,7 @@
 #include "glimmer/kernels/linear.cuh"
 #include "glimmer/kernels/embed_q4k.cuh"
 #include "glimmer/kernels/filtered_gumbel.cuh"
+#include "glimmer/kernels/dist_filtered_gumbel.cuh"
 #include "glimmer/prefill/linear.hpp"
 #include "glimmer/prefill/transport.hpp"
 #include "glimmer/weights/weights.hpp"
@@ -63,6 +64,16 @@ void ck(cudaError_t rc,int line){
 void require(bool ok,string why){if(!ok)throw std::runtime_error(why);}
 double now(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 int env(const char* key,int fallback){return getenv(key)?std::stoi(getenv(key)):fallback;}
+static bool can_use_gpu_filtered_sampling(int devices,int top_k) noexcept {
+    if(!env("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING",1))return false;
+    if(devices<=1)return true;
+    return top_k>0&&top_k<=glimmer::sampling::kDistTopKMax;
+}
+static int resolve_stage_cut(){
+    const int cut=env("GLIMMER_STAGE_CUT",spmd::kDefaultStageCut);
+    (void)spmd::Partition::for_rank(4,0,cut);
+    return cut;
+}
 
 __global__ void lookup(l::Weight w,const int *ids,B *out,const t::State *from,bool raw=false){
     int r=blockIdx.x,token=ids[(from?from->pos:0)+r];
@@ -470,6 +481,25 @@ __global__ void merge_pair(d::Candidate* local,const d::Candidate* peer,int rows
 __global__ void merge_max(float* local,const float* peer,int rows){
     if(threadIdx.x<rows)local[threadIdx.x]=fmaxf(local[threadIdx.x],peer[threadIdx.x]);
 }
+__global__ void merge_gumbel_pair(const tg::GumbelItem* local,const tg::GumbelItem* peer,
+                                  d::Candidate* hits,int rows){
+    const int r=int(threadIdx.x);
+    if(r>=rows)return;
+    const auto a=local[r],b=peer[r];
+    const auto best=(a.score>b.score||(a.score==b.score&&a.id<b.id))?a:b;
+    hits[r]={static_cast<float>(best.score),best.id};
+}
+__global__ void merge_gumbel_gathered(const tg::GumbelItem* all,int ranks,
+                                      d::Candidate* hits,int rows){
+    const int r=int(threadIdx.x);
+    if(r>=rows)return;
+    tg::GumbelItem best{-INFINITY,INT_MAX,0};
+    for(int p=0;p<ranks;++p){
+        const auto a=all[size_t(p)*size_t(rows)+size_t(r)];
+        if(a.score>best.score||(a.score==best.score&&a.id<best.id))best=a;
+    }
+    hits[r]={static_cast<float>(best.score),best.id};
+}
 __global__ void softcap(float* x,int n){
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<n)x[i]=20.f*tanhf((float(B(x[i]))*0.19611613513818404f)/20.f);
@@ -620,7 +650,9 @@ struct Mesh {
     c::Group all,pairs[2];
     prefill::Group large;
     tg::Group gathered;
-    Mesh(int n,int attention,vector<int> ids,bool gathered_mode=false,bool spmd_mode=false,bool fp32=false):nr(n),na(attention),use_gathered_tp(gathered_mode){
+    Mesh(int n,int attention,vector<int> ids,bool gathered_mode=false,bool spmd_mode=false,
+         bool fp32=false,int stage_cut=spmd::kDefaultStageCut)
+        :nr(n),na(attention),use_gathered_tp(gathered_mode){
         if(ids.empty())for(int i=0;i<n;++i)ids.push_back(i);
         devices=ids;
         if(n==1)return;
@@ -628,7 +660,7 @@ struct Mesh {
             tundra::mgpu::TransportConfig config;
             config.force_p2p_off=env("GLIMMER_TP_HOST",0)!=0;
             if(fp32)config.wire=tundra::mgpu::WireFormat::FP32_Strict;
-            native=std::make_unique<spmd::Group>(ids,512,config);
+            native=std::make_unique<spmd::Group>(ids,512,config,stage_cut);
             return;
         }
         bool peer=!env("GLIMMER_TP_HOST",0)&&c::probe(ids);
@@ -738,6 +770,7 @@ struct Rank: t::Linear {
     tg::Shard1D o_shard{},ffn_shard{},head_shard{};
     B *shard_buf=nullptr;
     tg::GumbelItem *gumbel_best=nullptr;
+    tg::GumbelItem *peer_gumbel_best=nullptr;
     DraftTreeMode draft_tree_mode=kDefaultDraftTreeMode;
     const d::TreePlan *active_head_tree=nullptr;
     GumbelParams *d_gumbel=nullptr;
@@ -745,14 +778,20 @@ struct Rank: t::Linear {
     glimmer::sampling::FilteredParams *d_filtered_gumbel=nullptr;
     glimmer::sampling::FilteredWorkspace filtered_ws{};
     glimmer::sampling::GumbelHit *filtered_partials=nullptr;
+    glimmer::sampling::TopKCand *dist_topk_partials=nullptr;
+    glimmer::sampling::TopKCand *dist_topk_local=nullptr;
+    glimmer::sampling::TopKCand *dist_topk_all=nullptr;
     // Absolute prompt rows, layer-major inside each host page. Global
     // attention already has linear storage on the device. The two local
     // rings wrap independently and decode can overwrite both completely.
     vector<std::unique_ptr<char[]>> history;
     void transfer(int from,int to,bool restore){
         // Blocks of 32 positions for 8-bit attention, else rows of K and V.
-        const int groups=cfg.heads/16,unit=w.split8?32:1,ring=w.split8?t::ring8/32:t::ring;
-        const int bytes=groups*(w.split8?int(sizeof(t::KVBlock)):256),arrays=groups>0?(w.split8?39:78):0;
+        const int groups=owned_kv_groups(cfg.heads),unit=w.split8?32:1,ring=w.split8?t::ring8/32:t::ring;
+        int swa_layers=0;
+        for(int i=cfg.first_layer;i<cfg.end_layer;++i)if(i%4!=3)++swa_layers;
+        const int bytes=groups*(w.split8?int(sizeof(t::KVBlock)):256);
+        const int arrays=groups>0?(w.split8?swa_layers:2*swa_layers):0;
         constexpr int draft_bytes=d::K*sizeof(B);
         while(from<to){
             int page=from/d::W,off=from%d::W;
@@ -885,7 +924,7 @@ struct Rank: t::Linear {
          id(native?i%2:i),n(native?2:mesh.nr),na(native?2:mesh.na),
          use_gathered_tp(mesh.use_gathered_tp),draft_tree_mode(tree_mode){
         if(native){
-            auto p=spmd::Partition::for_rank(mesh.nr,i);
+            auto p=spmd::Partition::for_rank(mesh.nr,i,native->cut());
             cfg.first_layer=p.begin;
             cfg.end_layer=p.end;
         }
@@ -979,8 +1018,8 @@ struct Rank: t::Linear {
         if(fast_prefill)
             mem.fast=std::make_unique<prefill::FastPrefill>(stream);
         if(has_frost_ffn){
-            const auto& active_books=tundra::frost::books(wt.frost_books());
-            mem.frost=std::make_unique<frost::DenseCompute>(active_books);
+            require(wt.frost_books()!=nullptr,"FROST weights missing codebooks");
+            mem.frost=std::make_unique<frost::DenseCompute>(*wt.frost_books());
             mem.frost->prepare();
         }
 #else
@@ -996,7 +1035,8 @@ struct Rank: t::Linear {
                         use_gathered_tp?Slice{head_shard.offset,head_shard.count,0,H}:Slice{id*(V/n),V/n,0,H});
         cfg.final=mem.tensor(wt,"model.language_model.norm.weight");
         if(cfg.end_layer<52)
-            cfg.layers[cfg.end_layer].input=mem.tensor(wt,"model.language_model.layers.26.input_layernorm.weight");
+            cfg.layers[cfg.end_layer].input=mem.tensor(
+                wt,"model.language_model.layers."+std::to_string(cfg.end_layer)+".input_layernorm.weight");
         for(int j=cfg.first_layer;j<cfg.end_layer;++j){
             string root="model.language_model.layers."+std::to_string(j)+".";
             auto proj=[&](string p,int r,int rows,int col,int k){
@@ -1106,8 +1146,9 @@ struct Rank: t::Linear {
         d_gumbel=mem.alloc<GumbelParams>(1);gumbel_partials=mem.alloc<GumbelHit>(16*16);
         CU(cudaMemset(d_gumbel,0,sizeof(GumbelParams)));
         CU(cudaMemset(gumbel_partials,0,sizeof(GumbelHit)*16*16));
+        d_filtered_gumbel=mem.alloc<glimmer::sampling::FilteredParams>(1);
+        CU(cudaMemset(d_filtered_gumbel,0,sizeof(glimmer::sampling::FilteredParams)));
         if(n==1){
-            d_filtered_gumbel=mem.alloc<glimmer::sampling::FilteredParams>(1);
             filtered_partials=mem.alloc<glimmer::sampling::GumbelHit>(
                 glimmer::sampling::kMaxRows*glimmer::sampling::kParts);
             filtered_ws.states=mem.alloc<glimmer::sampling::FilteredRowState>(glimmer::sampling::kMaxRows);
@@ -1115,7 +1156,6 @@ struct Rank: t::Linear {
                 glimmer::sampling::kMaxRows*glimmer::sampling::kRadixBins11);
             filtered_ws.mass_hist=mem.alloc<unsigned long long>(
                 glimmer::sampling::kMaxRows*glimmer::sampling::kRadixBins11);
-            CU(cudaMemset(d_filtered_gumbel,0,sizeof(glimmer::sampling::FilteredParams)));
             CU(cudaMemset(filtered_partials,0,sizeof(glimmer::sampling::GumbelHit)*
                           glimmer::sampling::kMaxRows*glimmer::sampling::kParts));
             CU(cudaMemset(filtered_ws.states,0,sizeof(glimmer::sampling::FilteredRowState)*
@@ -1124,10 +1164,25 @@ struct Rank: t::Linear {
                           glimmer::sampling::kMaxRows*glimmer::sampling::kRadixBins11));
             CU(cudaMemset(filtered_ws.mass_hist,0,sizeof(unsigned long long)*
                           glimmer::sampling::kMaxRows*glimmer::sampling::kRadixBins11));
-        }
-        if(use_gathered_tp){
+        }else{
             gumbel_best=mem.alloc<tg::GumbelItem>(16);
             CU(cudaMemset(gumbel_best,0,sizeof(tg::GumbelItem)*16));
+            if(!use_gathered_tp){
+                const size_t peer_gumbel_elems=size_t(native?1:n)*16;
+                peer_gumbel_best=mem.alloc<tg::GumbelItem>(peer_gumbel_elems);
+                CU(cudaMemset(peer_gumbel_best,0,sizeof(tg::GumbelItem)*peer_gumbel_elems));
+            }
+            const size_t topk_part_elems=size_t(glimmer::sampling::kMaxRows)*
+                size_t(glimmer::sampling::kDistParts)*size_t(glimmer::sampling::kDistTopKMax);
+            const size_t topk_local_elems=size_t(glimmer::sampling::kMaxRows)*
+                size_t(glimmer::sampling::kDistTopKMax);
+            const size_t topk_all_elems=size_t(native?1:n)*topk_local_elems;
+            dist_topk_partials=mem.alloc<glimmer::sampling::TopKCand>(topk_part_elems);
+            dist_topk_local=mem.alloc<glimmer::sampling::TopKCand>(topk_local_elems);
+            dist_topk_all=mem.alloc<glimmer::sampling::TopKCand>(topk_all_elems);
+            CU(cudaMemset(dist_topk_partials,0,sizeof(glimmer::sampling::TopKCand)*topk_part_elems));
+            CU(cudaMemset(dist_topk_local,0,sizeof(glimmer::sampling::TopKCand)*topk_local_elems));
+            CU(cudaMemset(dist_topk_all,0,sizeof(glimmer::sampling::TopKCand)*topk_all_elems));
         }
         prompt=mem.alloc<int>(capacity);halves=mem.alloc<int>(batch*4);
         if(fast_prefill)d_wide_pos=mem.alloc<int>(kMaxWideSubs);
@@ -1233,7 +1288,14 @@ struct Rank: t::Linear {
     void run(l::Job& j,cudaStream_t st,bool draft=false){
 #ifdef GLIMMER_GGUF
         if(j.w[0].l.ggml){
-            if(!draft&&tundra::frost::known(j.w[0].l.ggml)){
+            bool any_frost=false,all_frost=true;
+            for(int wi=0;wi<j.count;++wi){
+                const bool is_f=tundra::frost::known(j.w[wi].l.ggml);
+                any_frost=any_frost||is_f;
+                all_frost=all_frost&&is_f;
+            }
+            if(any_frost){
+                require(!draft&&all_frost,"mixed or unsupported FROST weights in linear::Job");
                 if(mem.native)mem.native->forget();
                 if(mem.fast)mem.fast->forget();
                 require(mem.frost!=nullptr,"FROST dense executor not initialized");
@@ -1282,15 +1344,15 @@ struct Rank: t::Linear {
     bool fused(int m)const{return m==16&&fuse_sum&&wire==c::Wire::BF16;}
     bool sum_norm(t::Op op,int m,t::Workspace& z,const B* post,const B* pre,
                   t::Quant quant,bool final,cudaStream_t st)override{
-        if(op==t::Op::o&&has_frost_ffn){
-            if(mem.native)mem.native->forget();
-#ifdef GLIMMER_GGUF
-            if(mem.fast)mem.fast->forget();
-#endif
-            return false;
-        }
         if((n==1||use_gathered_tp)&&head.l.ggml&&!sim&&!quant.a&&!quant.amax&&
            !cfg.directions&&!cfg.add_directions&&!cfg.residual){
+            if(op==t::Op::o&&has_frost_ffn){
+                if(mem.native)mem.native->forget();
+#ifdef GLIMMER_GGUF
+                if(mem.fast)mem.fast->forget();
+#endif
+                return false;
+            }
             if((m==1||m==16)&&mem.native){
                 if(mem.fast)mem.fast->forget();
                 mem.native->norm(m,z.res,z.branch,post,pre,z.x,final,scratch,st);
@@ -1306,6 +1368,10 @@ struct Rank: t::Linear {
         }
         if(use_gathered_tp)return false;
         if(!fused(m)||(op==t::Op::o&&na==1))return false;
+        if(mem.native)mem.native->forget();
+#ifdef GLIMMER_GGUF
+        if(mem.fast)mem.fast->forget();
+#endif
         mark("comm");
         CU(c::sum_norm(op==t::Op::o?attn:full,tmp,{z.res,z.x,post,pre,quant,final},st));
         mark("verify");
@@ -1353,6 +1419,16 @@ struct Rank: t::Linear {
         native->exchange(global_rank,values,peer_hits,bytes);
         if(draft)merge_pair<16><<<1,128,0,st>>>(values,peer_hits,rows);
         else merge_pair<1><<<1,32,0,st>>>(values,peer_hits,rows);
+        CU(cudaGetLastError());
+    }
+    void merge_gumbel_native(int rows,cudaStream_t st){
+        native->exchange(global_rank,gumbel_best,peer_gumbel_best,sizeof(tg::GumbelItem)*size_t(rows));
+        merge_gumbel_pair<<<1,32,0,st>>>(gumbel_best,peer_gumbel_best,hits,rows);
+        CU(cudaGetLastError());
+    }
+    void merge_gumbel_legacy(int rows,cudaStream_t st){
+        CU(c::all_gather_small(full,gumbel_best,peer_gumbel_best,sizeof(tg::GumbelItem)*size_t(rows),st));
+        merge_gumbel_gathered<<<1,32,0,st>>>(peer_gumbel_best,n,hits,rows);
         CU(cudaGetLastError());
     }
     void maximum(t::Op op,int m,float *a,cudaStream_t st)override{
@@ -1405,6 +1481,7 @@ struct Rank: t::Linear {
             head_lora=(lora_bank!=nullptr&&lora_bank->has_head());
             const uint16_t* head_x_bf16=reinterpret_cast<const uint16_t*>(z.x+size_t(head_base_offset)*H);
 #endif
+            bool head_already_global=false;
             if(gpu_gumbel){
                 j.out=logits;j.head=l::Head::none;
                 run(j,st);
@@ -1415,15 +1492,42 @@ struct Rank: t::Linear {
                 }
 #endif
                 if(gpu_gumbel_filtered){
-                    glimmer::sampling::launch_filtered_gumbel_sample(
-                        logits,m,head.l.n,j.base_id,
-                        w.state,head_base_offset,active_head_tree,
-                        d_filtered_gumbel,filtered_ws,filtered_partials,hits,st);
+                    if(n==1){
+                        glimmer::sampling::launch_filtered_gumbel_sample(
+                            logits,m,head.l.n,j.base_id,
+                            w.state,head_base_offset,active_head_tree,
+                            d_filtered_gumbel,filtered_ws,filtered_partials,hits,st);
+                    }else{
+                        glimmer::sampling::launch_dist_filtered_local_topk(
+                            logits,m,head.l.n,j.base_id,
+                            dist_topk_partials,dist_topk_local,st);
+                        const size_t topk_bytes=size_t(m)*size_t(glimmer::sampling::kDistTopKMax)*
+                                                sizeof(glimmer::sampling::TopKCand);
+                        mark("comm");
+                        if(use_gathered_tp){
+                            CU(tg::all_gather_small(glink,dist_topk_local,dist_topk_all,topk_bytes,st));
+                            glimmer::sampling::launch_dist_filtered_global_gathered(
+                                dist_topk_all,n,m,w.state,head_base_offset,active_head_tree,
+                                d_filtered_gumbel,hits,st);
+                        }else if(native){
+                            native->exchange(global_rank,dist_topk_local,dist_topk_all,topk_bytes);
+                            glimmer::sampling::launch_dist_filtered_global_pair(
+                                dist_topk_local,dist_topk_all,m,w.state,head_base_offset,active_head_tree,
+                                d_filtered_gumbel,hits,st);
+                        }else{
+                            CU(c::all_gather_small(full,dist_topk_local,dist_topk_all,topk_bytes,st));
+                            glimmer::sampling::launch_dist_filtered_global_gathered(
+                                dist_topk_all,n,m,w.state,head_base_offset,active_head_tree,
+                                d_filtered_gumbel,hits,st);
+                        }
+                        CU(cudaGetLastError());
+                        head_already_global=true;
+                    }
                 }else{
                     gumbel_sample_stage1<<<dim3(m,16),256,0,st>>>(
                         logits,gumbel_partials,head.l.n,j.base_id,
                         w.state,head_base_offset,active_head_tree,d_gumbel);
-                    gumbel_sample_merge<<<m,32,0,st>>>(gumbel_partials,hits,use_gathered_tp?gumbel_best:nullptr);
+                    gumbel_sample_merge<<<m,32,0,st>>>(gumbel_partials,hits,n>1?gumbel_best:nullptr);
                 }
                 if(collect_logits)softcap<<<(m*head.l.n+255)/256,256,0,st>>>(logits,m*head.l.n);
             }else if(m>=3&&!head_lora){
@@ -1441,13 +1545,18 @@ struct Rank: t::Linear {
                 greedy<<<m,1024,0,st>>>(logits,hits,head.l.n,j.base_id);
                 if(teacher||save||collect_logits)softcap<<<(m*head.l.n+255)/256,256,0,st>>>(logits,m*head.l.n);
             }
-            if(n>1){
+            if(n>1&&!head_already_global){
                 mark("comm");
                 if(use_gathered_tp){
                     if(gpu_gumbel)CU(tg::merge_gumbel(glink,gumbel_best,hits,m,st));
                     else CU(tg::merge_candidates(glink,hits,hits,m,false,st));
-                }else if(native)merge_candidates(hits,m,false,st);
-                else c::merge(full,hits,hits,false,st);
+                }else if(native){
+                    if(gpu_gumbel)merge_gumbel_native(m,st);
+                    else merge_candidates(hits,m,false,st);
+                }else{
+                    if(gpu_gumbel)merge_gumbel_legacy(m,st);
+                    else c::merge(full,hits,hits,false,st);
+                }
             }
             mark("commit");
             get_ids<<<1,m,0,st>>>(hits,buf->target);
@@ -1470,6 +1579,7 @@ struct Rank: t::Linear {
             }
             if(row){
                 j.count=1;j.w[0]=op==t::Op::o?a.o:a.down;
+                j.frost_a64=(op==t::Op::down);
                 j.rounded=shard_buf;
                 run(j,st);
                 mark("comm");
@@ -1519,12 +1629,14 @@ struct Rank: t::Linear {
                 CU(cudaMemcpy2DAsync(concat,k*sizeof(B),z.x+r*k,width*sizeof(B),
                                      k*sizeof(B),m,cudaMemcpyDeviceToDevice,st));
                 l::Job part;part.m=m;part.w[0]=simulated[i][down][r];part.x=concat;
+                part.frost_a64=(op==t::Op::down);
                 part.out=partial_rows+r*m*H;
                 run(part,st);
             }
             fold_shards<<<m*H/256,256,0,st>>>(partial_rows,z.branch,m*H,ranks,wire==c::Wire::BF16);
         }else if(row){
             j.w[0]=op==t::Op::o?a.o:a.down;
+            j.frost_a64=(op==t::Op::down);
             if(m<3&&mode==mixed){
                 // Match the M16 BF16 MMA reduction order for the serial oracle.
                 CU(cudaMemsetAsync(z.x+m*width,0,(16-m)*width*sizeof(B),st));
@@ -2044,8 +2156,10 @@ struct Session final : TokenStream {
             const vector<int>& devices={},KvChoice requested_kv=KvChoice::Auto,
             DraftTreeMode tree_mode=kDefaultDraftTreeMode,
             const vector<tundra::core::LoraAdapter>& loaded_loras={},
-            bool enable_fast_prefill=false,size_t vram_budget_bytes=0,bool spmd_mode=false,bool fp32=false)
-        :mesh(n,attention,devices,!spmd_mode&&should_use_gathered_tp(n,wt,requested_kv),spmd_mode,fp32),control_cfg(control){
+            bool enable_fast_prefill=false,size_t vram_budget_bytes=0,bool spmd_mode=false,
+            bool fp32=false,int stage_cut=spmd::kDefaultStageCut)
+        :mesh(n,attention,devices,!spmd_mode&&should_use_gathered_tp(n,wt,requested_kv),
+              spmd_mode,fp32,stage_cut),control_cfg(control){
         const bool active_lora=has_active_glimmer_lora(loaded_loras);
         if(active_lora&&(n>1||attention>1))
             throw InvalidArgExit2("Muse-Glimmer --lora is not supported with multi-GPU tensor parallelism (TP > 1) in Phase 2A");
@@ -2358,7 +2472,7 @@ struct Session final : TokenStream {
         const double gumbel_min_p=resident?options->min_p:test.min_p;
         const bool has_filters=((gumbel_top_k>0&&gumbel_top_k<V)||gumbel_top_p<1.0||gumbel_min_p>0.0);
         const bool filtered_sampling=(gumbel_temp>0.0)&&has_filters;
-        const bool gpu_filtered_enabled=(mesh.nr==1)&&env("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING",1);
+        const bool gpu_filtered_enabled=can_use_gpu_filtered_sampling(mesh.nr,gumbel_top_k);
         const bool use_gpu_filtered=filtered_sampling&&gpu_filtered_enabled;
         const bool gpu_gumbel=(gumbel_temp>0.0)&&(!filtered_sampling||use_gpu_filtered);
         Options cli_fallback_opts;
@@ -2907,10 +3021,11 @@ static void glimmer_setenv(const char* name,const char* value,int overwrite){
 #endif
 }
 #ifdef GLIMMER_GGUF
-static size_t rank_weight_bytes(const Weights& wt,const Weights& dr,int id,int nr,int na,int dp,bool gpu_embed,bool spmd_mode){
+static size_t rank_weight_bytes(const Weights& wt,const Weights& dr,int id,int nr,int na,int dp,
+                                bool gpu_embed,bool spmd_mode,int stage_cut=spmd::kDefaultStageCut){
     int begin=0,end=52;
     if(spmd_mode){
-        const auto p=spmd::Partition::for_rank(nr,id);
+        const auto p=spmd::Partition::for_rank(nr,id,stage_cut);
         begin=p.begin;end=p.end;id=p.lane;nr=na=2;
     }
     size_t total=0;
@@ -2932,7 +3047,7 @@ static size_t rank_weight_bytes(const Weights& wt,const Weights& dr,int id,int n
     // Count only tensors explicitly uploaded by Rank::Rank() via mem.tensor(); wt.views()
     // also contains raw safetensors weight/vision views on packed-INT4 checkpoints.
     total+=wt.at("model.language_model.norm.weight").bytes;
-    if(end<52)total+=wt.at("model.language_model.layers.26.input_layernorm.weight").bytes;
+    if(end<52)total+=wt.at("model.language_model.layers."+std::to_string(end)+".input_layernorm.weight").bytes;
     for(int j=begin;j<end;++j){
         const string root="model.language_model.layers."+std::to_string(j)+".";
         auto add=[&](const char* p,Slice s){
@@ -2997,7 +3112,8 @@ static size_t rank_weight_bytes(const Weights& wt,const Weights& dr,int id,int n
 // requested topology below 96% of the budget.
 KvChoice fit_memory(const Weights& wt,const Weights& dr,int devices,int& capacity,const vector<Case>& tests,double budget,
                     bool allow_step_down=false,KvChoice requested_kv=KvChoice::Auto,bool gguf_tiles=true,
-                    size_t extra_rank_bytes=0,const vector<int>& gpu_ids={},bool spmd_mode=false){
+                    size_t extra_rank_bytes=0,const vector<int>& gpu_ids={},bool spmd_mode=false,
+                    int stage_cut=spmd::kDefaultStageCut){
     vector<std::pair<int,int>> topos;
     auto push_topo=[&](int nr,int na){
         for(const auto& p:topos)if(p.first==nr&&p.second==na)return;
@@ -3041,7 +3157,7 @@ KvChoice fit_memory(const Weights& wt,const Weights& dr,int devices,int& capacit
         require(dp==1||dp==2,"invalid draft TP");
         size_t max_rank_w=0;
         for(int id=0;id<nr;++id){
-            max_rank_w=std::max(max_rank_w,rank_weight_bytes(wt,dr,id,nr,na,dp,gpu_embed,spmd_mode));
+            max_rank_w=std::max(max_rank_w,rank_weight_bytes(wt,dr,id,nr,na,dp,gpu_embed,spmd_mode,stage_cut));
         }
         FitMemoryInput in;
         in.budget_mib=budget;
@@ -3053,6 +3169,7 @@ KvChoice fit_memory(const Weights& wt,const Weights& dr,int devices,int& capacit
         in.devices=spmd_mode?2:nr;
         in.attention_tp=spmd_mode?2:na;
         in.two_stages=spmd_mode&&nr==4;
+        in.stage_cut=stage_cut;
         in.requested_capacity=capacity;
         in.forced_batch=forced_batch;
         in.has_draft=!dr.matrices().empty();
@@ -3116,8 +3233,8 @@ int glimmer::runner_main(int argc,char** argv){
         bool start_explicit=(getenv("GLIMMER_CVEC_START")!=nullptr);
         bool gate_explicit=(getenv("GLIMMER_CVEC_GATE")!=nullptr);
         bool deadline_explicit=(getenv("GLIMMER_CVEC_DEADLINE")!=nullptr);
-        string gguf_path,draft_path,cli_kv,mgpu,cli_kv_flag="--kv-type";
-        bool has_cli_kv=false;
+        string gguf_path,draft_path,cli_kv,mgpu,mgpu_wire="fp32",cli_kv_flag="--kv-type";
+        bool has_cli_kv=false,has_mgpu_wire=false;
         vector<tundra::core::LoraArgSpec> cli_loras;
         bool has_cli_lora=false;
         DraftTreeMode draft_tree_mode=kDefaultDraftTreeMode;
@@ -3170,6 +3287,13 @@ int glimmer::runner_main(int argc,char** argv){
                 mgpu=key=="--mgpu"?(++i<argc?string(argv[i]):string{}):key.substr(7);
                 if(mgpu!="auto"&&mgpu!="tp2"&&mgpu!="tp2pp2")
                     throw InvalidArgExit2("--mgpu expects auto, tp2 or tp2pp2");
+            }
+            else if(key=="--mgpu-wire"||key.rfind("--mgpu-wire=",0)==0){
+                if(has_mgpu_wire)throw InvalidArgExit2("duplicate --mgpu-wire");
+                mgpu_wire=key=="--mgpu-wire"?(++i<argc?string(argv[i]):string{}):key.substr(12);
+                if(mgpu_wire!="fp32"&&mgpu_wire!="bf16")
+                    throw InvalidArgExit2("--mgpu-wire expects fp32 or bf16");
+                has_mgpu_wire=true;
             }
             else if(key=="--no-vision")vision=false;
             else if(key=="--no-prompt-cache")reuse=false;
@@ -3351,6 +3475,9 @@ int glimmer::runner_main(int argc,char** argv){
         if(has_cli_tp)devices=cli_tp_val;
         else if(has_cli_gpus)devices=cli_gpus_val;
         const bool spmd_mode=!mgpu.empty();
+        const int stage_cut=resolve_stage_cut();
+        bool defer_auto_mgpu=false;
+        int auto_mgpu_first=0,auto_mgpu_visible=0;
         const char* primary=getenv("STRATA_PRIMARY_DEVICE");
         if(primary&&!*primary)primary=nullptr;
         if(spmd_mode||primary||!gpu_ids.empty()){
@@ -3362,18 +3489,35 @@ int glimmer::runner_main(int argc,char** argv){
             int visible=0;
             CU(cudaGetDeviceCount(&visible));
             if(spmd_mode){
-                const int selected=!gpu_ids.empty()?int(gpu_ids.size()):(has_cli_tp||has_cli_gpus)?devices:visible;
-                const int requested=mgpu=="auto"?selected:(mgpu=="tp2"?2:4);
-                if((requested!=2&&requested!=4)||visible<requested||
-                   ((!gpu_ids.empty()||has_cli_tp||has_cli_gpus)&&selected!=requested))
-                    throw InvalidArgExit2("--mgpu requires two or four selected GPUs, one pair per stage");
                 if(parallel_slots>1||env("GLIMMER_FORCE_PAGED",0)||env("GLIMMER_SIM_TP",0)||
                    env("GLIMMER_DRAFT_TP",1)!=1||env("GLIMMER_PP_BENCH",0))
                     throw InvalidArgExit2("--mgpu requires a single slot, replicated draft and physical devices");
-                if(!has_cli_tp&&!has_cli_gpus)devices=requested;
-                explicit_devices=true;
+                const bool has_explicit_count=!gpu_ids.empty()||has_cli_tp||has_cli_gpus;
+                const int selected=!gpu_ids.empty()?int(gpu_ids.size()):(has_cli_tp||has_cli_gpus)?devices:visible;
+                if(mgpu=="auto"&&!has_explicit_count){
+                    if(visible<2)
+                        throw InvalidArgExit2("--mgpu requires two or four selected GPUs, one pair per stage");
+                    auto_mgpu_first=first;
+                    auto_mgpu_visible=visible;
+                    if(visible>=4){
+                        // Defer choosing tp2 vs tp2pp2 until weights are loaded so 4x 24 GiB
+                        // picks tp2 whenever tp2 fits the VRAM budget.
+                        defer_auto_mgpu=true;
+                        devices=2;
+                    }else{
+                        devices=2;
+                        explicit_devices=true;
+                    }
+                }else{
+                    const int requested=mgpu=="auto"?selected:(mgpu=="tp2"?2:4);
+                    if((requested!=2&&requested!=4)||visible<requested||
+                       (has_explicit_count&&selected!=requested))
+                        throw InvalidArgExit2("--mgpu requires two or four selected GPUs, one pair per stage");
+                    if(!has_cli_tp&&!has_cli_gpus)devices=requested;
+                    explicit_devices=true;
+                }
             }
-            if(gpu_ids.empty()&&(spmd_mode||(primary&&(serve||explicit_devices)))){
+            if(!defer_auto_mgpu&&gpu_ids.empty()&&(spmd_mode||(primary&&(serve||explicit_devices)))){
                 if(devices>visible)throw InvalidArgExit2("too few visible GPUs");
                 for(int j=0;j<devices;++j)gpu_ids.push_back((first+j)%visible);
             }
@@ -3418,7 +3562,7 @@ int glimmer::runner_main(int argc,char** argv){
         }
         if(serve?argc!=2:(argc!=3&&argc!=8)){
             cerr<<"strata-glimmer-sm86 MODEL_ROOT PLAN.txt | MODEL_ROOT 1|2|4|hybrid serial|graph|eager a8|mix|qad|a16 fp32|bf16 TOKENS IDS.json\n"
-                <<"strata-glimmer-sm86 MODEL_ROOT --serve-stdio [--tp|--gpus 1|2|3|4] [--mgpu auto|tp2|tp2pp2] [--gpu-ids 0,1,...] [--parallel 1..16] [--fast-prefill] [--capacity N]\n"
+                <<"strata-glimmer-sm86 MODEL_ROOT --serve-stdio [--tp|--gpus 1|2|3|4] [--mgpu auto|tp2|tp2pp2] [--mgpu-wire fp32|bf16] [--gpu-ids 0,1,...] [--parallel 1..16] [--fast-prefill] [--capacity N]\n"
                 <<"GGUF: --gguf FILE [--draft-gguf FILE | --no-draft] [--draft-tree pastree|chain] [--max-ctx N] [--kv-type|--kv auto|fp16|bf16|fp8|q8|q4] [--vram-budget 12G] [--ubatch 16|64|128|256|512]\n"
                 <<"Options: [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S] [--spec-stats] [--lora FILE.gguf[:SCALE]] [--cvec FILE.gguf] [--cvec-scale S] [--cvec-layers FIRST:LAST] [--cvec-start N] [--cvec-gate think|always] [--cvec-deadline N]\n";
             return 2;
@@ -3490,8 +3634,9 @@ int glimmer::runner_main(int argc,char** argv){
             t.min_p=cli_min_p;
             t.seed=cli_seed;
             t.spec_stats=cli_spec_stats;
+            const int topo_n=(t.topology=="hybrid")?4:std::stoi(t.topology);
             const bool cli_has_filters=(t.temperature>0.0&&((t.top_k>0&&t.top_k<V)||t.top_p<1.0||t.min_p>0.0));
-            const bool cli_gpu_filtered_ok=(t.topology=="1")&&env("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING",1);
+            const bool cli_gpu_filtered_ok=can_use_gpu_filtered_sampling(topo_n,t.top_k);
             if(cli_has_filters&&!cli_gpu_filtered_ok)t.mode="serial";
             t.load();cap=std::max(cap,int(t.ids.size())+t.tokens+16);
         }
@@ -3511,14 +3656,71 @@ int glimmer::runner_main(int argc,char** argv){
         const size_t vram_budget_bytes=(budget>0)?size_t(budget*1048576.0):0;
 #ifdef GLIMMER_GGUF
         const bool is_gguf=!gguf_path.empty();
+        if(defer_auto_mgpu){
+            if(serve){
+                auto probe_min_mib=[&](int count){
+                    double lim=budget;
+                    int orig=0;
+                    CU(cudaGetDevice(&orig));
+                    for(int j=0;j<count;++j){
+                        CU(cudaSetDevice((auto_mgpu_first+j)%auto_mgpu_visible));
+                        size_t avail=0,tot=0;
+                        CU(cudaMemGetInfo(&avail,&tot));
+                        const double avail_mib=double(avail)/1048576.0;
+                        if(!lim||avail_mib<lim)lim=avail_mib;
+                    }
+                    CU(cudaSetDevice(orig));
+                    return lim;
+                };
+                int forced_batch=0;
+                if(const char* ep=getenv("GLIMMER_PREFILL");ep&&*ep){
+                    if(!parse_ubatch(ep,forced_batch))
+                        throw InvalidArgExit2("invalid GLIMMER_PREFILL value '"+string(ep)+"' (expected 16, 64, 128, 256, or 512)");
+                }
+                const bool gpu_embed=env("GLIMMER_GPU_EMBED",0)!=0;
+                const size_t fast_fixed=(fast_prefill&&is_gguf)?((150ULL+32ULL)<<20):0ULL;
+                auto make_spmd_input=[&](int nr){
+                    size_t max_w=0;
+                    for(int id=0;id<nr;++id){
+                        max_w=std::max(max_w,rank_weight_bytes(wt,dr,id,nr,2,1,gpu_embed,true,stage_cut));
+                    }
+                    max_w+=size_t(nr/2)*(2*512*H*sizeof(float)+(1u<<20));
+                    FitMemoryInput in;
+                    in.budget_mib=probe_min_mib(nr);
+                    in.rank_weights_bytes=double(max_w+lora_vram_bytes+fast_fixed);
+                    in.devices=2;
+                    in.attention_tp=2;
+                    in.two_stages=(nr==4);
+                    in.stage_cut=stage_cut;
+                    in.requested_capacity=capacity;
+                    in.forced_batch=forced_batch;
+                    in.has_draft=!dr.matrices().empty();
+                    in.allow_step_down=!explicit_capacity;
+                    in.gguf_tiles=is_gguf;
+                    in.requested_kv=active_kv;
+                    return in;
+                };
+                devices=choose_auto_mgpu_devices(
+                    auto_mgpu_visible,false,make_spmd_input(2),make_spmd_input(4));
+                explicit_devices=true;
+                gpu_ids.clear();
+                for(int j=0;j<devices;++j)gpu_ids.push_back((auto_mgpu_first+j)%auto_mgpu_visible);
+                cerr<<"mgpu auto selected "<<(devices==2?"tp2":"tp2pp2")<<" (devices="<<devices<<")\n";
+            }else if(!tests.empty()){
+                const int max_topo=(tests.front().topology=="hybrid")?4:std::stoi(tests.front().topology);
+                devices=(max_topo==4)?4:2;
+                gpu_ids.clear();
+                for(int j=0;j<devices;++j)gpu_ids.push_back((auto_mgpu_first+j)%auto_mgpu_visible);
+            }
+        }
         size_t fast_extra_bytes=0;
         if(fast_prefill&&is_gguf){
             // Fixed FastPrefill mbarrier workspace (150 MiB) + extra compute scratch (32 MiB).
             fast_extra_bytes=(150ULL+32ULL)<<20;
-            if(!use_multi_slot&&devices<=3){
+            if(!use_multi_slot&&!spmd_mode&&devices<=3){
                 const int target_rows=std::min(int(d::W),serve?capacity:cap);
                 const int extra_rows=std::max(0,target_rows-512);
-                const bool need_wide_up=active_lora||!path.empty()||devices>1;
+                const bool need_wide_up=active_lora||!path.empty()||devices>1||wt.has_frost();
                 const size_t row_cols=size_t(7*H)+size_t(2*I)+size_t(2*4096)+size_t(2*256)+(need_wide_up?size_t(I):0);
                 fast_extra_bytes+=size_t(extra_rows)*row_cols*sizeof(B);
                 if(need_draft&&2560>target_rows)
@@ -3531,7 +3733,7 @@ int glimmer::runner_main(int argc,char** argv){
             int& target_cap=serve?capacity:cap;
             active_kv=fit_memory(wt,dr,serve?devices:0,target_cap,tests,budget,
                                  serve&&!explicit_capacity,active_kv,is_gguf,
-                                 lora_vram_bytes+fast_extra_bytes,gpu_ids,spmd_mode);
+                                 lora_vram_bytes+fast_extra_bytes,gpu_ids,spmd_mode,stage_cut);
         }
         if(use_multi_slot){
             try{
@@ -3544,8 +3746,9 @@ int glimmer::runner_main(int argc,char** argv){
         }
 #endif
         if(serve){
+            const bool spmd_fp32=spmd_mode&&(mgpu_wire=="fp32");
             Session session(devices,devices,wt,dr,capacity,control,gpu_ids,active_kv,draft_tree_mode,
-                            loaded_loras,fast_prefill,vram_budget_bytes,spmd_mode,spmd_mode);
+                            loaded_loras,fast_prefill,vram_budget_bytes,spmd_mode,spmd_fp32,stage_cut);
             const auto& r0=*session.ranks[0];
             const int kv_mib=int(double(r0.kv_bytes)/1048576.0+0.5);
             const int scratch_mib=int(double(r0.compute_scratch_bytes)/1048576.0+0.5);
@@ -3563,7 +3766,7 @@ int glimmer::runner_main(int argc,char** argv){
             while(std::getline(std::cin,line)){
                 if(line=="QUIT")break;
                 Case request{std::to_string(devices),"graph",!gguf_path.empty()?"a16":devices==1?"a8":"mix",
-                             (devices==1||spmd_mode)?"fp32":"bf16","stdio",0};
+                             spmd_mode?mgpu_wire:(devices==1?"fp32":"bf16"),"stdio",0};
                 Options options;
                 if(!parse_request(line,capacity,V,request.ids,request.tokens,&options)){
                     cout<<"{\"error\":\"invalid ids, output budget, capacity or sampling options\"}"<<std::endl;
@@ -3584,7 +3787,7 @@ int glimmer::runner_main(int argc,char** argv){
                 }
                 const bool filtered_sampling=options.temperature>0&&
                                              ((options.top_k>0&&options.top_k<V)||options.top_p<1.0||options.min_p>0.0);
-                const bool gpu_filtered_ok=(devices==1)&&env("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING",1);
+                const bool gpu_filtered_ok=can_use_gpu_filtered_sampling(devices,options.top_k);
                 if((filtered_sampling&&!gpu_filtered_ok)||no_draft)request.mode="serial";
                 request.spec_stats=cli_spec_stats;
                 session.run(request,&options);
@@ -3599,7 +3802,7 @@ int glimmer::runner_main(int argc,char** argv){
                 bool hybrid=t.topology=="hybrid";
                 const int n=hybrid?4:std::stoi(t.topology);
                 active=std::make_unique<Session>(n,hybrid?2:n,wt,dr,cap,control,gpu_ids,active_kv,draft_tree_mode,
-                                                 loaded_loras,fast_prefill,vram_budget_bytes,spmd_mode,t.wire=="fp32");
+                                                 loaded_loras,fast_prefill,vram_budget_bytes,spmd_mode,t.wire=="fp32",stage_cut);
                 cerr<<"load "<<now()-load<<" s\n";prev=t.topology;
             }
             if(env("GLIMMER_PP_BENCH",0)){bench_wide(*active->ranks[0]);return 0;}

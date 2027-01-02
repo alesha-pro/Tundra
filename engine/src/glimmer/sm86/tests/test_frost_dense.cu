@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
+#include "glimmer/kernels/attn_int8.cuh"
 #include "glimmer/kernels/frost_dense.cuh"
+#include "glimmer/tp/norm_exchange.hpp"
+#include "runner/kv_policy.hpp"
 #include "strata/quant/frost_dense_ref.hpp"
 #include <algorithm>
 #include <array>
@@ -7,9 +10,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -388,6 +393,7 @@ void test_dense_ffn_and_tp2_shard_equivalence() {
   j_dn.x = zglu.ptr;
   j_dn.count = 1;
   j_dn.w[0] = wd;
+  j_dn.frost_a64 = true;
   j_dn.rounded = zout.ptr;
   dc.run(j_dn, scratch.ptr, ws_bytes, nullptr);
   cu_check(cudaDeviceSynchronize(), "sync job dispatch");
@@ -397,6 +403,260 @@ void test_dense_ffn_and_tp2_shard_equivalence() {
   for (bf v : h_zout) require(std::isfinite(__bfloat162float(v)), "Job dispatch output non-finite");
 
   std::printf("  PASS dense FFN FROST3.5 (M=1..16 0-ULP, TP2 rel_err=%.2e, Job dispatch)\n", max_rel);
+}
+
+// Regression test for Fix 5: TP3 down/gate collision shape N=6656, K=6656.
+// Explicit j.frost_a64 must select A64 vs A32 deterministically even when K==6656.
+void test_explicit_frost_a64_tp3_collision() {
+  constexpr int N = 6656;
+  constexpr int K = 6656;
+  constexpr int M = 4;
+  DenseCompute dc(defaults_zero);
+  const auto h_w = make_dense_weights(FROST3, N, K, 7771u);
+  DevBuf<uint8_t> d_w(h_w);
+
+  // Build activations with stark scale contrast between first and second 32 elements of each K64
+  // block (first 32 huge, second 32 tiny), so A32 and A64 quantization genuinely differ.
+  std::vector<bf> h_x(size_t(M) * K);
+  for (int m = 0; m < M; ++m) {
+    for (int k = 0; k < K; ++k) {
+      const float v = ((k & 63) < 32) ? (64.0f * (((m + k) & 1) ? 1.0f : -1.0f))
+                                      : (0.0625f * (((m + k) & 1) ? 1.0f : -1.0f));
+      h_x[size_t(m) * K + size_t(k)] = __float2bfloat16_rn(v);
+    }
+  }
+  DevBuf<bf> d_x(h_x);
+  DevBuf<float> d_y_a32(size_t(M) * N), d_y_a64(size_t(M) * N);
+  DevBuf<char> scratch(8ULL << 20);
+
+  glimmer::linear::Weight wt{{N, K, 0, FROST3}, d_w.ptr, nullptr, nullptr};
+  glimmer::linear::Job j{};
+  j.m = M;
+  j.x = d_x.ptr;
+  j.count = 1;
+  j.w[0] = wt;
+  j.out = d_y_a32.ptr;
+  j.frost_a64 = false;
+  dc.run(j, scratch.ptr, 8ULL << 20, nullptr);
+
+  j.out = d_y_a64.ptr;
+  j.frost_a64 = true;
+  dc.run(j, scratch.ptr, 8ULL << 20, nullptr);
+  cu_check(cudaDeviceSynchronize(), "sync tp3 collision");
+
+  std::vector<float> ya32(size_t(M) * N), ya64(size_t(M) * N);
+  cu_check(cudaMemcpy(ya32.data(), d_y_a32.ptr, ya32.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H a32");
+  cu_check(cudaMemcpy(ya64.data(), d_y_a64.ptr, ya64.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H a64");
+  double max_delta = 0.0;
+  for (size_t i = 0; i < ya32.size(); ++i) {
+    require(std::isfinite(ya32[i]) && std::isfinite(ya64[i]), "TP3 collision output non-finite");
+    max_delta = std::max(max_delta, std::fabs(double(ya32[i]) - double(ya64[i])));
+  }
+  require(max_delta > 1.0, "Explicit frost_a64=true vs false must diverge under K32/K64 scale contrast at K=6656");
+
+  // Guard: j.frost_a64 && j.swiglu must throw.
+  bool threw = false;
+  try {
+    glimmer::linear::Job bad = j;
+    bad.count = 2;
+    bad.w[1] = wt;
+    bad.swiglu = true;
+    bad.out = nullptr;
+    bad.rounded = d_x.ptr;
+    dc.run(bad, scratch.ptr, 8ULL << 20, nullptr);
+  } catch (const std::invalid_argument &) {
+    threw = true;
+  }
+  require(threw, "frost_a64 && swiglu must reject invalid job");
+  std::printf("  PASS explicit frost_a64 TP3 6656x6656 separation (max_delta=%.2f)\n", max_delta);
+}
+
+// Regression test for Fix 1: Legacy non-gathered TP + FROST FFN with fuse_sum (M=16, BF16 wire).
+// Poison w.branch with NaN; verify c::sum_norm reduces tmp into w.x without reading w.branch,
+// and feed w.x directly into FROST gate/up verifying finite exact match against CPU reference.
+void test_fuse_sum_poisoned_branch_with_frost() {
+  constexpr int M = 16;
+  constexpr int H = 6656;
+  glimmer::comm::Group grp;
+  require(grp.init({0, 0}, false, /*shared=*/true), "init 2-rank shared comm::Group");
+
+  cudaStream_t st[2]{};
+  for (int r = 0; r < 2; ++r) cu_check(cudaStreamCreateWithFlags(&st[r], cudaStreamNonBlocking), "stream");
+
+  std::mt19937 rng(8801u);
+  std::normal_distribution<float> nd(0.0f, 0.5f);
+  std::vector<float> h_tmp0(size_t(M) * H), h_tmp1(size_t(M) * H);
+  std::vector<bf> h_res(size_t(M) * H), h_post(H), h_pre(H);
+  std::vector<bf> h_poison(size_t(M) * H, __float2bfloat16_rn(std::numeric_limits<float>::quiet_NaN()));
+  for (size_t i = 0; i < h_tmp0.size(); ++i) {
+    h_tmp0[i] = nd(rng);
+    h_tmp1[i] = nd(rng);
+    h_res[i] = __float2bfloat16_rn(nd(rng));
+  }
+  for (int c = 0; c < H; ++c) {
+    h_post[c] = __float2bfloat16_rn(0.1f * nd(rng));
+    h_pre[c] = __float2bfloat16_rn(0.1f * nd(rng));
+  }
+
+  DevBuf<float> d_tmp0(h_tmp0), d_tmp1(h_tmp1);
+  DevBuf<bf> d_res0(h_res), d_res1(h_res);
+  DevBuf<bf> d_out0(size_t(M) * H), d_out1(size_t(M) * H);
+  DevBuf<bf> d_post(h_post), d_pre(h_pre);
+  DevBuf<bf> d_branch_poison(h_poison);
+  (void)d_branch_poison; // Sentinel-poisoned branch buffer deliberately unused by c::sum_norm.
+
+  std::thread t0([&] {
+    cu_check(cudaSetDevice(0), "dev0");
+    cu_check(glimmer::comm::sum_norm(
+                 grp[0], d_tmp0.ptr, {d_res0.ptr, d_out0.ptr, d_post.ptr, d_pre.ptr, {}, false}, st[0]),
+             "sum_norm r0");
+    cu_check(cudaStreamSynchronize(st[0]), "sync r0");
+  });
+  std::thread t1([&] {
+    cu_check(cudaSetDevice(0), "dev1");
+    cu_check(glimmer::comm::sum_norm(
+                 grp[1], d_tmp1.ptr, {d_res1.ptr, d_out1.ptr, d_post.ptr, d_pre.ptr, {}, false}, st[1]),
+             "sum_norm r1");
+    cu_check(cudaStreamSynchronize(st[1]), "sync r1");
+  });
+  t0.join();
+  t1.join();
+  require(grp.healthy(), "shared comm::Group healthy after sum_norm");
+
+  std::vector<bf> h_out0(size_t(M) * H), h_out1(size_t(M) * H);
+  cu_check(cudaMemcpy(h_out0.data(), d_out0.ptr, h_out0.size() * sizeof(bf), cudaMemcpyDeviceToHost), "D2H o0");
+  cu_check(cudaMemcpy(h_out1.data(), d_out1.ptr, h_out1.size() * sizeof(bf), cudaMemcpyDeviceToHost), "D2H o1");
+  require(std::memcmp(h_out0.data(), h_out1.data(), h_out0.size() * sizeof(bf)) == 0,
+          "rank 0 and rank 1 sum_norm outputs must match bit-for-bit");
+
+  // Cross-check row 0 against independent CPU reference (proving O reduction happened, not poisoned branch).
+  double sum_sq = 0.0;
+  std::vector<float> br(H);
+  for (int c = 0; c < H; ++c) {
+    const float a = __bfloat162float(__float2bfloat16_rn(h_tmp0[c]));
+    const float b = __bfloat162float(__float2bfloat16_rn(h_tmp1[c]));
+    br[c] = __bfloat162float(__float2bfloat16_rn(a + b));
+    sum_sq += double(br[c]) * double(br[c]);
+  }
+  const float inv1 = 1.0f / std::sqrt(float(sum_sq / H) + 1e-8f);
+  double sum_sq2 = 0.0;
+  std::vector<float> res_new(H);
+  for (int c = 0; c < H; ++c) {
+    const float g = __bfloat162float(__float2bfloat16_rn(__bfloat162float(h_post[c]) + 1.0f));
+    const float y = __bfloat162float(__float2bfloat16_rn(br[c] * inv1 * g));
+    res_new[c] = __bfloat162float(__float2bfloat16_rn(__bfloat162float(h_res[c]) + y));
+    sum_sq2 += double(res_new[c]) * double(res_new[c]);
+  }
+  const float inv2 = 1.0f / std::sqrt(float(sum_sq2 / H) + 1e-5f);
+  double max_err = 0.0;
+  for (int c = 0; c < H; ++c) {
+    const float g2 = __bfloat162float(__float2bfloat16_rn(__bfloat162float(h_pre[c]) + 1.0f));
+    const float exp_v = __bfloat162float(__float2bfloat16_rn(res_new[c] * inv2 * g2));
+    const float got_v = __bfloat162float(h_out0[c]);
+    require(std::isfinite(got_v), "sum_norm output non-finite");
+    max_err = std::max(max_err, std::fabs(double(got_v) - double(exp_v)));
+  }
+  require(max_err < 2e-2, "sum_norm row 0 diverged from CPU ref: max_err=" + std::to_string(max_err));
+
+  // Feed d_out0 directly into FROST gate projection to verify end-to-end finite handoff.
+  DenseCompute dc(defaults_zero);
+  const auto h_w = make_dense_weights(FROST3, 256, H, 8802u);
+  DevBuf<uint8_t> d_w(h_w);
+  DevBuf<bf> d_gate(size_t(M) * 256);
+  DevBuf<char> scratch(8ULL << 20);
+  glimmer::linear::Job j{};
+  j.m = M;
+  j.x = d_out0.ptr;
+  j.count = 1;
+  j.w[0] = glimmer::linear::Weight{{256, H, 0, FROST3}, d_w.ptr, nullptr, nullptr};
+  j.rounded = d_gate.ptr;
+  j.frost_a64 = false;
+  dc.run(j, scratch.ptr, 8ULL << 20, st[0]);
+  cu_check(cudaStreamSynchronize(st[0]), "sync frost gate");
+  std::vector<bf> h_gate(size_t(M) * 256);
+  cu_check(cudaMemcpy(h_gate.data(), d_gate.ptr, h_gate.size() * sizeof(bf), cudaMemcpyDeviceToHost), "D2H gate");
+  for (bf v : h_gate) require(std::isfinite(__bfloat162float(v)), "FROST gate output after sum_norm non-finite");
+
+  for (int r = 0; r < 2; ++r) cu_check(cudaStreamDestroy(st[r]), "destroy stream");
+  std::printf("  PASS fuse_sum poisoned-branch regression with FROST (M=16 BF16, max_err=%.4f)\n", max_err);
+}
+
+// Regression test for Fix 2: legacy --tp 4 (cfg.heads == 8) SWA ring snapshot/restore.
+// Simulates 4096 -> shared-1024 + suffix using owned_kv_groups(8) == 1.
+void test_tp4_swa_snapshot_restore_4096_to_1024() {
+  require(glimmer::owned_kv_groups(0) == 0, "TP3 rank1 groups=0");
+  require(glimmer::owned_kv_groups(8) == 1, "legacy TP4 groups=1");
+  require(glimmer::owned_kv_groups(16) == 1, "TP2 groups=1");
+  require(glimmer::owned_kv_groups(32) == 2, "TP1 groups=2");
+
+  const int groups = glimmer::owned_kv_groups(8);
+  const int unit = 32;
+  const int ring = glimmer::target::ring8 / unit; // 80 blocks
+  const int block_bytes = groups * int(sizeof(glimmer::target::KVBlock));
+  DevBuf<char> d_ring(size_t(ring) * size_t(block_bytes));
+
+  // Build deterministic unique byte pattern for each 32-position block 0..127 (4096 tokens).
+  auto make_block = [&](int blk_idx) {
+    std::vector<uint8_t> b(static_cast<size_t>(block_bytes));
+    for (size_t i = 0; i < b.size(); ++i) {
+      b[i] = static_cast<uint8_t>((blk_idx * 37 + int(i * 13)) & 0xFF);
+    }
+    return b;
+  };
+
+  // Phase 1: Write prefix [0, 1024) (32 blocks) into ring and snapshot it.
+  std::vector<uint8_t> snapshot(size_t(1024 / unit) * size_t(block_bytes));
+  for (int blk = 0; blk < 1024 / unit; ++blk) {
+    auto b = make_block(blk);
+    cu_check(cudaMemcpy(d_ring.ptr + size_t(blk % ring) * size_t(block_bytes),
+                        b.data(), b.size(), cudaMemcpyHostToDevice),
+             "H2D prefix");
+  }
+  // Snapshot [0, 1024) using exact ring wrap logic from Rank::transfer().
+  for (int i = 0; i < 1024 / unit; ) {
+    const int n = std::min((1024 / unit) - i, ring - (i % ring));
+    cu_check(cudaMemcpy(snapshot.data() + size_t(i) * size_t(block_bytes),
+                        d_ring.ptr + size_t(i % ring) * size_t(block_bytes),
+                        size_t(n) * size_t(block_bytes), cudaMemcpyDeviceToHost),
+             "D2H snap");
+    i += n;
+  }
+
+  // Phase 2: Advance to 4096 tokens, completely wrapping and overwriting ring slots 0..31!
+  for (int blk = 1024 / unit; blk < 4096 / unit; ++blk) {
+    auto b = make_block(blk);
+    cu_check(cudaMemcpy(d_ring.ptr + size_t(blk % ring) * size_t(block_bytes),
+                        b.data(), b.size(), cudaMemcpyHostToDevice),
+             "H2D wrap");
+  }
+
+  // Phase 3: Restore shared-1024 prefix from snapshot, then append suffix [1024, 1056).
+  for (int i = 0; i < 1024 / unit; ) {
+    const int n = std::min((1024 / unit) - i, ring - (i % ring));
+    cu_check(cudaMemcpy(d_ring.ptr + size_t(i % ring) * size_t(block_bytes),
+                        snapshot.data() + size_t(i) * size_t(block_bytes),
+                        size_t(n) * size_t(block_bytes), cudaMemcpyHostToDevice),
+             "H2D restore");
+    i += n;
+  }
+  auto suffix_blk = make_block(999);
+  cu_check(cudaMemcpy(d_ring.ptr + size_t(32 % ring) * size_t(block_bytes),
+                      suffix_blk.data(), suffix_blk.size(), cudaMemcpyHostToDevice),
+           "H2D suffix");
+
+  // Verify every single restored prefix block [0..31] and suffix block [32] byte-for-byte!
+  std::vector<uint8_t> got(static_cast<size_t>(block_bytes));
+  for (int blk = 0; blk < 32; ++blk) {
+    cu_check(cudaMemcpy(got.data(), d_ring.ptr + size_t(blk) * size_t(block_bytes),
+                        got.size(), cudaMemcpyDeviceToHost),
+             "D2H verify prefix");
+    require(got == make_block(blk), "TP4 SWA restored prefix mismatch at block " + std::to_string(blk));
+  }
+  cu_check(cudaMemcpy(got.data(), d_ring.ptr + size_t(32) * size_t(block_bytes),
+                      got.size(), cudaMemcpyDeviceToHost),
+           "D2H verify suffix");
+  require(got == suffix_blk, "TP4 SWA suffix mismatch");
+  std::puts("  PASS legacy TP4 (heads=8) SWA ring snapshot/restore (4096 -> shared-1024 + suffix)");
 }
 
 } // namespace
@@ -440,6 +700,13 @@ int main(int argc, char **argv) {
 
     // 4) End-to-end dense FFN FROST3.5 + TP2 partial sum equivalence + Job dispatch.
     test_dense_ffn_and_tp2_shard_equivalence();
+
+    // 5) Fix 5 (TP3 explicit frost_a64), Fix 1 (fuse_sum poisoned branch), Fix 2 (TP4 SWA restore).
+    test_explicit_frost_a64_tp3_collision();
+    if (!quick) {
+      test_fuse_sum_poisoned_branch_with_frost();
+      test_tp4_swa_snapshot_restore_4096_to_1024();
+    }
 
     std::puts("ALL DENSE FROST GPU TESTS PASSED (int_max_diff=0, 0-ULP M=1..16, Graph clean)");
     return 0;

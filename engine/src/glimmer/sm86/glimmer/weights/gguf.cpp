@@ -156,6 +156,13 @@ void Weights::load_gguf(const filesystem::path& path,bool draft){
         mat(a+"mlp.gate_proj",b+"ffn_gate",I,H,false,false,!draft);
         mat(a+"mlp.up_proj",b+"ffn_up",I,H,false,false,!draft);
         mat(a+"mlp.down_proj",b+"ffn_down",H,I,false,false,!draft);
+        if(!draft){
+            const bool fg=tundra::frost::known(linear.at(a+"mlp.gate_proj").ggml);
+            const bool fu=tundra::frost::known(linear.at(a+"mlp.up_proj").ggml);
+            const bool fd=tundra::frost::known(linear.at(a+"mlp.down_proj").ggml);
+            expect((fg==fu)&&(fu==fd),
+                   "layer "+to_string(i)+" mixes FROST and non-FROST FFN matrices");
+        }
         gain(a+"input_layernorm.weight",b+"attn_norm.weight",{H},!draft);
         gain(a+"post_attention_layernorm.weight",b+(draft?"ffn_norm.weight":"post_attention_norm.weight"),{H},!draft);
         if(draft){
