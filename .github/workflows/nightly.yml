@@ -142,7 +142,6 @@ jobs:
         with:
           cuda: "12.8.1"
           method: local
-          use-github-cache: "false"
       - name: Build and verify the Windows sm_86 archive
         shell: pwsh
         run: |
