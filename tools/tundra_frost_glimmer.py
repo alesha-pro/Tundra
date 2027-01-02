@@ -2280,6 +2280,7 @@ def calibrate_layer_ffn(
         dev_ctx.__enter__()
     try:
         if device.type == "cuda":
+            t.cuda.init()
             t.cuda.reset_peak_memory_stats(device)
 
         # Pass 1: SwiGLU channel scaling (keep only gate + up active briefly, then release both).

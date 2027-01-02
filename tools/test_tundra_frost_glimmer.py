@@ -956,6 +956,84 @@ class DenseFullKCalibratorTests(unittest.TestCase):
             dec_w = fg.decode_dense_matrix_f32(packed, bits, 64, 128, fg.codebook_table(bits, zero=zero))
             self.assertEqual(float(np.max(np.abs(dec_w - q_cu.cpu().numpy()))), 0.0)
 
+    def test_calibrate_layer_ffn_inits_cuda_before_peak_reset(self):
+        import os
+        import subprocess
+        import sys
+
+        class _AfterReset(Exception):
+            pass
+
+        events: list[str] = []
+
+        class _FakeCudaDevice:
+            def __init__(self, dev):
+                self.dev = dev
+
+            def __enter__(self):
+                events.append(f"enter:{self.dev}")
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                events.append(f"exit:{self.dev}")
+                return False
+
+        def _fake_init():
+            events.append("init")
+
+        def _fake_reset(dev):
+            if "init" not in events:
+                raise RuntimeError("Invalid device argument")
+            events.append(f"reset:{dev}")
+            raise _AfterReset()
+
+        gen = t.Generator(device="cpu").manual_seed(11)
+        w_g = t.randn((128, 128), generator=gen, dtype=t.float32) * 0.05
+        w_u = t.randn((128, 128), generator=gen, dtype=t.float32) * 0.05
+        w_d = t.randn((128, 128), generator=gen, dtype=t.float32) * 0.05
+        x_c = t.randn((16, 128), generator=gen, dtype=t.float32) * 0.5
+
+        with (
+            mock.patch.object(fg, "_resolve_indexed_device", return_value=t.device("cuda", 0)),
+            mock.patch.object(t.cuda, "device", side_effect=_FakeCudaDevice),
+            mock.patch.object(t.cuda, "init", side_effect=_fake_init),
+            mock.patch.object(t.cuda, "reset_peak_memory_stats", side_effect=_fake_reset),
+        ):
+            with self.assertRaises(_AfterReset):
+                fg.calibrate_layer_ffn(
+                    w_g, w_u, w_d, x_c,
+                    profile="frost3.5",
+                    device_str="cuda:0",
+                    fit_backend="torch",
+                    cd_passes=0,
+                    chunk_tokens=16,
+                )
+        self.assertEqual(events, ["enter:cuda:0", "init", "reset:cuda:0", "exit:cuda:0"])
+
+        # Live fresh-process regression check when a CUDA GPU is available:
+        # calling calibrate_layer_ffn before any CUDA op must not fail on reset_peak_memory_stats.
+        if t.cuda.is_available():
+            repo_root = str(Path(__file__).resolve().parent.parent)
+            snippet = (
+                "import torch as t; "
+                "from tools import tundra_frost_glimmer as fg; "
+                "assert not t.cuda.is_initialized(); "
+                "gen = t.Generator(device='cpu').manual_seed(12); "
+                "w_g = t.randn((128, 128), generator=gen) * 0.05; "
+                "w_u = t.randn((128, 128), generator=gen) * 0.05; "
+                "w_d = t.randn((128, 128), generator=gen) * 0.05; "
+                "x_c = t.randn((16, 128), generator=gen) * 0.5; "
+                "_, st = fg.calibrate_layer_ffn(w_g, w_u, w_d, x_c, profile='frost3.5', "
+                "device_str='cuda', fit_backend='torch', cd_passes=0, chunk_tokens=16); "
+                "assert t.cuda.is_initialized() and st['peak_vram_gib'] > 0.0; "
+                "print('FRESH_CUDA_INIT_OK', st['device'], st['peak_vram_gib'])"
+            )
+            env = dict(os.environ)
+            env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            proc = subprocess.run([sys.executable, "-c", snippet], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("FRESH_CUDA_INIT_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
