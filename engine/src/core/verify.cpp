@@ -163,6 +163,11 @@ bool batch_wide_commit_groups_enabled() {
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/sh_q8_reuse.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/batch_pool.hpp"
+#include "strata/kernels/batch_indirect.hpp"
+#include "strata/quant/frost.hpp"
+#endif
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -1765,9 +1770,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
         // the q8_1 activations of one token group (or one column chunk of the head): at most kVerifyMaxT columns
         const int qcols = (int) std::min<uint64_t>(T, (uint64_t) strata::kernels::kVerifyMaxT);
-        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
-        sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, qcols));
-        size_t il_bytes = strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, qcols));
+        // The activation buffer is column-major in contiguous Q8_1 blocks.
+        // Its width is independent of the compiled GEMV column limit.
+        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in) * qcols);
+        sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in) * qcols);
+        size_t il_bytes = strata::kernels::native_q8_1_il_bytes(max_in, std::clamp(qcols, 4, 8));
 #ifdef STRATA_AMPERE_Q4_WIDE
         if (qcols > 8) il_bytes = std::max(il_bytes, strata::kernels::vhead_q6k16_il_bytes((int) N) + 64);
 #endif
@@ -2458,7 +2465,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int side_mixer_mode = g_side_mixer();
 #endif
     const bool side_mixer = side_mixer_mode >= 1;
-    const bool batch_side = batch_rec_ && batch_side_mixer_on();
+    const bool batch_side = !recording_indirect_ && batch_rec_ && batch_side_mixer_on();
     const bool side_proj = side_mixer_mode >= 2 && (!batch_rec_ || batch_side);   // fork b063c13: the GDN gate projection, the QSA queries
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
@@ -2683,7 +2690,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // STRATA_BATCH_SELF_COMMIT: the window keeps its rows (no commit graph, nothing to snapshot for one)
     const SessionState& scratch_ss =
         ss.meta_only && !slots_.empty() && slots_[0] != nullptr ? *slots_[0] : ss;
-    const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
+    const bool keep_rows = !recording_indirect_ && batch_rec_ && batch_self_commits(brow_, T);
+#ifdef STRATA_RTX30_CUDA
+    const bool packed_moe = recording_indirect_ && T >= indirect_->wide_at;
+#else
+    constexpr bool packed_moe = false;
+#endif
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
@@ -2844,9 +2856,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             static const bool ple_batch = [] { const char* e = std::getenv("STRATA_PLE_BATCH"); return e && e[0] == '1'; }();
             PleWeights pw = ss.ple.w;
             const bool nkey = pw.key_native_data != nullptr && pw.key_bf16 == nullptr;
-            const bool ple_tree_proj = tree_rec_ && !ple_batch_kv && n > 1 &&
+            const bool ple_tree_proj = (recording_indirect_ || (tree_rec_ && n > 1)) && !ple_batch_kv &&
                                        (pw.key_bf16 != nullptr || nkey) && pw.value_bf16 != nullptr;
-            const bool batched = !ple_batch_kv && (ple_batch || ple_tree_proj) && n > 1 &&
+            const bool batched = !ple_batch_kv && (ple_batch || ple_tree_proj) && (n > 1 || recording_indirect_) &&
                                  (pw.key_bf16 != nullptr || nkey) && (ple_native_bf16_enabled() || ple_tree_proj);
             if (ple_batch_kv) {
                 try {
@@ -2864,7 +2876,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
                                                   NG_HC_DIM, N, NG_HC_DIM, n, cs);
                     else {
-                        native_quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, cs);
+                        native_quantize_q8_1(ple_ + tb * N, xq_, (int) N * n, 1, cs);
                         native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
                                     (int) N, NG_HC_DIM, n, cs);
                     }
@@ -2897,8 +2909,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 : strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_DF_PLE", true);
 #endif  // STRATA_RTX30_CUDA
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
-                                  (ple_post_env || tree_rec_);
+            const bool ple_post = (recording_indirect_ && batched) || ((ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
+                                  (ple_post_env || tree_rec_));
 #else
             const bool ple_r97 = (strata::core::r9700_q4_active() &&
                                   strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_PLE_POST", true)) ||
@@ -2936,11 +2948,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                     if (batch_rec_) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#ifdef STRATA_RTX30_CUDA
+                        if (recording_indirect_) {
+                            ple_postops_indirect(pk_buf, Rt(0), pv_buf, &indirect_->device->step, ss.ple.w,
+                                                 qn, gated, pgate, n, hist_snap_, cs);
+                        } else
+#endif
+                        {
                         float* histories[kVerifyMaxT];
                         for (int t = tb; t < te; ++t) histories[t - tb] = slot_ss(t).ple_hist;
                         native_ple_postops_slot_batch(pk_buf + (size_t) tb * HC * N, Rt(tb), pv_buf + (size_t) tb * N,
                                                       histories, ss.ple.w, qn, gated, pgate, n,
                                                       keep_rows ? nullptr : hist_snap_ + (size_t) tb * HS, cs);
+                        }
 #else
                         for (int t = tb; t < te;) {
                             const int first = t;
@@ -3047,7 +3067,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return;
             }
 #endif
-            native_quantize_q8_1(x, xq_, n_in, n, cs);
+            native_quantize_q8_1(x, xq_, n_in * n, 1, cs);
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
@@ -3287,6 +3307,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 if (!gdn_coop_done) {
 #if !defined(STRATA_GPU_METAL)
+#ifdef STRATA_RTX30_CUDA
+                if (recording_indirect_) {
+                    auto& p = *indirect_;
+                    if (!gdn_conv_l2_wide(p.gdn, gi, p.device->step.runs, n, n, qkv, (const float*)wc->data,
+                                          hb, 2 * HK, EPS, cs, p.error, p.device->epochs, p.mapped_error)) {
+                        err = "verify: batch convolution failed";
+                        return false;
+                    }
+                } else
+#endif
                 if (batch_rec_ && g_batch_gdn_groups &&
 #if defined(STRATA_USE_HIP)
                     (strata::core::r9700_q4_active() || strata::core::kqp_amd_batch()) &&
@@ -3424,6 +3454,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         ++n_gdn_grp;
                     }
                 }
+#ifdef STRATA_RTX30_CUDA
+                if (recording_indirect_) {
+                    auto& p = *indirect_;
+                    if (cudaMemsetAsync(y_, 0, size_t(n) * ZV * sizeof(float), cs) != cudaSuccess ||
+                        !gdn_step_norm_wide(p.gdn, gi, p.device->step.runs, n, n, hb, gate, beta, z_,
+                                            (const float*)wnm->data, EPS, y_, cs, p.error,
+                                            p.device->epochs, p.mapped_error)) {
+                        err = "verify: batch recurrence failed";
+                        return false;
+                    }
+                } else
+#endif
                 if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
                     (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kGdnGroupsMax : te - tb <= 8)) {   // 0.1.75.1: te - tb <= 8
                     strata::kernels::GdnGroups gg;
@@ -3753,6 +3795,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return true;
                 };
                 auto idx_snap = [&](cudaStream_t ns) {
+                    if (recording_indirect_) return;
                     if (batch_rec_) {   // snapshot each slot's indexer tail before its first proposed row
                         for (int t = tb; t < te && !keep_rows; ++t)
                             if (t == tb || brow_[t] != brow_[t - 1])
@@ -3762,6 +3805,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
                 };
                 auto idx_append = [&](cudaStream_t ns) {
+#ifdef STRATA_RTX30_CUDA
+                    if (recording_indirect_) {
+                        auto& q = slots_[0]->qsa_states[qi];
+                        qsa_indexer_indirect(&indirect_->device->step, n, qi, idx_raw, step_ + kStepPos,
+                            kStepCount, (const float*)wikn->data, EPS, q.idx_pooled, tail_snap_b_,
+                            q.max_cells, s, rope_scaling(), false, ns);
+                        return;
+                    }
+#endif
                     if (tree_rec_) return;
                     auto make_idx_bufs = [](const QsaState& sx) -> QsaIndexerBuffers {
                         const int32_t* pt = sx.idx_pooled_shared ? sx.page_table : nullptr;
@@ -3882,7 +3934,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* e = std::getenv("STRATA_BATCH_QSA_STREAM_OPT");
                     return e != nullptr && e[0] == '0' && e[1] == '\0';
                 }();
-                bool stream_opt_ok = batch_rec_ && te > tb &&
+                bool stream_opt_ok = !recording_indirect_ && batch_rec_ && te > tb &&
                     (strata::program::batch_window_planner::qsa_stream_opt_wanted(
                         batch_qsa_stream_opt_on(), te - tb, strata::kernels::kAttnRowsMax,
                         strata::program::batch_window_planner::planner_enabled()) ||
@@ -3950,11 +4002,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // (qsa_kv_resolve has work per slot then).
                 static const bool split_attn_env = [] { const char* ev = std::getenv("STRATA_QSA_SPLIT_ATTN"); return ev != nullptr && std::atoi(ev) != 0; }();
                 const bool prefer_slot_split = batch_rec_ && slot_runs && split_attn_env && !stream_opt_ok;
-                bool rows_ok = batch_rec_ && !stream_opt_ok && !prefer_slot_split && g_batch_attn_rows &&
+                bool rows_ok = !recording_indirect_ && batch_rec_ && !stream_opt_ok && !prefer_slot_split && g_batch_attn_rows &&
                                te - tb <= (nv8211_batch_wide() ? (strata::core::kqp_parallel_or_amd_batch() ? strata::kernels::kVerifyMaxT : strata::kernels::kAttnRowsMax)   // the full window is the KQP switches'; off: 16 rows as in 0.2.33
                                                          : std::min(8, strata::kernels::kAttnRowsMax));
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 auto idx_select = [&](cudaStream_t ns) {
+#ifdef STRATA_RTX30_CUDA
+                    if (recording_indirect_) {
+                        qsa_scores_indirect(&indirect_->device->step, n, qi, slots_[0]->qsa_states[qi].idx_pooled,
+                                            qidx_, step_, max_blocks_, s, scores_, ns);
+                        qsa_block_topk(selector_op_, scores_, step_, n, max_blocks_, cap_, s, sel_, ns);
+                        return;
+                    }
+#endif
                     if (batch_rec_) {
                         const int n_rows = te - tb;
                         if (stream_opt_ok) {
@@ -4278,6 +4338,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
 #if !defined(STRATA_GPU_METAL)
+#ifdef STRATA_RTX30_CUDA
+                if (recording_indirect_) {
+                    if (!kv_append_q8_step_desc(indirect_->layers[qi], &indirect_->device->step, n,
+                                                kcur_, vcur_, NKV * HD, n, cs)) {
+                        err = "verify: batch KV append failed";
+                        return false;
+                    }
+                    appended_q8_groups = true;
+                } else
+#endif
                 if (batch_rec_ && !g_no_batch_kv
 #if defined(STRATA_USE_HIP)
                     && (strata::core::r9700_q4_active() || strata::core::kqp_amd_batch())
@@ -4438,6 +4508,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 10, grp);
                 bool qsa_gated_q8_done = false;
                 bool qsa_fused_gq = false;
+#ifdef STRATA_RTX30_CUDA
+                if (recording_indirect_) {
+                    idx_select(cs);
+                    if (cudaMemsetAsync(attn_, 0, size_t(n) * NH * HD * sizeof(float), cs) != cudaSuccess ||
+                        !qsa_decode_attn_wide(qcur_, indirect_->layers[qi], &indirect_->device->step, n,
+                                             sel_, cap_, step_, cap_, s, attn_scratch_, attn_, cs, 0,
+                                             QsaAttnWideMode::kQsaSparse)) {
+                        err = "verify: batch attention failed";
+                        return false;
+                    }
+                } else
+#endif
                 if (stream_opt_ok) {
                     if (!qsa_sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
@@ -4750,7 +4832,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         {
             const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
             const int sh9_max_n = (strata::core::kqp_cuda_active() && !strata::core::kqp_parallel_active()) ? 16 : 8;
-            if (ar_on() && !rt_has_shared_l &&
+            if (!packed_moe && ar_on() && !rt_has_shared_l &&
 #ifdef TUNDRA_WITH_LORA
                 !rt_lora_ffn.has_moe_exps(l32_ffn) &&
 #endif
@@ -4889,6 +4971,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                         w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr &&
                                         native_router_enabled() &&
                                         ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
+#endif
+#ifdef STRATA_RTX30_CUDA
+        if (packed_moe) {
+            const auto& f = kernels::cpu::expert_layout().fmt[l];
+            const auto layout = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+            if (!w_router || !w_router->data || w_router->kind != WeightKind::Bf16InF32 ||
+                !tundra::frost::pair(f.gu_type, f.d_type, f.n_embd, f.n_ff) ||
+                layout.bytes != size_t(f.bytes) || layout.up_off != size_t(f.up_off) ||
+                layout.down_off != size_t(f.down_off) || rt_has_router_l || has_gate_l) {
+                err = "verify: incompatible resident router or expert layout";
+                return false;
+            }
+            auto& p = *indirect_;
+            const FrostCacheView cache{hits_.cache_base, slot_off_d_, int(hits_.n_slots), layout.bytes, p.cache_bytes};
+            RoutePlanWideOpts opts;
+            opts.dev_err = p.error;
+            opts.flags = kWorklistAuto | frost_act_format_flag(FrostActFormat::kQ8_1_72B);
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, (const uint16_t*)w_router->data, logits_, NE, N, NE, n, cs);
+            p.frost.route(logits_, ids_, w_, n, hits_.d_res + l * NE, cache, p.list, n, cs, opts);
+            plan_fused = true;
+        } else
 #endif
         if (rsh_coop_done) {
             // Router + ScalarGate + VRAM-sorted RoutePlan + SharedGU + SwiGLU+Q8 + SharedDown already done in 1 coop launch!
@@ -5257,7 +5360,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-            if (sg_gated_[grp]) {
+            if (!packed_moe && sg_gated_[grp]) {
                 const auto& layout = strata::kernels::cpu::expert_layout();
                 const auto* fmt = layout.native && (size_t) l < layout.fmt.size() ? &layout.fmt[(size_t) l] : nullptr;
                 const operations::MoEBlockDesc op{n, {(int) K, (int) N, (int) g.n_ff},
@@ -5332,6 +5435,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
             : (uint32_t) ((l - lb_) * G + grp + 1);
 #endif
+#ifdef STRATA_RTX30_CUDA
+        if (packed_moe) {
+            auto& p = *indirect_;
+            const auto& f = kernels::cpu::expert_layout().fmt[l];
+            const auto layout = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+            constexpr auto format = FrostActFormat::kQ8_1_72B;
+            const FrostActView act{nat_xq_, format, frost_act_row_bytes(format, N), n};
+            p.frost.experts(layout, p.list, n, act, p.scratch, parts_, cs, p.error,
+                            FrostWidePolicy::kAuto, p.mapped_error);
+            if (sh9_[grp].forked) cudaStreamWaitEvent(cs, ev_join_, 0);
+            sh9_[grp] = {};
+            p.frost.combine(parts_, w_, shared_, sg_gated_[grp] ? sh_g_ : nullptr, bo_, N, n, cs,
+                            static_cast<const FrostWorklistHeader*>(p.list), p.error);
+        } else
+#endif
+        {
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
         int32_t* pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
         const int32_t* p_counts = pl;
@@ -5746,6 +5865,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                 LoopTarget::kMlp, n, cs, cd_omega_ + tb);
 #endif
+        }
         const int* control = batch_rec_ && control_rows_ ? control_rows_ + tb : nullptr;
         cvec_pre_moe(bo_ + tb * N, l, n, cs, control);
         stamp(l, 24, grp);
@@ -6013,7 +6133,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (head_ != nullptr && head_->loaded()) {
             try {
-                if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N, HT, cs);
+                if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N * HT, 1, cs);
                 if (!single_pass_head) {
                     float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
                     uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
@@ -6107,6 +6227,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+#ifdef STRATA_RTX30_CUDA
+        if (recording_indirect_) {
+            auto& p = *indirect_;
+            if (!sample_tokens_indirect(&p.device->step, T, head_logits_, n_vocab_, p.scratch,
+                                        p.frost.scratch_bytes(p.rows * 8), m_out_, cs)) {
+                err = "verify: cannot bind slot draws";
+                return false;
+            }
+            if (nan_guard_on()) logits_nonfinite_rows(head_logits_, T, (int)n_vocab_, m_nf_, cs);
+        } else
+#endif
         if (!rec_bitplane && !(!rt_has_head && head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
             if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
                 argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
@@ -8190,7 +8321,7 @@ void Verifier::ensure_head_logits(int T, bool sync) const {
     const int step = std::max(1, std::min(max_t_, strata::kernels::kVerifyMaxT));
     for (int h0 = 0; h0 < T; h0 += step) {
         const int HT = std::min(T - h0, step);
-        strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+        strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N * HT, 1, cs_);
         strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
                                      head_logits_ + (size_t) h0 * (size_t) n_vocab_,
                                      (int) N, (int) n_vocab_, HT, cs_);
@@ -8802,7 +8933,12 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
-    if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
+    // The indirect journal also rolls back the sidecar's block position.
+    int64_t journal = TS;
+#ifdef STRATA_RTX30_CUDA
+    if (slots.front()->shared_kv && slots.front()->shared_kv->batch) ++journal;
+#endif
+    if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * journal * 4) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
@@ -8810,6 +8946,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     slots_ = slots;
+#ifdef STRATA_RTX30_CUDA
+    indirect_ = slots_.front()->shared_kv ? slots_.front()->shared_kv->batch : nullptr;
+    if (indirect_ && (!indirect_->cache_bytes || !hits_.d_res || !hits_.n_slots)) indirect_ = nullptr;
+#endif
     if (control_profile_ && !control_rows_ &&
         cudaMalloc((void**)&control_rows_, sizeof(control_mask_)) != cudaSuccess) {
         err = "verify: cannot allocate control mask";
@@ -8946,6 +9086,13 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool full_logits
         bp_state_.record_batch(bk, last_rec_bitplane_ != 0);
     if (cudaGraphUpload(got, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
+#ifdef STRATA_RTX30_CUDA
+    if (recording_indirect_) {
+        ++indirect_->captures;
+        std::fprintf(stderr, "batch pool: captured width=%d full=%d resident=%d\n", S, int(full_logits), int(ar_on()));
+        return true;
+    }
+#endif
     std::string list;
     for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
     std::fprintf(stderr, "strata verify: captured the batch%s window over slots %s\n",
@@ -10057,7 +10204,8 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
-    const bool single_slot_cache = use_single_slot_cache(rows, S);
+    last_indirect_ = indirect_ready();
+    const bool single_slot_cache = !last_indirect_ && use_single_slot_cache(rows, S);
     bool batch_full = batch_needs_full_logits(rows, S) && full_solo_cache_.enabled();
     auto single_slot_key = strata::program::batch_direct_slot::make_single_slot_graph_key(
         S, hbase, ar_off_, control_profile_, batch_full);
@@ -10065,6 +10213,63 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         S, hbase, ar_off_, control_profile_, /*full_logits=*/false);
     std::vector<int> batch_exec_key;
     std::vector<int> batch_commit_key;
+#ifdef STRATA_RTX30_CUDA
+    if (last_indirect_) {
+        const int bucket = batch_bucket_for_rows(S);
+        if (bucket < S || bucket > max_t_) { err = "verify: invalid indirect width"; return false; }
+        int shape[kBatchStepMaxRows]{};
+        recording_indirect_ = true;
+        batch_exec_key = bkey_exec(shape, bucket, 0, true);
+        const bool ok = capture_batch(shape, bucket, 0, true, err);
+        recording_indirect_ = false;
+        if (!ok) return false;
+        bm_used_[batch_exec_key] = ++bm_tick_;
+        if (!indirect_->begin(rows, pos, S, bucket, shapes_of(g), false, err)) return false;
+        auto& p = *indirect_;
+        auto& d = p.current->step;
+        for (int i = 0; i < d.num_runs; ++i) {
+            const auto& r = d.runs[i];
+            const int b = r.slot_id;
+            const auto& sp = slot_sp_[b];
+            const bool pen = sp.penalty_last_n > 0 &&
+                (sp.penalty_repeat != 1.f || sp.penalty_freq != 0.f || sp.penalty_present != 0.f);
+            const int len = pen ? std::min<int>({int(slot_tail_[b].size()), sp.penalty_last_n, p.history_capacity}) : 0;
+            auto* hist = p.history + b * (p.history_capacity + p.rows);
+            if ((len && cudaMemcpyAsync(hist, slot_tail_[b].data() + slot_tail_[b].size() - len,
+                                       len * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) ||
+                (pen && cudaMemcpyAsync(hist + len, tokens + r.first_row, r.row_count * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, cs_) != cudaSuccess)) {
+                err = "verify: penalty history upload failed";
+                return false;
+            }
+            p.current->sampling[b] = {sp.logit_bias, pen ? hist : nullptr, sp.seed, uint64_t(pos[r.first_row]), sp.temperature,
+                sp.top_p, sp.min_p, sp.penalty_repeat, sp.penalty_freq, sp.penalty_present, sp.top_k, sp.min_keep,
+                pen ? std::min(sp.penalty_last_n, p.history_capacity) : 0, len, kSamplerSlotValid | (sp.greedy ? kSamplerSlotGreedy : 0u) |
+                (sp.gumbel ? kSamplerSlotGumbel : 0u), 0};
+            if (tap_dev_) {
+                auto& c = p.current->commits[b];
+                c.tap_stride_floats = int(tap_layers_.size() * g.n_embd);
+                c.dflash_tap_dev = tap_dev_ + size_t(r.first_row) * c.tap_stride_floats;
+                c.flags |= kCommitFlagHasDflashTap;
+            }
+        }
+        if (!p.upload(cs_, err)) return false;
+        if (p.hybrid && !gdn_snapshot_self_commit_wide(p.gdn, p.device->step.runs, d.num_runs, max_t_,
+                p.gdn.n_gdn_layers, p.snapshot, p.snapshot_slots, p.armed, cs_, p.error, 0,
+                p.device->epochs, p.mapped_error)) {
+            err = "verify: recurrent snapshot failed";
+            return false;
+        }
+        for (int t = S; t < bucket; ++t) {
+            h_tok_[t] = 0;
+            qsa_step_fill(h_step_ + t * kStepCount, 0, shapes_of(g));
+            std::fill_n(h_pos_ + t * g.n_head, g.n_head, 0);
+            std::fill_n(h_pos_ + max_t_ * g.n_head + t * g.n_head_kv, g.n_head_kv, 0);
+            std::fill_n(h_pos_ + max_t_ * (g.n_head + g.n_head_kv) + t * g.idx_q_heads, g.idx_q_heads, 0);
+            if (h_ple_) std::fill_n(h_ple_ + t * g.n_embd, g.n_embd, 0.f);
+        }
+    } else
+#endif
     if (single_slot_cache) {
         if (batch_full) {
             capture_oom_ = false;
@@ -10308,7 +10513,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         // rows draw from logits, the sampler's fence also retires the graph.
         bool sampled = false;
 #ifdef STRATA_RTX30_CUDA
-        if (le_ == g.n_layers && !next_ && !prof_on_ && simple_draws(rows, S)) {
+        if (!last_indirect_ && le_ == g.n_layers && !next_ && !prof_on_ && simple_draws(rows, S)) {
             if (!sample_rows(S, err)) {
                 (void) cudaStreamSynchronize(cs_);
                 (void) cudaStreamSynchronize(copy_);
@@ -10322,6 +10527,17 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
         }
         cudaStreamSynchronize(copy_);
+#ifdef STRATA_RTX30_CUDA
+        if (last_indirect_ && !indirect_->check(cs_, err)) {
+            auto& p = *indirect_;
+            if (p.hybrid) {
+                kernels::gdn_rollback_self_commit_wide(p.gdn, p.device->step.runs, p.current->step.num_runs,
+                    p.gdn.n_gdn_layers, p.snapshot, p.snapshot_slots, p.armed, cs_, p.error);
+                cudaStreamSynchronize(cs_);
+            }
+            return false;
+        }
+#endif
         if (h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {
             *(volatile uint32_t*) h_plan_err_ = 0;
             err = "verify batch: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
@@ -10330,7 +10546,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (prof_on_) collect_profile();
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
-        if (!sampled && !sample_rows(S, err)) return false;
+        if (!last_indirect_ && !sampled && !sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
         progress_at("decode");
@@ -10503,7 +10719,51 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
             c[2 + j] = j < n ? (int32_t) last_pos_b_[first + j] : -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const bool need_sync = !batch_self_commits(last_rows_, S);
+    bool need_sync = !batch_self_commits(last_rows_, S);
+#ifdef STRATA_RTX30_CUDA
+    if (last_indirect_) {
+        using namespace kernels;
+        auto& p = *indirect_;
+        need_sync = p.replay;
+        if (p.replay) {
+            const auto& g = *g_;
+            const int nr = p.current->step.num_runs;
+            for (int i = 0; i < nr; ++i) {
+                const auto& r = p.current->step.runs[i];
+                const int b = r.slot_id, n = keep[b];
+                p.current->accepted[b] = n;
+                if (n != r.row_count && ss_->ple.ready() && ple_stage()) {
+                    const size_t stride = p.side.ple_slot_stride_floats;
+                    if (cudaMemcpyAsync(slots_[b]->ple_hist, hist_snap_ + (r.first_row + n - 1) * stride,
+                                        stride * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                        err = "verify: PLE history restore failed";
+                        return false;
+                    }
+                }
+            }
+            if (cudaMemcpyAsync(p.device->accepted, p.current->accepted, sizeof(p.current->accepted),
+                                cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                !gdn_commit_slots_wide(p.gdn, p.device->step.runs, nr, qkv_L_, h_L_, gate_L_, beta_L_,
+                    max_t_, p.gdn.n_gdn_layers, cs_, p.error, 0, p.device->epochs, p.mapped_error) ||
+                (p.hybrid && !gdn_rollback_self_commit_wide(p.gdn, p.device->step.runs, nr, p.gdn.n_gdn_layers,
+                    p.snapshot, p.snapshot_slots, p.armed, cs_, p.error))) {
+                err = "verify: recurrent replay failed";
+                return false;
+            }
+            int qi = 0;
+            for (int l = 0; l < g.n_layers; ++l) {
+                if (!is_qsa_layer(g, l)) continue;
+                const auto* norm = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                if (!norm) return false;
+                auto& q = slots_[0]->qsa_states[qi];
+                qsa_indexer_indirect(&p.device->step, nr, qi, idx_raw_L_ + size_t(qi) * max_t_ * g.idx_key_dim,
+                    step_ + kStepPos, kStepCount, (const float*)norm->data, EPS, q.idx_pooled, tail_snap_b_,
+                    q.max_cells, shapes_of(g), rope_scaling(), true, cs_);
+                ++qi;
+            }
+        }
+    } else
+#endif
     if (need_sync) {   // (else the window has kept its rows)
         cudaGraphExec_t commit_exec = nullptr;
         if (last_batch_single_slot_) {
@@ -10547,6 +10807,9 @@ bool Verifier::commit_slot_prefixes_wait(std::string& err) {
         batch_commit_pending_ = false;
         batch_commit_need_sync_ = false;
         if (need_sync) {
+#ifdef STRATA_RTX30_CUDA
+            if (last_indirect_ && !indirect_->check(cs_, err)) return false;
+#endif
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) {
                 err = std::string("verify: batch commit: ") + cudaGetErrorString(se);
@@ -10667,7 +10930,7 @@ bool Verifier::sample_packed(const int* rows, int S, const int32_t* tokens, cons
     }
     const bool draw_all = simple_draws(rows, S);
     try {
-        strata::kernels::native_quantize_q8_1(head_mixed_, xq_, N, S, cs_);
+        strata::kernels::native_quantize_q8_1(head_mixed_, xq_, N * S, 1, cs_);
         strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, N, (int)n_vocab_, S, cs_);
         if (!draw_all) strata::kernels::argmax_rows(head_logits_, S, (int)n_vocab_, arg_scratch_, m_out_, cs_);
         if (nan_guard_on())

@@ -199,6 +199,7 @@
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/program/pcb.hpp"
 #ifdef STRATA_RTX30_CUDA
+#include "strata/core/batch_pool.hpp"
 #include "pcb_swap.hpp"
 #endif
 #include "strata/program/prefill_plan.hpp"
@@ -10965,7 +10966,14 @@ int main(int argc, char** argv) {
         const bool on = (v != nullptr && v[0] != '\0') ? (v[0] != '0') : (strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch());
         return batch_mtp && !piped_mtp && stages.empty() && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT && on;
     };
+#ifdef STRATA_RTX30_CUDA
+    std::unique_ptr<strata::core::BatchPool> batch_pool;
+#endif
     auto batch_max_t = [&]() -> int {
+#ifdef STRATA_RTX30_CUDA
+        if (batch_pool) return std::max(o.spec, strata::kernels::batch_bucket_for_rows(
+            batch_df2_wanted ? std::max(o.batch, 16) : o.batch));
+#endif
         if (strata::program::batch_window_planner::planner_enabled() && !piped_mtp && stages.empty() && o.batch > 0) {
             return strata::program::batch_window_planner::verifier_window_max_t(
                 o.spec, o.batch, batch_mtp, batch_df2_wanted, (int) strata::kernels::kVerifyMaxT,
@@ -11305,6 +11313,40 @@ int main(int argc, char** argv) {
                 slot_cfg_ptr = &slot_cfg;
             }
             const uint64_t full_bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, nullptr);
+#if defined(TUNDRA_FROST_RUNNER) && defined(STRATA_RTX30_CUDA)
+            const auto& formats = strata::kernels::cpu::expert_layout().fmt;
+            const bool all_frost = formats.size() >= size_t(g.n_layers) &&
+                std::all_of(formats.begin(), formats.begin() + g.n_layers, [](const auto& f) {
+                    return tundra::frost::pair(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                });
+            if (all_frost && use_shared_k && o.serve && fit >= 2 && fit <= 32 && !multi_gpu && stages.empty() &&
+                !o.vram_elastic && o.peer_device < 0 && !g_q4_add_cvec_loaded && !strata::kernels::cvec().loaded() &&
+#ifdef TUNDRA_WITH_LORA
+                !tundra::gpu_plugins::global_lora_bank().active() &&
+#endif
+#ifdef STRATA_WITH_LOOP
+                !strata::kernels::loop_adapter().loaded() &&
+#endif
+                !slot_gdn_elastic && (!batch_mtp || batch_df2_wanted) && strata::kernels::kVerifyMaxT >= 32 &&
+                g.n_layers == 40 && g.n_embd == 2048 && !strata::kernels::frost_exact_batch_parity() &&
+                strata::core::rtx30_q4_env_int("STRATA_PCB_INDIRECT", 1)) {
+                const strata::prefill::PackedFrost ops{
+                    strata::kernels::route_plan_wide_launch, strata::kernels::frost_quantize_act,
+                    strata::kernels::frost_moe_wide, strata::kernels::frost_moe_combine_wide,
+                    strata::kernels::frost_moe_wide_scratch_bytes, false};
+                auto p = std::make_unique<strata::core::BatchPool>();
+                if (p->init(g, *slot_cfg.arena, fit, main_k.shared_kv->max_pages, ops, batch_df2_wanted ? o.df2_max_batch : 0)) {
+                    slot_cfg.external_gdn = p->gdn.base;
+                    slot_cfg.external_gdn_floats = p->gdn.slot_stride_floats;
+                    p->wide_at = std::clamp(strata::core::rtx30_q4_env_int("STRATA_PCB_WIDE_AT", 9), 1, 9);
+                    batch_pool = std::move(p);
+                    std::fprintf(stderr, "batch pool: %d slots, %zu bytes per step, wide MoE from %d rows\n",
+                                 fit, sizeof(strata::core::BatchPool::Packet), batch_pool->wide_at);
+                } else {
+                    std::fprintf(stderr, "batch pool: falling back to direct slots (%s)\n", cudaGetErrorString(cudaGetLastError()));
+                }
+            }
+#endif
             const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, slot_cfg_ptr);
             if (k == 0) bytes0 = bytes;
             size_t fb0 = 0, tb0 = 0;
@@ -11424,6 +11466,9 @@ int main(int argc, char** argv) {
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
+#ifdef STRATA_RTX30_CUDA
+                if (batch_pool) slot_cfg.external_gdn = batch_pool->gdn.layer_state(b, 0);
+#endif
                 if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_cfg_ptr) == 0) {
                     strata::core::session_release(*u);
                     cudaGetLastError();
@@ -11436,6 +11481,12 @@ int main(int argc, char** argv) {
                     fit = b;
                     break;
                 }
+#ifdef STRATA_RTX30_CUDA
+                if (batch_pool && !batch_pool->bind(*u, b)) {
+                    std::fprintf(stderr, "batch pool: incompatible slot %d\n", b);
+                    return 1;
+                }
+#endif
                 if (b == 0) check_slot_budget(u.get());
                 strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
@@ -18734,6 +18785,22 @@ int main(int argc, char** argv) {
                              (long long) (g.n_layers - 1), margin, lo, hi);
             }
         }
+#ifdef STRATA_RTX30_CUDA
+        if (batch_pool && !host_res.empty()) {
+            const auto& formats = strata::kernels::cpu::expert_layout().fmt;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const int slot = host_res[l * g.n_expert + e];
+                    if (slot >= 0 && (slot >= xcache.slots() ||
+                            xcache.slot_capacity(slot) < size_t(formats[l].bytes))) {
+                        std::fprintf(stderr, "batch pool: invalid resident extent at layer %lld\n", (long long)l);
+                        return 1;
+                    }
+                }
+            }
+            batch_pool->cache_bytes = xcache.bytes();
+        }
+#endif
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
@@ -25387,6 +25454,13 @@ int main(int argc, char** argv) {
             if (!strata::core::kqp_metal_enabled() && win_cap > 8) win_cap = 8;
 #endif
             if (rotate_slots) win_cap = std::min(win_cap, batch_win_cap);
+#ifdef STRATA_RTX30_CUDA
+            if (batch_pool && ver.indirect_ready()) {
+                win_cap = batch_df2 ? std::min(batch_df2_win_cap, batch_max_t()) : batch_max_t();
+            } else if (stages.empty() && !multi_gpu && (o.pcb_fd >= 0 || rotate_slots)) {
+                win_cap = std::min(win_cap, 8);
+            }
+#endif
             // Preserve the scheduler's pressure backoff and the verifier's actual allocation.
             const auto batch_plan = linear_on ? verification_plan((int) bs.size(), win_cap, true) : exec::ExecutionPlan{};
             if (linear_on) {

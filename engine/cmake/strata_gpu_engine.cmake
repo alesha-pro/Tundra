@@ -118,7 +118,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/route_plan_wide.cu)
     set_target_properties(strata_kernels PROPERTIES STRATA_HAS_ROUTE_PLAN_WIDE ON)
   endif()
-  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE AND STRATA_WINDOW_MAX_T GREATER 8)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE AND _strata_window_max_t GREATER 8)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/vhead_q6k16.cu src/kernels/cuda/route_plan16.cu
                                           src/kernels/ampere_config.cpp)
     set_property(SOURCE src/core/verify.cpp src/program/generate.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_AMPERE_Q4_WIDE)
@@ -340,6 +340,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     if(STRATA_HAVE_Q4S_BUILD)   # the Q4S FWHT / dot parity relies on explicit rounding too
       set_source_files_properties(src/kernels/cuda/q4s_expert.cu PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     endif()
+  endif()
+
+  if(AMPERE_PROFILE STREQUAL "AMPERE_FIRST" AND STRATA_GEOMETRY STREQUAL "q4_lite"
+      AND STRATA_ENABLE_CUDA AND NOT STRATA_GEOMETRY_FILE AND _strata_window_max_t EQUAL 32)
+    # The old grouped experts and optional exact GEMV variants instantiate
+    # spilling kernels at larger widths. These entry points use scalar sizes,
+    # with no window-sized arrays crossing the TU boundary. The regular INT8
+    # tensor-core path already takes up to 32 columns in a single launch.
+    set_property(SOURCE src/kernels/cuda/iq_kernels.cu src/kernels/cuda/native_mmvq.cu
+                 src/kernels/cuda/dense_i8_tc.cu APPEND PROPERTY COMPILE_OPTIONS
+                 "-USTRATA_VERIFY_MAX_T;-DSTRATA_VERIFY_MAX_T=8")
   endif()
 
   # Qwen4-35B-A3B One-Engine Q4S (.strata S_K) GPU operator-level parity & graph-capture test (CUDA + HIP wave32)

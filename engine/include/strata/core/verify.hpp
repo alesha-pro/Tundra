@@ -56,6 +56,7 @@
 namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
 
 namespace strata::core {
+struct BatchPool;
 
 class PeerExperts;
 
@@ -384,6 +385,9 @@ public:
         }
         control_count_ = n;
     }
+    bool indirect_ready() const {
+        return indirect_ && ar_on() && !next_ && !lb_ && !staging_deferred_ && !layer_ar_.active;
+    }
     int n_slots() const { return (int) slots_.size(); }
     /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the greedy pick after it.
     bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
@@ -676,6 +680,9 @@ private:
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    BatchPool* indirect_ = nullptr;
+    bool recording_indirect_ = false;
+    bool last_indirect_ = false;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
@@ -729,6 +736,8 @@ private:
         return k;
     }
     std::vector<int> bkey_exec(const int* rows, int S, int hbase, bool full_logits) const {
+        // Negative width separates bucket keys from direct row layouts.
+        if (recording_indirect_) return {-S, int(full_logits), int(ar_on()), 0};
         std::vector<int> k = bkey(rows, S, hbase);
         k.push_back(full_logits ? 1 : 0);
         return k;

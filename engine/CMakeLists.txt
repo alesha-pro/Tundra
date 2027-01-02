@@ -134,6 +134,8 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   if(STRATA_WINDOW_MAX_T STREQUAL "auto")
     if(STRATA_BW_Q4_BUILD)
       set(_strata_window_max_t 64)
+    elseif(AMPERE_PROFILE STREQUAL "AMPERE_FIRST" AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
+      set(_strata_window_max_t 32)
     elseif(STRATA_ENABLE_HIP)
       # gfx12-only builds (the rx9070 package: gfx1200;gfx1201, the R9700's): 64 rows (Tree32, C4..C64). A build that
       # also holds other cards' code objects (an all-arch source / Windows build) keeps 16, as before.

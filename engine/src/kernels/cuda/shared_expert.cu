@@ -1194,7 +1194,7 @@ static bool launch(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1,
                 shared_gu_wmma_t32_r97_kernel<<<dim3(32u, 2u), 256u, 0, cs>>>(
                     static_cast<const uint8_t*>(nw.gate_data), static_cast<const uint8_t*>(nw.up_data),
                     xq_sub, g_sub, u_sub, nt);
-                native_swiglu_quantize_q8_1(g_sub, u_sub, nw.q8_1, 512, nt, cs);
+                native_swiglu_quantize_q8_1(g_sub, u_sub, nw.q8_1, 512 * nt, 1, cs);
                 shared_down_wmma_t32_r97_kernel<<<128u, 128u, 0, cs>>>(
                     static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(nw.q8_1), o_sub, nt);
             } else {
@@ -1205,7 +1205,7 @@ static bool launch(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1,
                     shared_down_swiglu_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
                         static_cast<const uint8_t*>(nw.down_data), g_sub, u_sub, o_sub, nt);
                 } else {
-                    native_swiglu_quantize_q8_1(g_sub, u_sub, nw.q8_1, 512, nt, cs);
+                    native_swiglu_quantize_q8_1(g_sub, u_sub, nw.q8_1, 512 * nt, 1, cs);
                     shared_down_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
                         static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(nw.q8_1), o_sub, nt);
                 }
@@ -1226,7 +1226,7 @@ static bool launch(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1,
             shared_down_swiglu_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
                 static_cast<const uint8_t*>(nw.down_data), g_sub, u_sub, o_sub, nt);
         } else {
-            native_swiglu_quantize_q8_1(g_sub, u_sub, nw.q8_1, 512, nt, cs);
+            native_swiglu_quantize_q8_1(g_sub, u_sub, nw.q8_1, 512 * nt, 1, cs);
             shared_down_wmma_r97_kernel<<<128u, 128u, 0, cs>>>(
                 static_cast<const uint8_t*>(nw.down_data), static_cast<const ShQ81Block*>(nw.q8_1), o_sub, nt);
         }
@@ -1890,8 +1890,10 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     cudaStream_t cs = (cudaStream_t) stream;
     // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
+    // Each column consists of complete Q8_1 blocks. Flatten the contiguous
+    // batch for quantization so it can exceed the legacy GEMV column count.
     if (!x_q8_1) {
-        native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+        native_quantize_q8_1(x, nw.q8_1, (int) n_embd * n_tok, 1, stream);
         x_q8_1 = nw.q8_1;
     }
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
@@ -1908,10 +1910,10 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                                            nullptr, nullptr, 0, stream)) {
         const int n_sh = (int) (n_ff * n_tok);
         if (fused_swiglu_q81_enabled()) {
-            native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+            native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff * n_tok, 1, stream);
         } else {
             native_swiglu_kernel<<<(unsigned) ((n_sh + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n_sh);
-            native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+            native_quantize_q8_1(gate, nw.q8_1, (int) n_ff * n_tok, 1, stream);
         }
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
         w64_tc_ran = true;
@@ -1994,10 +1996,10 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     const bool has_down_lora = has_loop_down_lora || has_rt_down_lora;
     const int n = (int) (n_ff * n_tok);
     if (fused_swiglu_q81_enabled() && !has_down_lora) {
-        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff * n_tok, 1, stream);
     } else {
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
-        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff * n_tok, 1, stream);
     }
     if (nw.q8_1_il != nullptr && n_tok >= 2 && native_mmvq_il_supported(nw.down_type, n_tok, (int) n_embd)) {
         native_q8_1_interleave(nw.q8_1, nw.q8_1_il, (int) n_ff, n_tok, stream);
