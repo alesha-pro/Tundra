@@ -18,6 +18,11 @@
 #include "ds4_model.hpp"
 #include "ds4_plan.hpp"
 #include "ds4_lane.hpp"
+#include "strata/kernels/control_bank.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#include "strata/kernels/control_bank.cuh"
+#include "ds4_cb_toggle.cuh"
+#endif
 #include "ds4_flow_limits.hpp"
 #include "ds4_pick_rule.hpp"
 #include "ds4_experts_rule.hpp"
@@ -728,6 +733,8 @@ struct Dev {
     float* rw_a = nullptr;
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     std::vector<void*> allocs;
+    float* cb_dirs = nullptr;
+    int* cb_en = nullptr;
     // a window's scratch, rows of up to kWin tokens (the routed experts' rows: kWin * kPicks)
     float *h = nullptr, *h2 = nullptr, *x = nullptr, *qr = nullptr, *q = nullptr, *kvr = nullptr, *ckr = nullptr,
           *cgr = nullptr, *latent = nullptr, *ikr = nullptr, *iq = nullptr, *iw = nullptr, *scores = nullptr,
@@ -1475,6 +1482,87 @@ struct Model::Impl {
     // consumed (toks) - a verify window's row t the tokens up to its own position, the drafts before it among them.
     // pen_n 0: none (no rows, the sampler calls as without).  The rows (kWin of at most kPenCap) are allocated with the
     // first request that has penalties; each pick waits for its stream, so the next one's rows never overwrite them
+    strata::kernels::ControlBank cb;
+    bool cb_loaded = false;
+    bool cb_on = true;
+    bool cb_dirty = false;
+    bool load_control_bank(std::string& err) {
+        if (o.control_bank.empty()) return true;
+        try {
+            cb = strata::kernels::ControlBank::load(o.control_bank, g.dim, g.nl, g.nl);
+        } catch (const std::exception& e) {
+            err = std::string("control bank: ") + e.what();
+            return false;
+        }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const size_t bytes = cb.directions.size() * sizeof(float);
+        const int one = 1;
+        for (Dev& d : devs) {
+            if (cudaSetDevice(d.id) != cudaSuccess) {
+                err = "control bank: cudaSetDevice failed";
+                return false;
+            }
+            void* pd = nullptr;
+            void* pe = nullptr;
+            if (cudaMalloc(&pd, bytes) != cudaSuccess) {
+                err = "control bank: cudaMalloc failed";
+                return false;
+            }
+            if (cudaMalloc(&pe, sizeof(int)) != cudaSuccess) {
+                cudaFree(pd);
+                err = "control bank: cudaMalloc failed";
+                return false;
+            }
+            d.allocs.push_back(pd);
+            d.allocs.push_back(pe);
+            d.cb_dirs = (float*) pd;
+            d.cb_en = (int*) pe;
+            if (cudaMemcpy(d.cb_dirs, cb.directions.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d.cb_en, &one, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "control bank: cudaMemcpy failed";
+                return false;
+            }
+        }
+        cb_loaded = true;
+        cb_on = true;
+        cb_dirty = false;
+        std::fprintf(stderr, "ds4: control bank loaded (dim=%d k=%d points=%d scale=%.3f post=%d)\n",
+                     cb.dim, cb.k, cb.points, cb.scale, cb.post() ? 1 : 0);
+        return true;
+#else
+        err = "control bank: CUDA only in ds4";
+        return false;
+#endif
+    }
+    bool set_control_bank_enabled(bool on) {
+        if (!cb_loaded) return true;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        std::vector<CbDevSlot> slots;
+        slots.reserve(devs.size());
+        for (Dev& d : devs) slots.push_back({d.id, d.cb_en, d.st});
+        std::string err;
+        if (!ds4_cb_toggle_devices(slots, cb_on, cb_dirty, on, err)) {
+            std::fprintf(stderr, "ds4: %s\n", err.c_str());
+            return false;
+        }
+        return true;
+#else
+        (void) on;
+        return false;
+#endif
+    }
+    void cb_project(Dev& d, int il, bool moe, bool post_site, float* buf, int T, int streams, int64_t stride, cudaStream_t s) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (!cb_loaded || il < 0 || il >= g.nl || cb.post() != post_site || T <= 0 || d.cb_dirs == nullptr) return;
+        const int pt = cb.point(il, il, moe);
+        if (pt < 0) return;
+        const float* dirs = d.cb_dirs + (size_t) pt * (size_t) cb.k * (size_t) cb.dim;
+        strata::kernels::control_project<<<dim3((unsigned) T, (unsigned) streams), 256, 0, s>>>(
+            buf, dirs, cb.dim, cb.k, cb.scale, d.cb_en, nullptr, 0, 1, stride);
+#else
+        (void) d; (void) il; (void) moe; (void) post_site; (void) buf; (void) T; (void) streams; (void) stride; (void) s;
+#endif
+    }
     int pen_n = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     static constexpr int kPenCap = 4096;
@@ -4226,6 +4314,7 @@ struct Model::Impl {
             for (size_t di = 0; di < devs.size(); ++di)
                 if ((sr.ckv[di] != nullptr || sr.ik[di] != nullptr) && devs[di].grp != sg) sr.readers.push_back((int) di);
         }
+        if (!load_control_bank(err)) return false;
         for (Group& G : groups) {
             G.ar.nm = (int) G.mem.size();
             G.ar.slots = 4;
@@ -9155,7 +9244,9 @@ struct Model::Impl {
         return true;
     }
 
-    std::string slot_identity() const {
+    uint64_t control_bank_digest() const { return cb_loaded ? cb.key(cb_on) : 0; }
+
+    std::string slot_identity_with_cb(uint64_t cb_key) const {
         const auto size_of = [](const std::string& p) {
             std::error_code ec;
             const auto s = std::filesystem::file_size(p, ec);
@@ -9173,12 +9264,15 @@ struct Model::Impl {
         // cannot validate persisted prefix slots. Keep old native slots valid.
         if (!o.kv.native()) id << " kv-format-v1=" << cache::kv_name(o.kv.window);
         if (lora_digest_ != 0) id << " lora=" << std::hex << lora_digest_ << std::dec;
+        if (cb_key != 0) id << " cb=" << std::hex << cb_key << std::dec;
         id << " ds4.txt:" << size_of(pk.dir + "/ds4.txt") << " engram.bin:" << size_of(pk.dir + "/engram.bin")
            << " tensors.txt:" << size_of(pk.dir + "/tensors.txt");
         for (size_t i = 0; i < pk.files.size(); ++i)
             id << " " << pk.files[i] << ":" << os::file_size(pk.fds[i]);
         return id.str();
     }
+
+    std::string slot_identity() const { return slot_identity_with_cb(control_bank_digest()); }
 
     size_t bounce_bytes() const {
         return (size_t) kWin * ((size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4);
@@ -13475,7 +13569,9 @@ struct Model::Impl {
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
         dump_sub(d, "h_in", l.il, p0, T, c.h, (size_t) T * H * D * 4);
+        cb_project(d, l.il, false, false, c.acc, T, 1, D, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
+        cb_project(d, l.il, false, true, c.h, T, H, (int64_t) H * D, s);
         if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, 1000 + l.il, p0, T);   // (after the attention, as the window path)
         prof_mark(d, 1);
         // the MoE
@@ -13621,7 +13717,9 @@ struct Model::Impl {
         if (c.flow) {
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err)) return false;
             if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+            cb_project(d, l.il, true, false, c.acc, T, 1, D, s);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+            cb_project(d, l.il, true, true, c.h, T, H, (int64_t) H * D, s);
             if (o.layer_hooks && !l.mtp) o.layer_hooks->after_layer(l.il, l.il, c.h, T * H, D, s);
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3);
@@ -13656,7 +13754,9 @@ struct Model::Impl {
         }
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+        cb_project(d, l.il, true, false, c.acc, T, 1, D, s);
         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+        cb_project(d, l.il, true, true, c.h, T, H, (int64_t) H * D, s);
         if (o.layer_hooks && !l.mtp) o.layer_hooks->after_layer(l.il, l.il, c.h, T * H, D, s);
         CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
         prof_mark(d, 3);
@@ -16057,8 +16157,10 @@ struct Model::Impl {
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
         if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+        cb_project(d, l.il, false, false, d.ao, T, 1, D, s);
         hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
+        cb_project(d, l.il, false, true, d.h, T, H, (int64_t) H * D, s);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
@@ -16304,8 +16406,10 @@ struct Model::Impl {
             }
             if (lead) st.experts += (int64_t) T * l.k_exp;
             if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+            cb_project(d, l.il, true, false, d.moe_out, T, 1, D, s);
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
+            cb_project(d, l.il, true, true, d.h, T, H, (int64_t) H * D, s);
             if (o.layer_hooks && !l.mtp) o.layer_hooks->after_layer(l.il, l.il, d.h, T * H, D, s);
             CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 5);
@@ -16377,8 +16481,10 @@ struct Model::Impl {
                 }
             }
             st.experts += (int64_t) T * l.k_exp;
+            cb_project(d, l.il, true, false, d.moe_out, T, 1, D, s);
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
+            cb_project(d, l.il, true, true, d.h, T, H, (int64_t) H * D, s);
             if (o.layer_hooks && !l.mtp) o.layer_hooks->after_layer(l.il, l.il, d.h, T * H, D, s);
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, l.il, p0, T);
             CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
@@ -16685,8 +16791,10 @@ struct Model::Impl {
             dbg_nf("moe_out", l.il, d.moe_out, (size_t) T * D);
             dbg_nf("sh_out", l.il, d.sh_out, (size_t) T * D);
         }
+        cb_project(d, l.il, true, false, d.moe_out, T, 1, D, s);
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
+        cb_project(d, l.il, true, true, d.h, T, H, (int64_t) H * D, s);
         if (o.layer_hooks && !l.mtp) o.layer_hooks->after_layer(l.il, l.il, d.h, T * H, D, s);
         dump_sub(d, "h_out", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, l.il, p0, T);   // (post-layer residual, as the chunk path writes it)
@@ -17274,6 +17382,14 @@ bool Model::cancelled() const { return p_->halted; }
 void Model::begin_request() { p_->begin_request(); }
 int Model::sample(float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->sample(t, tp, tk, mp, seed, counter);
+}
+bool Model::set_control_bank_enabled(bool on) { return p_->set_control_bank_enabled(on); }
+bool Model::has_control_bank() const { return p_->cb_loaded; }
+bool Model::control_bank_dirty() const { return p_->cb_dirty; }
+uint64_t Model::control_bank_key(bool enabled) const { return p_->cb_loaded ? p_->cb.key(enabled) : 0; }
+uint64_t Model::control_bank_digest() const { return p_->control_bank_digest(); }
+std::string Model::slot_identity_for_cb(bool enabled) const {
+    return p_->slot_identity_with_cb(p_->cb_loaded ? p_->cb.key(enabled) : 0);
 }
 void Model::set_penalties(int last_n, float repeat, float freq, float present) {
     const bool on = last_n > 0 && (repeat != 1.0f || freq != 0.0f || present != 0.0f);
