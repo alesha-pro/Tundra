@@ -182,6 +182,23 @@ class Live(unittest.TestCase):
             self.assertGreater(warm["cached_tokens"], cold["n"] - 32)
             self.assertLess(warm["prefill_ms"], clean["prefill_ms"] / 2)
 
+    def test_padded_tail_bucket(self):
+        # A cached prefix shifts the chunks, so a tail padded to 128 rows can end past the
+        # 512 or 1024 decode bucket while the prompt itself still fits. Walk over both edges.
+        opts = dict(max_tokens=16, reasoning_effort="low")
+        for bucket, shared in ((512, 0), (1024, 500)):
+            head = "Count the cats." + " cat" * shared
+            size = self.call([user(head + " fish")], **dict(opts, prefix_cache=False))[2]["n"]
+            for n in range(bucket - 20, bucket - 11):
+                with self.subTest(bucket=bucket, n=n):
+                    prompt = [user(head + " fish" + " dog" * (n - size))]
+                    self.call([user(head + " bird" + " dog" * 40)], **opts)
+                    msg, finish, warm = self.call(prompt, **opts)
+                    self.assertEqual(warm["n"], n)
+                    self.assertGreater(warm["cached_tokens"], shared)
+                    ref, reason, _ = self.call(prompt, **dict(opts, prefix_cache=False))
+                    self.assertEqual((msg, finish), (ref, reason))
+
     def test_sampling_and_stop(self):
         prompt = [user("Write a short story about a fish.")]
         opts = dict(temperature=0.8, top_k=32, top_p=0.9, min_p=0.01,
