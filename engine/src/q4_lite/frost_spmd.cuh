@@ -60,7 +60,8 @@ struct Local {
     FusedGrArgs output{};
     Buffer<unsigned> counters;
     std::vector<std::unique_ptr<Buffer<uint8_t>>> copies;
-    int device{},root_device{},rank{},channels{},blocks{},cap{};
+    int device=-1,root_device{},rank{},channels{},blocks{},cap{};
+    ~Local() { if(device>=0) (void)cudaSetDevice(device); }
     int begin{},end{},gdns{},qsas{};
     Buffer<uint8_t> embed;
     Buffer<uint16_t> hc_matrix,compact;
