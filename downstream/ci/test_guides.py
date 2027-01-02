@@ -18,7 +18,7 @@ LINK = re.compile(
 def check_links(root, page):
     text = page.read_text(encoding="utf-8")
     for url in LINK.findall(text):
-        if url.startswith("https://"):
+        if url.startswith(("http://", "https://")):
             continue
         name, _, fragment = url.partition("#")
         path = (page.parent / name).resolve() if name else page.resolve()
@@ -39,7 +39,7 @@ def test_readme_mirror():
 
     def relative(match):
         url = match[0]
-        if url.startswith(("https://", "#")):
+        if url.startswith(("http://", "https://", "#")):
             return url
         path, sep, anchor = url.partition("#")
         return posixpath.relpath(path, DOCS.as_posix()) + sep + anchor
