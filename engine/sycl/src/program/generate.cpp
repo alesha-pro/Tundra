@@ -1093,7 +1093,7 @@ void usage() {
                  "                       A small header binds an existing backing file to the same pack.\n"
                  "  --resident-cpu-experts  with mmap and a static profile, keep the experts the GPU cache does not\n"
                  "                       hold resident in ordinary RAM (and the prompt path's lend region as far as\n"
-                 "                       RAM allows); adaptive swaps exchange them, so none is read from the file again.\n"
+                 "                       RAM allows). Experts outside both caches may require file reads.\n"
                  "  --resident-experts   the low-RAM PC's resident mode (setup): --mmap-experts --resident-cpu-experts\n"
                  "                       with the copy page-locked when possible, 4 GiB headroom, plain mmap if it\n"
                  "                       does not fit.  Same answers as --mmap-experts for the same placement.\n"
@@ -8058,7 +8058,7 @@ int main(int argc, char **argv) try {
                          (double) src.resident_bytes() / 1073741824.0,
                          src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
                          (long long) xcache.resident(),
-                         o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
+                         o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange RAM-resident experts with the GPU cache"
                                                                 : "off");
         } else if (o.resident_soft) {
             std::fprintf(stderr, "strata generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
