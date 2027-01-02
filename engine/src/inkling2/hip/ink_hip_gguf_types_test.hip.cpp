@@ -54,14 +54,14 @@ struct Tabs {
 
 static size_t blk_bytes(int t) {
     switch (t) { case 16: return 66; case 17: return 74; case 22: return 82; case 21: return 110; case 19: return 50; case 18: return 98; case 42: return 18; case 20: return 18;
-                 case 23: return 136; case 2: return 18; case 8: return 34; case 10: return 84; case 11: return 110; case 12: return 144; case 13: return 176; case 14: return 210; }
+                 case 23: return 136; case 2: return 18; case 6: return 22; case 8: return 34; case 10: return 84; case 11: return 110; case 12: return 144; case 13: return 176; case 14: return 210; }
     return 0;
 }
-static int blk_elems(int t) { return t == 42 ? 64 : ((t == 20 || t == 2 || t == 8) ? 32 : 256); }
-static bool has_spec(int t) { return t == 16 || t == 17 || t == 22 || t == 21 || t == 19 || t == 18 || t == 42 || t == 20; }
+static int blk_elems(int t) { return t == 42 ? 64 : ((t == 20 || t == 2 || t == 6 || t == 8) ? 32 : 256); }
+static bool has_spec(int t) { return t == 16 || t == 17 || t == 22 || t == 21 || t == 19 || t == 18 || t == 42 || t == 20 || t == 6; }
 static const char* tname(int t) {
     switch (t) { case 16: return "IQ2_XXS"; case 17: return "IQ2_XS"; case 22: return "IQ2_S"; case 21: return "IQ3_S"; case 19: return "IQ1_S"; case 18: return "IQ3_XXS"; case 42: return "Q2_0";
-                 case 20: return "IQ4_NL"; case 23: return "IQ4_XS"; case 2: return "Q4_0"; case 8: return "Q8_0"; case 10: return "Q2_K"; case 11: return "Q3_K"; case 12: return "Q4_K";
+                 case 20: return "IQ4_NL"; case 23: return "IQ4_XS"; case 2: return "Q4_0"; case 6: return "Q5_0"; case 8: return "Q8_0"; case 10: return "Q2_K"; case 11: return "Q3_K"; case 12: return "Q4_K";
                  case 13: return "Q5_K"; case 14: return "Q6_K"; }
     return "?";
 }
@@ -76,6 +76,9 @@ static void ref_row(int t, const uint8_t* src, int K, const Tabs& T, double* y) 
         double* o = y + (size_t)i * blk_elems(t);
         if (t == 42) {
             for (int j = 0; j < 64; ++j) o[j] = (double)(((b[2 + j / 4] >> ((j % 4) * 2)) & 3) - 1) * d;
+        } else if (t == 6) {
+            uint32_t high = 0; std::memcpy(&high, b + 2, 4);
+            for (int j = 0; j < 32; ++j) { const int q = ((b[6 + (j % 16)] >> (j >= 16 ? 4 : 0)) & 15) | (((high >> j) & 1u) << 4); o[j] = d * (q - 16); }
         } else if (t == 16) {
             for (int ib = 0; ib < 8; ++ib) {
                 uint32_t a0, a1; std::memcpy(&a0, b + 2 + 8 * ib, 4); std::memcpy(&a1, b + 2 + 8 * ib + 4, 4);
@@ -182,7 +185,7 @@ static void make_rows(int t, int K, int N, std::mt19937& rng, std::vector<uint8_
 
 static int run_type(int t, const Tabs& T, std::mt19937& rng) {
     const int N = 96, M = 4;
-    const int K = (t == 42 || t == 20 || t == 8 || t == 2) ? 1152 : 2304;
+    const int K = (t == 42 || t == 20 || t == 8 || t == 6 || t == 2) ? 1152 : 2304;
     std::vector<uint8_t> w; size_t rb;
     make_rows(t, K, N, rng, w, rb);
     // reference rows
@@ -354,14 +357,14 @@ static int run_gemm_test(bool bench_too) {
 
 // ./ink_hip_gguf_types_test moe: the grouped MoE kernels in their tiled form (k_moe_grouped_w13_situ_wmma / k_moe_grouped_w2_wmma: WMMA on RDNA3, fdot2 on RDNA2) against the per-row kernels
 // (k_moe_grouped_w13_situ / k_moe_grouped_w2) on one synthetic GGUF expert with 100 tokens (D = 2304, inter = 1152)
-static int run_moe_test(int gt, int dt, std::mt19937& rng, bool bench_too) {
+static int run_moe_test(int gt, int dt, std::mt19937& rng, bool bench_too, bool interleaved = true) {
     const int D = 2304, inter = 1152, P = 100, NE = 128;
     std::vector<uint8_t> wgu, wdn; size_t rb_gu, rb_dn;
     make_rows(gt, D, 2 * inter, rng, wgu, rb_gu);
     make_rows(dt, inter, D, rng, wdn, rb_dn);
     const size_t dn_off = (32 + wgu.size() + 31) & ~(size_t)31;
     std::vector<uint8_t> body(dn_off + wdn.size() + 64, 0);
-    HipGgufExpertHeader hdr{0x47475546u, (uint32_t)gt, (uint32_t)dt, 1u, 1.0f, 1.0f, 1.0f, 0u};
+    HipGgufExpertHeader hdr{0x47475546u, (uint32_t)gt, (uint32_t)dt, interleaved ? 1u : 0u, 1.0f, 1.0f, 1.0f, 0u};
     std::memcpy(body.data(), &hdr, sizeof(hdr));
     std::memcpy(body.data() + 32, wgu.data(), wgu.size());
     std::memcpy(body.data() + dn_off, wdn.data(), wdn.size());
@@ -440,7 +443,12 @@ static void bench_pcie() {
 
 int main(int argc, char** argv) {
     hipDeviceProp_t dp{};
-    TCK(hipGetDeviceProperties(&dp, 0));
+    int ordinal = 0;
+    if (const char* pci = std::getenv("INK_HIP_TEST_PCI")) TCK(hipDeviceGetByPCIBusId(&ordinal, pci));
+    TCK(hipSetDevice(ordinal)); TCK(hipGetDeviceProperties(&dp, ordinal));
+    char pci_id[32]{}; TCK(hipDeviceGetPCIBusId(pci_id, sizeof(pci_id), ordinal));
+    std::printf("Actual HIP PCI %s ordinal %d\n", pci_id, ordinal);
+    if (argc > 1 && std::strcmp(argv[1], "q50") == 0 && (!gguf_type_has_hip_kernel(6) || hip_gguf_row_bytes(6, 1152) != 792)) { std::fprintf(stderr, "Q5_0 native capability/row length missing\n"); return 1; }
     std::printf("Device: %s (%s)\n", dp.name, dp.gcnArchName);
     if (argc > 1 && std::strcmp(argv[1], "bench") == 0) { bench_all(); return 0; }
     if (argc > 1 && std::strcmp(argv[1], "pcie") == 0) { bench_pcie(); return 0; }
@@ -461,7 +469,8 @@ int main(int argc, char** argv) {
     T.g3xxs.assign(iq3xxs_grid, iq3xxs_grid + 256);
     std::mt19937 rng(20261126);
     int fails = 0;
-    const int types[] = {16, 17, 22, 21, 19, 18, 42, 20, 23, 2, 8, 10, 11, 12, 13, 14};
+    if (argc > 1 && std::strcmp(argv[1], "q50") == 0) { int f = run_type(6, T, rng); f += run_moe_test(12, 6, rng, true, false); return f ? 1 : 0; }
+    const int types[] = {16, 17, 22, 21, 19, 18, 42, 20, 23, 2, 6, 8, 10, 11, 12, 13, 14};
     for (int t : types) fails += run_type(t, T, rng);
     if (fails == 0) std::printf("ALL HIP GGUF TYPE TESTS PASSED\n");
     else            std::printf("FAILED: %d\n", fails);
