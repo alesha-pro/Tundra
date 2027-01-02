@@ -2344,7 +2344,8 @@ struct Session final : TokenStream {
             if(!graph||directed||!env("GLIMMER_BUCKETS",1))return limit;
             return std::min(limit,need<=512?512:need<=1024?1024:need<=2048?2048:limit);
         };
-        int live=first_out?std::min(limit,((p+16+511)/512)*512):bucket(p+16);
+        // The last prefill block runs on this grid, so it must cover the padding too.
+        int live=first_out?std::min(limit,((p+pad+16+511)/512)*512):bucket(p+pad+16);
         auto capture_decode=[&](Rank& r){capture_round(r,live,serial);};
         // Empty splits still cost a CTA each. Follow a long prompt with a
         // growing grid instead of launching the final one for every chunk.
