@@ -27,6 +27,20 @@ class Transport(unittest.TestCase):
         self.assertEqual(args[args.index("--df2-max-batch") + 1], "3")
         self.assertEqual(args[args.index("--max-num-batched-tokens") + 1], "64")
 
+    def test_interactive_budget(self):
+        cfg = dict(args=["--batch", "4"], arch="qwen4exp_q4_lite", backend="cuda",
+                   model_name="qwen4-35b-a3b-frost3.5", pcb=True)
+        def budget(**changes):
+            args = server.engine_args({**cfg, **changes}, announce=False)
+            return [args[i + 1] for i, flag in enumerate(args) if flag == "--max-num-batched-tokens"]
+
+        self.assertEqual(budget(), ["64"])
+        self.assertEqual(budget(max_num_batched_tokens=128), ["128"])
+        self.assertEqual(budget(args=cfg["args"] + ["--max-num-batched-tokens", "256"]), ["256"])
+        for opt in (dict(pcb=False), dict(exact_batch_parity=True), dict(backend="hip"),
+                    dict(model_name="another"), dict(args=[], parallel=1)):
+            self.assertEqual(budget(**opt), [])
+
     def test_generation_and_credit(self):
         sent = []
         q = pcb.SlotQueue(0, sent.append)

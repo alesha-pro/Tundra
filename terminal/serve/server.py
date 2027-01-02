@@ -5920,8 +5920,14 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args.extend(["--df2-max-batch", str(cfg["df2_max_batch"])])
         if cfg.get("admit_strict") and "--admit-strict" not in args:
             args.append("--admit-strict")
-        if cfg.get("max_num_batched_tokens") is not None and "--max-num-batched-tokens" not in args:
-            args.extend(["--max-num-batched-tokens", str(cfg["max_num_batched_tokens"])])
+        budget = cfg.get("max_num_batched_tokens")
+        if (budget is None and "--pcb" in args and "--exact-batch-parity" not in args
+                and qwen4_kind.is_qwen4(cfg) and str(cfg.get("backend") or "cuda").lower() == "cuda"
+                and "frost" in str(cfg.get("model_name") or "").lower()):
+            # Limit the time an arriving prompt holds up active token streams.
+            budget = 64
+        if budget is not None and "--max-num-batched-tokens" not in args:
+            args.extend(["--max-num-batched-tokens", str(budget)])
     args += pool_cores_args(cfg, args)
     # Older engines and the SYCL engine can use the prompt cache but do not understand this checkpoint policy.
     if "--prompt-cache-spread" in args and binary and engine_has_text(binary, b"--prompt-cache-spread") is False:
@@ -13454,7 +13460,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="use the decode reduction order for packed FROST experts")
     ap.add_argument("--df2-max-batch", type=int, choices=range(1, 5),
                     help="limit DFlash2 to this many configured slots on one device (default 2)")
-    ap.add_argument("--max-num-batched-tokens", type=int, help="mixed decode and prefill row budget (64 or 96..2048)")
+    ap.add_argument("--max-num-batched-tokens", type=int, help="mixed decode and prefill row budget (64 or 96..2048, default 64 for CUDA Qwen4 FROST with --pcb)")
     ap.add_argument("--admit-strict", action="store_true", help="reserve the full generation at admission")
     ap.add_argument("--parallel", type=int, default=None,
                     help="request this many simultaneous engine slots without changing the saved config")
