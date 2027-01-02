@@ -148,7 +148,14 @@ def encode(patches, grid, tensors, config):
         a, b = x.float().chunk(2, -1)
         return (x.float() * cos + torch.cat((-b, a), -1) * sin).to(x.dtype)
 
-    x = linear(patches.to(table), "vision_tower.patch_embedder.patch_embedding")
+    patch_name = "vision_tower.patch_embedder.patch_embedding"
+    kernel = tensors[patch_name + ".weight"]
+    # Still images repeat the same frame twice. A folded projector already
+    # combines both temporal weights, so give it just the first frame.
+    if kernel.shape[1] * 2 == patches.shape[1]:
+        patches = patches.chunk(2, dim=1)[0].contiguous()
+    x = F.linear(patches.to(table), kernel, tensors.get(patch_name + ".bias"))
+    del kernel
     x = norm(x + pos, "vision_tower.ln_pre")[order]
     for i, kind in enumerate(cfg["layer_types"]):
         layer = f"vision_tower.layers.{i}."
@@ -176,9 +183,10 @@ def encode(patches, grid, tensors, config):
 
 
 class Vision:
-    def __init__(self, root, placement):
+    def __init__(self, root, placement, mmproj=None):
         self.root = root / "packed-int4"
         self.placement = placement
+        self.mmproj = mmproj
         self.device = None
         self.tensors = None
         self.cache = {}
@@ -212,7 +220,12 @@ class Vision:
     def _run(self, images, device):
         import torch
         if self.tensors is None:
-            self.tensors = weights(self.root, device)
+            if self.mmproj is None:
+                self.tensors = weights(self.root, device)
+            else:
+                from glimmer_mmproj import gguf_weights
+                with gguf_weights(self.mmproj, device, self.config) as tensors:
+                    self.tensors = dict(tensors)
             self.device = device
         used = {}
         rows = []
@@ -234,9 +247,13 @@ class Vision:
         try:
             import torch
             import torchvision
-            import safetensors
+            if self.mmproj is None:
+                import safetensors
         except (ImportError, OSError) as exc:
-            raise RuntimeError("image inputs need matching torch, torchvision >= 0.27 and safetensors") from exc
+            deps = "matching torch and torchvision >= 0.27"
+            if self.mmproj is None:
+                deps += " and safetensors"
+            raise RuntimeError(f"image inputs need {deps}") from exc
         with torch.inference_mode():
             device = self.device
             if device is None:

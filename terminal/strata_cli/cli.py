@@ -1034,7 +1034,7 @@ def _replace_cli_flag(args: list[str], names: tuple[str, ...], flag: str, value:
 
 _GLIMMER_SM86_VALUE_FLAGS = frozenset({
     "--model-dir", "--gguf", "--draft-gguf", "--draft-tree", "--capacity", "--max-context",
-    "--vision-device", "--lora", "--cvec", "--cvec-scale", "--cvec-layers",
+    "--vision-device", "--mmproj", "--lora", "--cvec", "--cvec-scale", "--cvec-layers",
     "--cvec-start", "--cvec-gate", "--cvec-deadline",
     "--kv-type", "--kv", "--vram-budget", "--ubatch", "--gpus", "--tp", "--gpu-ids", "--parallel",
 })
@@ -1095,7 +1095,7 @@ def _validate_glimmer_sm86_args(words: list[str], kv: str | None = None, kv_word
         val = words[i + 1]
         if not val.strip() or "\0" in val or (flag != "--cvec-scale" and val.startswith("-")):
             raise ProfileError("Check Glimmer SM86 frontend arguments", 2)
-        if flag in ("--gguf", "--draft-gguf") and Path(val).suffix != ".gguf":
+        if flag in ("--gguf", "--draft-gguf", "--mmproj") and Path(val).suffix != ".gguf":
             raise ProfileError(f"{flag} needs a .gguf file", 2)
         if flag == "--kv-type":
             if val.lower() not in kv_words and val != kv:

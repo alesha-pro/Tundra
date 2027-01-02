@@ -81,10 +81,15 @@ Keep `glimmer/sm86/tundra-glimmer-tp-probe` next to `glimmer/sm86/tundra-glimmer
 The [SM86 frontend](../../engine/src/glimmer/sm86/README.md) uses its own
 protocol. Even with GGUF weights, `--model-dir` needs a `packed-int4/`
 subdirectory with the tokenizer, chat template, model and processor
-configs, and the vision weights. Install `tokenizers` and `safetensors`
-plus a matching PyTorch and torchvision (0.27 or newer for torchvision).
-The Python requirements include Jinja2 and Pillow. The SM86 image
-reader loads `packed-int4/model-00004-of-00004.safetensors` for Vision.
+configs. Install `tokenizers` and Jinja2 for text, plus Pillow for images,
+PyTorch and matching torchvision (0.27 or newer). Packed vision also
+requires `safetensors`. The SM86 image
+reader loads `packed-int4/model-00004-of-00004.safetensors` by default.
+Use `--mmproj /path/to/mmproj.gguf` to select a Muse-Glimmer 1.5 projector.
+Both sources keep decoded weights in memory after the first image.
+Only GGUF text targets with `--mmproj` can omit the packed vision shard for
+image requests. Both sources support `--vision-device cpu`, `gpu` and `auto`.
+The image token limit and the text KV cache are unchanged.
 
 ```sh
 python engine/src/glimmer/sm86/glimmer_serve.py serve --model-dir models/glimmer \
@@ -248,8 +253,9 @@ bin/tundra serve --config coder.json --cvec models/coder/Huihui-Qwen3.8-Flash-Ne
 ### Muse-Glimmer and Nano
 
 The Linux [Glimmer](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-Uncensored-Strata) profile uses the SM86 chat completions API at
-`http://127.0.0.1:8080/v1/chat/completions`. It reads the tokenizer, template and image encoder
-from `packed-int4/` even for GGUF. Use the supplied vector or the [standalone download](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction).
+`http://127.0.0.1:8080/v1/chat/completions`. It reads the tokenizer and template from
+`packed-int4/` even for GGUF. It also reads the image encoder there unless
+you supply `--mmproj`. Use the supplied vector or the [standalone download](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction).
 The layer range is 1:51. The standard Windows runner uses the GGUF projector and has no steering.
 For packed INT4, download both packed directories, remove `--gguf` and `--draft-gguf`
 and their values from the Linux JSON, and keep `--model-dir`.

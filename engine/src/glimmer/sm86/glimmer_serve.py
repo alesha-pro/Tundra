@@ -374,7 +374,8 @@ class Runner:
             with self.vision_lock:
                 if self.vision is None:
                     from glimmer_vision import Vision
-                    self.vision = Vision(self.args.model_dir, self.args.vision_device)
+                    self.vision = Vision(self.args.model_dir, self.args.vision_device,
+                                         mmproj=self.args.mmproj)
             ids, images = self.vision.prepare(ids, urls, self.format.tok)
         if len(ids) + limit + 16 > self.args.capacity:
             fail("prompt and output exceed capacity minus 16 reserved tokens")
@@ -856,6 +857,7 @@ def main():
     parser.add_argument("--gpu-ids", dest="gpu_ids", default=None,
                         help="Comma-separated ordered CUDA device IDs (for example 2,1,0)")
     parser.add_argument("--vision-device", choices=("auto", "gpu", "cpu"), default="auto")
+    parser.add_argument("--mmproj", type=Path, help="Use a Muse-Glimmer 1.5 GGUF vision projector")
     parser.add_argument("--capacity", "--max-context", "--max-ctx", type=int,
                         help="Fixed capacity. By default the runner targets 262144 and can step down to fit")
     parser.add_argument("--no-prompt-cache", action="store_true",

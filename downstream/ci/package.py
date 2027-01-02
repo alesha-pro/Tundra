@@ -309,7 +309,7 @@ def stage(build, folder, version, archs, channel="stable", geometry=None):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / file, dest)
     if (folder / "tundra-glimmer-sm86").is_file():
-        for name in ("glimmer_protocol.py", "glimmer_serve.py", "glimmer_vision.py"):
+        for name in ("glimmer_protocol.py", "glimmer_serve.py", "glimmer_vision.py", "glimmer_mmproj.py"):
             shutil.copy2(ROOT / "engine/src/glimmer/sm86" / name, folder)
     for sub in ("strata_control", "strata_cli", "serve", "data", "bench/prompts/standard-v1"):
         shutil.copytree(
