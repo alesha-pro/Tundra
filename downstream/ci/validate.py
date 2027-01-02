@@ -241,8 +241,8 @@ def nightly_workflow(text):
     require("matrix." not in str(linux.get("if", "")), "nightly job-level matrix if is invalid")
     steps = linux["steps"]
     require(all(bool(s.get("run")) != bool(s.get("uses")) for s in steps), "nightly invalid step")
-    require(any(s.get("uses") == "actions/checkout@v4" for s in steps), "nightly checkout")
-    require(steps[-1]["uses"] == "actions/upload-artifact@v4", "nightly artifacts")
+    require(any(s.get("uses") == "actions/checkout@v7" for s in steps), "nightly checkout")
+    require(steps[-1]["uses"] == "actions/upload-artifact@v7", "nightly artifacts")
     commands = "\n".join(s.get("run", "") for s in steps)
     for cmd in ("libssl-dev", "SpillGate", "--ceiling 2.34", "--channel nightly", "package.py --scan", "SHA256SUMS", "tokenizers=="):
         require(cmd in commands, "nightly missing " + cmd)
@@ -250,7 +250,7 @@ def nightly_workflow(text):
 
     windows = data["jobs"]["windows"]
     require(windows["runs-on"] == "windows-2022", "nightly Windows runner")
-    require(windows["steps"][-1]["uses"] == "actions/upload-artifact@v4", "nightly Windows artifact")
+    require(windows["steps"][-1]["uses"] == "actions/upload-artifact@v7", "nightly Windows artifact")
     win_cmds = "\n".join(s.get("run", "") for s in windows["steps"])
     for cmd in ("ampere-first", "ampere-products", "--channel nightly", "Get-FileHash", "tundra.cmd --version"):
         require(cmd in win_cmds, "nightly Windows missing " + cmd)
