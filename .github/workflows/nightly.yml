@@ -1,5 +1,7 @@
 name: Tundra Nightly
 on:
+  push:
+    branches: [main]
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -18,9 +20,6 @@ on:
         default: true
 permissions:
   contents: read
-concurrency:
-  group: tundra-nightly-${{ github.ref }}
-  cancel-in-progress: false
 env:
   CUDA_VISIBLE_DEVICES: ""
 jobs:
@@ -48,7 +47,7 @@ jobs:
           from pathlib import Path
 
           event = os.environ.get("EVENT_NAME", "")
-          req = "both" if event == "schedule" else (os.environ.get("REQ_GEOMETRY") or "both")
+          req = "both" if event in ("push", "schedule") else (os.environ.get("REQ_GEOMETRY") or "both")
           all_legs = [
               {
                   "geometry": "q4_lite",
@@ -171,9 +170,13 @@ jobs:
           compression-level: 0
           if-no-files-found: error
   docker-smoke:
-    needs: linux
+    # Check the tip after both builds. A flash_next-only dispatch skips Windows.
+    needs: [linux, windows]
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      main_sha: ${{ steps.tip.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -191,13 +194,28 @@ jobs:
             downstream/ci/docker_smoke_linux.sh "$archive"
           done
           test "$found" -eq 1
+      # A late build must not displace a newer pending job in the publish group.
+      - name: Read main before queuing publication
+        id: tip
+        if: >-
+          github.ref == 'refs/heads/main' && needs.windows.result == 'success' &&
+          (github.event_name != 'workflow_dispatch' || (inputs.publish && inputs.geometry == 'both'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha="$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
   publish:
     needs:
       - plan
       - linux
       - windows
       - docker-smoke
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish == true) && needs.plan.outputs.full_pair == 'true'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish == true) &&
+      needs.plan.outputs.full_pair == 'true' && needs.docker-smoke.outputs.main_sha == github.sha
     concurrency:
       group: tundra-nightly-publish
       cancel-in-progress: false
@@ -236,4 +254,12 @@ jobs:
           cp "$dir/tundra-${NIGHTLY_VERSION}-windows-x86_64-cuda12.8.zip" release-assets/
           (cd release-assets && sha256sum *.tar.gz *.zip > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Publish rolling nightly pre-release with backup and rollback
-        run: downstream/ci/publish_nightly.sh
+        run: |
+          set -euo pipefail
+          # The branch may have advanced while this job waited for the publish lock.
+          sha="$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq '.object.sha')"
+          if [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::notice::Skipping superseded build $GITHUB_SHA (main is $sha)"
+            exit 0
+          fi
+          downstream/ci/publish_nightly.sh

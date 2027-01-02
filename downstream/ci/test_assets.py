@@ -115,6 +115,10 @@ def test_nightly_workflow_and_docker_smoke(tmp_path):
     text = nightly_path.read_text(encoding="utf-8")
     validate.nightly_workflow(text)
     for old, new in (
+        ("branches: [main]", "branches: [main]\n    paths-ignore: ['docs/**']"),
+        ("github.event_name == 'push' || ", ""),
+        ("needs.docker-smoke.outputs.main_sha == github.sha", "true"),
+        ("cancel-in-progress: false", "cancel-in-progress: true"),
         ("contents: read", "contents: write"),
         ("--ceiling 2.34", "--ceiling 2.35"),
         ("libssl-dev", ""),
@@ -149,7 +153,8 @@ def test_nightly_workflow_and_docker_smoke(tmp_path):
 
 
 @pytest.mark.skipif(__import__("os").name == "nt", reason="Linux workflow commands")
-def test_nightly_plan_and_release_assets(tmp_path):
+@pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
+def test_nightly_plan_and_release_assets(tmp_path, event):
     """Run the workflow's plan and packaging steps with three stand-in build artifacts."""
     import hashlib
     import os
@@ -161,7 +166,8 @@ def test_nightly_plan_and_release_assets(tmp_path):
     output = tmp_path / "plan"
     plan = next(s["run"] for s in jobs["plan"]["steps"] if s.get("id") == "plan")
     subprocess.run(["bash", "-e", "-c", plan], cwd=root, check=True,
-                   env=dict(os.environ, GITHUB_OUTPUT=str(output), EVENT_NAME="schedule"))
+                   env=dict(os.environ, GITHUB_OUTPUT=str(output), EVENT_NAME=event,
+                            REQ_GEOMETRY="both" if event == "workflow_dispatch" else ""))
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     version = values["version"]
     base = json.loads((root / "brand/brand.json").read_text())["version"]
@@ -199,8 +205,12 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
     import shutil
     import subprocess
     import sys
+    import yaml
 
     root = validate.HERE.parents[1]
+    jobs = yaml.load((root / ".github/workflows/nightly.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    read_tip = next(s["run"] for s in jobs["docker-smoke"]["steps"] if s.get("id") == "tip")
+    publish = jobs["publish"]["steps"][-1]["run"]
     term_dir = str(root / "terminal")
     if term_dir not in sys.path:
         sys.path.insert(0, term_dir)
@@ -250,7 +260,11 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
         "            path = a; i += 1\n"
         "    assert path and path.startswith('repos/alesha-pro/Tundra/'), f'bad repo path: {path}'\n"
         "    tail = path[len('repos/alesha-pro/Tundra/'):]\n"
-        "    if tail.startswith('git/ref/tags/') and method == 'GET':\n"
+        "    if tail == 'git/ref/heads/main' and method == 'GET':\n"
+        "        assert jq == '.object.sha'\n"
+        "        maybe_fail('read_main')\n"
+        "        print(os.environ['MOCK_MAIN_SHA'])\n"
+        "    elif tail.startswith('git/ref/tags/') and method == 'GET':\n"
         "        tag = tail.split('/')[-1]\n"
         "        if tag not in db['refs']:\n"
         "            sys.stderr.write('gh: Not Found (HTTP 404)\\n'); sys.exit(1)\n"
@@ -360,7 +374,7 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
             lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
         (folder / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
 
-    def run_publish(assets_dir: Path, version: str, sha: str, fail_on: str = ""):
+    def run_publish(assets_dir: Path, version: str, sha: str, fail_on: str = "", main_sha=None):
         for fc in state_dir.glob("fail_consumed*"):
             fc.unlink()
         env = dict(os.environ)
@@ -370,10 +384,12 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
         env["GH_TOKEN"] = "test-token"
         env["GH_REPO"] = "alesha-pro/Tundra"
         env["GITHUB_SHA"] = sha
+        env["MOCK_MAIN_SHA"] = main_sha or sha
         env["NIGHTLY_VERSION"] = version
         env["ASSETS_DIR"] = str(assets_dir)
         return subprocess.run(
-            [str(validate.HERE / "publish_nightly.sh")],
+            ["bash", "-e", "-c", publish],
+            cwd=root,
             env=env,
             capture_output=True,
             text=True,
@@ -469,6 +485,19 @@ def test_publish_nightly_create_replace_and_rollback(tmp_path):
     sha1b = "2" * 40
     res = run_publish(v1b_dir, "0.3.0.20261230", sha1b)
     assert res.returncode == 0, res.stderr
+    assert_updater_sees("0.3.0.20261230", sha1b)
+
+    # An older run reaching the lock late or unable to read main must not change the release.
+    tip = tmp_path / "tip"
+    subprocess.run(["bash", "-e", "-c", read_tip], check=True,
+                   env=dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", MOCK_GH_STATE=str(state_dir),
+                            GH_REPO="alesha-pro/Tundra", GITHUB_OUTPUT=str(tip), MOCK_MAIN_SHA=sha1b))
+    assert tip.read_text().strip() == f"sha={sha1b}"
+    res = run_publish(v1_dir, "0.3.0.20261230", sha1, main_sha=sha1b)
+    assert res.returncode == 0 and "Skipping superseded build" in res.stdout
+    assert_updater_sees("0.3.0.20261230", sha1b)
+    res = run_publish(v1_dir, "0.3.0.20261230", sha1, fail_on="read_main")
+    assert res.returncode != 0 and "read_main" in res.stderr
     assert_updater_sees("0.3.0.20261230", sha1b)
 
     # 4. Simulated failures during next-day replacement at EVERY critical step roll back cleanly.

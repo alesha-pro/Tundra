@@ -293,6 +293,21 @@ def test_no_nightly_release_yet(install, server):
     assert code == up.NOT_FOUND and "no nightly release" in err
 
 
+def test_same_day_nightly_installs_each_commit_once(install, server, tmp_path):
+    version = OLD + ".20270102"
+    for commit in (OLD_COMMIT, NEW_COMMIT):
+        publish(server, tmp_path, version=version, commit=commit, tag="nightly", latest=False,
+                prerelease=True, channel="nightly")
+        code, out, err = update(install, server, "--nightly", "--check", "--json")
+        assert code == 0 and json.loads(out)["update_available"], err
+        code, _, err = update(install, server, "--nightly", "--yes")
+        assert code == 0, err
+        installed = up.read_install(install)
+        assert (installed.version, installed.commit) == (version, commit)
+        code, out, err = update(install, server, "--nightly", "--check", "--json")
+        assert code == 0 and not json.loads(out)["update_available"], err
+
+
 @pytest.mark.parametrize("platform,geometry", [("linux", "q4_lite"), ("linux", "flash_next"), ("windows", "q4_lite")])
 def test_switch_channels_and_follow_installed_channel(install, server, tmp_path, monkeypatch, platform, geometry):
     """Exercise both release endpoints and the actual swap, including Windows' deferred commands."""

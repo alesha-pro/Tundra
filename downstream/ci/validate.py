@@ -224,7 +224,12 @@ def workflow(text, release):
 
 def nightly_workflow(text):
     data = yaml.load(text, Loader=yaml.BaseLoader)
-    require(set(data["on"]) == {"schedule", "workflow_dispatch"}, "nightly events")
+    require(set(data["on"]) == {"push", "schedule", "workflow_dispatch"}, "nightly events")
+    require(data["on"]["push"] == {"branches": ["main"]}, "nightly must build every push to main")
+    require("concurrency" not in data, "nightly builds must not replace queued runs")
+    inputs = data["on"]["workflow_dispatch"]["inputs"]
+    require(inputs["geometry"]["default"] == "both" and inputs["publish"]["default"] == "true",
+            "nightly dispatch defaults")
     require(set(data["jobs"]) == {"plan", "linux", "windows", "docker-smoke", "publish"}, "nightly jobs")
     require(data["permissions"] == {"contents": "read"}, "nightly permissions")
     require(data.get("env", {}).get("CUDA_VISIBLE_DEVICES") == "", "nightly CPU build")
@@ -257,6 +262,7 @@ def nightly_workflow(text):
 
     smoke = data["jobs"]["docker-smoke"]
     require(smoke["runs-on"] == "ubuntu-24.04", "nightly smoke runner")
+    require(set(smoke["needs"]) == {"linux", "windows"}, "check main after both builds")
     smoke_cmds = "\n".join(s.get("run", "") for s in smoke["steps"])
     require("docker_smoke_linux.sh" in smoke_cmds, "nightly missing docker_smoke_linux.sh")
 
@@ -265,7 +271,11 @@ def nightly_workflow(text):
     require(publish.get("permissions") == {"contents": "write"}, "nightly publish permissions")
     require(set(publish["needs"]) == {"plan", "linux", "windows", "docker-smoke"}, "nightly publish dependencies")
     require("github.ref == 'refs/heads/main'" in publish["if"], "nightly publish must use main")
+    require("github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish == true"
+            in publish["if"], "nightly publish events")
     require("full_pair == 'true'" in str(publish.get("if", "")), "nightly publish must require full pair")
+    require("needs.docker-smoke.outputs.main_sha == github.sha" in publish["if"],
+            "only queue publication for the current main commit")
     pub_conc = publish.get("concurrency") or {}
     require(
         isinstance(pub_conc, dict)
