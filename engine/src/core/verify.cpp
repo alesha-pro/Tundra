@@ -10374,7 +10374,11 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             c[2 + j] = j < t - first ? (int32_t) pos[first + j] : -1;
     }
     *(volatile uint32_t*) h_seq_ = 0;
-    *(volatile uint32_t*) h_flag_ = 0;
+    // An instrumented graph launch may wait for the GPU. In forced early mode
+    // resident batches already gathered PLE synchronously and have no CPU work.
+    const bool early_ple = early_ple_flag_mode() == 1 && ar_on() && !batch_ple_pending_ &&
+                           ss_->ple.ready() && ple_stage();
+    *(volatile uint32_t*) h_flag_ = early_ple ? 1 : 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
