@@ -12566,6 +12566,8 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             if agent:
                 messages, kw, _ = agent.apply(messages, None if tool_choice_of(req.get("tool_choice"))[0] == "none" else req.get("tools"), kw)
+            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # match /v1/messages
+                tools = None
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
