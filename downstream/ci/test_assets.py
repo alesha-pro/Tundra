@@ -140,7 +140,7 @@ def test_nightly_workflow_and_docker_smoke(tmp_path):
     subprocess.run(["bash", "-n", str(script)], check=True)
     archive = tmp_path / "tundra-0.3.0-linux-x86_64-cuda12.8.tar.gz"
     archive.write_bytes(b"")
-    done = subprocess.run([str(script), str(archive), "--dry-run"], check=True, capture_output=True, text=True)
+    done = subprocess.run(["bash", script.as_posix(), archive.as_posix(), "--dry-run"], check=True, capture_output=True, text=True)
     assert "DRY RUN: docker run" in done.stdout
     assert "nvidia/cuda:12.8.1-runtime-ubuntu22.04" in done.stdout
     script_text = script.read_text(encoding="utf-8")

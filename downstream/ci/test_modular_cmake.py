@@ -187,7 +187,7 @@ def test_ampere_closure_and_gate_wiring(tmp_path):
     gate = [line for line in run("ninja", "-C", build, "-t", "commands", "SpillGate").splitlines()
             if "modular_spills.py" in line]
     assert len(gate) == 1
-    for part in ("--cuobjdump /cuda/bin/cuobjdump", "--arch 86-real", f"--source {engine}",
+    for part in ("--cuobjdump /cuda/bin/cuobjdump", "--arch 86-real", f"--source {engine.as_posix()}",
                  "tundra_core", "plugin_registry", "core_cli_test", "plugin_registry_test"):
         assert part in gate[0], part
     assert "--report-stack-frames" not in gate[0]
