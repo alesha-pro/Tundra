@@ -2,11 +2,13 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/frost_moe_wide.hpp"
 #include "strata/kernels/route_plan_wide.hpp"
+#include "strata/quant/frost.hpp"
 #include "qwen4_adapter.hpp"
 #include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <cstdio>
 #include <cstring>
 
@@ -268,6 +270,32 @@ int main() {
         frost_act_view_valid(bad_tag) || frost_act_view_valid(null_nonzero) ||
         !frost_act_view_valid(null_zero))
       return 14;
+    // Guard signed int32 overflow on direct host calls to worklist sizing helpers.
+    constexpr int32_t kOverflowTok = 268435456;
+    const auto ov_caps = frost_worklist_caps(kOverflowTok);
+    const auto ov_view = frost_worklist_view(aligned_buf, kOverflowTok);
+    const auto max_caps = frost_worklist_caps_from_entries(std::numeric_limits<int32_t>::max());
+    if (ov_caps.cap_tok != 0 || ov_caps.cap_entries != 0 ||
+        frost_worklist_bytes(kOverflowTok) != 0u ||
+        ov_view.hdr != nullptr || ov_view.caps.cap_entries != 0 ||
+        max_caps.cap_tok != 268435456)
+      return 15;
+    // Reject out-of-range FROST codebook levels before latching active books.
+    {
+      auto bad3 = tundra::frost::defaults;
+      bad3.three[0] = -128;
+      bool threw = false;
+      try { (void)tundra::frost::books(&bad3); } catch (const std::runtime_error &) { threw = true; }
+      if (!threw) return 16;
+      auto bad4 = tundra::frost::defaults;
+      bad4.four[0] = -1;
+      threw = false;
+      try { (void)tundra::frost::books(&bad4); } catch (const std::runtime_error &) { threw = true; }
+      if (!threw) return 17;
+      const auto &ok = tundra::frost::books(&tundra::frost::defaults);
+      if (ok.three != tundra::frost::defaults.three || ok.four != tundra::frost::defaults.four)
+        return 18;
+    }
   }
-  std::puts("FROST host checks passed: geometry, alignment, worklist bounds, stride contract and entry binding");
+  std::puts("FROST host checks passed: geometry, alignment, worklist bounds, stride contract, books validation and entry binding");
 }
