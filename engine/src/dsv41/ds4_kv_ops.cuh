@@ -47,12 +47,14 @@ inline void index_score(const float* q, const float* w, const void* k, int h, in
 
 inline void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int ss,
                         const AttnRows& a, const float* sink, int h, int d, int t, float scale, float* out,
-                        cudaStream_t s, int fmt, int group = 0, const AttnScratch* scr = nullptr) {
+                        cudaStream_t s, int fmt, int group = 0, const AttnScratch* scr = nullptr,
+                        const Finish* fin = nullptr, bool* fin_done = nullptr) {
+    if (fin_done != nullptr) *fin_done = false;
     if constexpr (selectable) {
         if (fmt != kKvFp4 && fmt != kKvBf16)
             return attend(q, win, ckv, sel, ss, a, sink, h, t, scale, out, s, fmt);
     }
-    ds4::sparse_attn(q, win, ckv, sel, ss, a, sink, h, d, t, scale, out, s, fmt, group, scr);
+    ds4::sparse_attn(q, win, ckv, sel, ss, a, sink, h, d, t, scale, out, s, fmt, group, scr, fin, fin_done);
 }
 
 inline void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p, int n, int d, cudaStream_t s, int fmt) {
