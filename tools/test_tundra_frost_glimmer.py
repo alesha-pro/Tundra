@@ -1011,28 +1011,111 @@ class DenseFullKCalibratorTests(unittest.TestCase):
         self.assertEqual(events, ["enter:cuda:0", "init", "reset:cuda:0", "exit:cuda:0"])
 
         # Live fresh-process regression check when a CUDA GPU is available:
-        # calling calibrate_layer_ffn before any CUDA op must not fail on reset_peak_memory_stats.
+        # P2-B: Pass explicit indexed 'cuda:0' (and 'cuda:1' when >=2 GPUs visible) so
+        # current_device() cannot trigger _lazy_init() before calibrate_layer_ffn.
         if t.cuda.is_available():
             repo_root = str(Path(__file__).resolve().parent.parent)
-            snippet = (
-                "import torch as t; "
-                "from tools import tundra_frost_glimmer as fg; "
-                "assert not t.cuda.is_initialized(); "
-                "gen = t.Generator(device='cpu').manual_seed(12); "
-                "w_g = t.randn((128, 128), generator=gen) * 0.05; "
-                "w_u = t.randn((128, 128), generator=gen) * 0.05; "
-                "w_d = t.randn((128, 128), generator=gen) * 0.05; "
-                "x_c = t.randn((16, 128), generator=gen) * 0.5; "
-                "_, st = fg.calibrate_layer_ffn(w_g, w_u, w_d, x_c, profile='frost3.5', "
-                "device_str='cuda', fit_backend='torch', cd_passes=0, chunk_tokens=16); "
-                "assert t.cuda.is_initialized() and st['peak_vram_gib'] > 0.0; "
-                "print('FRESH_CUDA_INIT_OK', st['device'], st['peak_vram_gib'])"
-            )
             env = dict(os.environ)
             env["PYTHONPATH"] = repo_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-            proc = subprocess.run([sys.executable, "-c", snippet], capture_output=True, text=True, env=env, check=False)
-            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
-            self.assertIn("FRESH_CUDA_INIT_OK", proc.stdout)
+            target_devs = ["cuda:0"]
+            if t.cuda.device_count() >= 2:
+                target_devs.append("cuda:1")
+            for target_dev in target_devs:
+                other_idx = 1 if target_dev == "cuda:0" else 0
+                check_other = (
+                    f"assert t.cuda.max_memory_allocated({other_idx}) == 0, "
+                    f"f'other device cuda:{other_idx} allocated {{t.cuda.max_memory_allocated({other_idx})}}'; "
+                    if len(target_devs) >= 2
+                    else ""
+                )
+                snippet = (
+                    "import torch as t; "
+                    "from tools import tundra_frost_glimmer as fg; "
+                    "assert not t.cuda.is_initialized(), 'CUDA unexpectedly initialized before calibrate_layer_ffn'; "
+                    "gen = t.Generator(device='cpu').manual_seed(12); "
+                    "w_g = t.randn((128, 128), generator=gen) * 0.05; "
+                    "w_u = t.randn((128, 128), generator=gen) * 0.05; "
+                    "w_d = t.randn((128, 128), generator=gen) * 0.05; "
+                    "x_c = t.randn((16, 128), generator=gen) * 0.5; "
+                    f"_, st = fg.calibrate_layer_ffn(w_g, w_u, w_d, x_c, profile='frost3.5', "
+                    f"device_str={target_dev!r}, fit_backend='torch', cd_passes=0, chunk_tokens=16); "
+                    f"assert t.cuda.is_initialized() and st['device'] == {target_dev!r} and st['peak_vram_gib'] > 0.0; "
+                    + check_other
+                    + "print('FRESH_CUDA_INIT_OK', st['device'], st['peak_vram_gib'])"
+                )
+                proc = subprocess.run([sys.executable, "-c", snippet], capture_output=True, text=True, env=env, check=False)
+                self.assertEqual(proc.returncode, 0, msg=f"target={target_dev}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+                self.assertIn(f"FRESH_CUDA_INIT_OK {target_dev}", proc.stdout)
+
+    def test_p2_a_cuda_fitter_input_shapes_and_alignment(self):
+        # P2-A: Verify shape rejection and automatic aligned cloning for unaligned contiguous views.
+        gen = t.Generator(device="cpu").manual_seed(2028)
+        raw_w = t.randn((17 * 128 + 1,), generator=gen, dtype=t.float32) * 0.1
+        unaligned_w = raw_w[1:].view(17, 128)
+        self.assertTrue(unaligned_w.is_contiguous())
+        self.assertNotEqual(int(unaligned_w.data_ptr()) % 16, 0)
+
+        book3_np = fg.codebook_table(3, zero=True)
+        raw_b3 = t.zeros((64 * 8 + 1,), dtype=t.int8)
+        raw_b3[1:] = t.tensor(book3_np, dtype=t.int8).reshape(-1)
+        unaligned_b3 = raw_b3[1:].view(64, 8)
+        self.assertTrue(unaligned_b3.is_contiguous())
+        self.assertNotEqual(int(unaligned_b3.data_ptr()) % 8, 0)
+
+        book4_np = fg.codebook_table(4, zero=False)
+        raw_b4 = t.zeros((32 * 8 + 1,), dtype=t.int8)
+        raw_b4[1:] = t.tensor(book4_np, dtype=t.int8).reshape(-1)
+        unaligned_b4 = raw_b4[1:].view(32, 8)
+        self.assertTrue(unaligned_b4.is_contiguous())
+        self.assertNotEqual(int(unaligned_b4.data_ptr()) % 8, 0)
+
+        diag_ok = t.ones((128,), dtype=t.float32)
+
+        # Shape validation must reject malformed inputs (incl. bits=3 vs bits=4 book mismatch) before FFI.
+        with self.assertRaises(ValueError):
+            fg._prepare_cuda_fitter_inputs(t.zeros((17, 64)), 3, unaligned_b3, diag_ok)
+        with self.assertRaises(ValueError):
+            fg._prepare_cuda_fitter_inputs(unaligned_w, 3, t.zeros((64, 7), dtype=t.int8), diag_ok)
+        with self.assertRaises(ValueError):
+            fg._prepare_cuda_fitter_inputs(unaligned_w, 3, unaligned_b4, diag_ok)
+        with self.assertRaises(ValueError):
+            fg._prepare_cuda_fitter_inputs(unaligned_w, 4, unaligned_b3, diag_ok)
+        with self.assertRaises(ValueError):
+            fg._prepare_cuda_fitter_inputs(unaligned_w, 3, unaligned_b3, t.ones((64,)))
+        with self.assertRaises(ValueError):
+            fg._prepare_cuda_fitter_inputs(unaligned_w, 5, unaligned_b3, diag_ok)
+
+        w_c, b3_c, d_c = fg._prepare_cuda_fitter_inputs(unaligned_w, 3, unaligned_b3, diag_ok)
+        self.assertEqual(int(w_c.data_ptr()) % 16, 0)
+        self.assertEqual(int(b3_c.data_ptr()) % 8, 0)
+        self.assertEqual(int(d_c.data_ptr()) % 4, 0)
+        self.assertTrue(t.equal(w_c, unaligned_w))
+        self.assertTrue(t.equal(b3_c, unaligned_b3))
+
+        w4_c, b4_c, _ = fg._prepare_cuda_fitter_inputs(unaligned_w, 4, unaligned_b4, diag_ok)
+        self.assertEqual(int(w4_c.data_ptr()) % 16, 0)
+        self.assertEqual(int(b4_c.data_ptr()) % 8, 0)
+        self.assertTrue(t.equal(b4_c, unaligned_b4))
+
+        # Live CUDA GPU execution on genuinely unaligned GPU views (17x128 float + 64x8 / 32x8 int8).
+        if t.cuda.is_available() and fg._get_cuda_fitter() is not None:
+            dev = t.device("cuda", t.cuda.current_device())
+            gpu_raw_w = raw_w.to(dev)
+            gpu_unaligned_w = gpu_raw_w[1:].view(17, 128)
+            self.assertNotEqual(int(gpu_unaligned_w.data_ptr()) % 16, 0)
+            gpu_diag = diag_ok.to(dev)
+            for bits_val, raw_b, b_shape in ((3, raw_b3, (64, 8)), (4, raw_b4, (32, 8))):
+                gpu_raw_b = raw_b.to(dev)
+                gpu_unaligned_b = gpu_raw_b[1:].view(b_shape)
+                self.assertNotEqual(int(gpu_unaligned_b.data_ptr()) % 8, 0)
+                q_u, c_u, tid_u, s_u = fg._fit_k128_block_cuda(gpu_unaligned_w, bits_val, gpu_unaligned_b, gpu_diag)
+                q_a, c_a, tid_a, s_a = fg._fit_k128_block_cuda(
+                    gpu_unaligned_w.clone(), bits_val, gpu_unaligned_b.clone(), gpu_diag
+                )
+                self.assertTrue(t.equal(q_u, q_a))
+                self.assertTrue(t.equal(c_u, c_a))
+                self.assertTrue(t.equal(tid_u, tid_a))
+                self.assertTrue(t.equal(s_u, s_a))
 
 
 if __name__ == "__main__":

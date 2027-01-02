@@ -1295,6 +1295,45 @@ def _get_cuda_fitter():
     return _CUDA_FITTER_LIB
 
 
+def _prepare_cuda_fitter_inputs(w_block, bits: int, book_t, diag_weights=None, device=None):
+    """Validate shapes and enforce float4 (16B) / uint2 (8B) / float (4B) pointer alignment."""
+    import torch as t
+
+    if int(bits) not in (3, 4):
+        raise ValueError(f"CUDA K128 fitter supports bits in (3, 4), got {bits}")
+    if w_block.ndim != 2 or int(w_block.shape[0]) <= 0 or int(w_block.shape[1]) != 128:
+        raise ValueError(f"CUDA K128 fitter requires w_block shape (N>0, 128), got {tuple(w_block.shape)}")
+    expected_book_shape = (64, 8) if int(bits) == 3 else (32, 8)
+    if book_t.ndim != 2 or tuple(int(x) for x in book_t.shape) != expected_book_shape:
+        raise ValueError(
+            f"CUDA K128 fitter (bits={int(bits)}) requires book_t shape {expected_book_shape}, got {tuple(book_t.shape)}"
+        )
+    if diag_weights is not None and (diag_weights.ndim != 1 or int(diag_weights.shape[0]) != 128):
+        raise ValueError(f"CUDA K128 fitter requires diag_weights shape (128,), got {tuple(diag_weights.shape)}")
+
+    target = w_block.device if device is None else device
+    w_c = w_block.to(device=target, dtype=t.float32).contiguous()
+    if int(w_c.data_ptr()) % 16 != 0:
+        w_c = w_c.clone()
+    if int(w_c.data_ptr()) % 16 != 0:
+        raise RuntimeError(f"CUDA K128 fitter w_block pointer not 16-byte aligned: {hex(int(w_c.data_ptr()))}")
+
+    book_c = book_t.to(device=target, dtype=t.int8).contiguous()
+    if int(book_c.data_ptr()) % 8 != 0:
+        book_c = book_c.clone()
+    if int(book_c.data_ptr()) % 8 != 0:
+        raise RuntimeError(f"CUDA K128 fitter book_t pointer not 8-byte aligned: {hex(int(book_c.data_ptr()))}")
+
+    wt_c = None
+    if diag_weights is not None:
+        wt_c = diag_weights.to(device=target, dtype=t.float32).contiguous()
+        if int(wt_c.data_ptr()) % 4 != 0:
+            wt_c = wt_c.clone()
+        if int(wt_c.data_ptr()) % 4 != 0:
+            raise RuntimeError(f"CUDA K128 fitter diag_weights pointer not 4-byte aligned: {hex(int(wt_c.data_ptr()))}")
+    return w_c, book_c, wt_c
+
+
 def _fit_k128_block_cuda(w_block, bits: int, book_t, diag_weights=None, rounds: int = 2):
     """Fast CUDA half-warp K128 fitter matching _fit_k128_block on the exact indexed CUDA device."""
     import torch as t
@@ -1302,15 +1341,12 @@ def _fit_k128_block_cuda(w_block, bits: int, book_t, diag_weights=None, rounds: 
     lib = _get_cuda_fitter()
     if lib is None:
         raise RuntimeError("CUDA fitter library libtundra_frost_fit_dense.so not found")
-    n_out, k_blk = int(w_block.shape[0]), int(w_block.shape[1])
-    assert k_blk == 128
     device = _resolve_indexed_device(w_block.device)
     if device.type != "cuda":
         raise RuntimeError("_fit_k128_block_cuda requires a CUDA tensor")
     with t.cuda.device(device):
-        w_c = w_block.float().contiguous()
-        wt_c = diag_weights.to(device=device, dtype=t.float32).contiguous() if diag_weights is not None else None
-        book_c = book_t.to(device=device, dtype=t.int8).contiguous()
+        w_c, book_c, wt_c = _prepare_cuda_fitter_inputs(w_block, bits, book_t, diag_weights=diag_weights, device=device)
+        n_out = int(w_c.shape[0])
 
         q_out = t.empty((n_out, 128), device=device, dtype=t.float32)
         codes_out = t.empty((n_out, 128), device=device, dtype=t.uint8)
