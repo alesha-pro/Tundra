@@ -28,8 +28,11 @@ def engine(batch=3, groups=1, gs=0):
 
 
 class NoKeyRouting(unittest.TestCase):
-    def test_pick_slot_takes_no_key_and_nothing_remembers_one(self):
-        self.assertEqual(list(inspect.signature(StrataEngine.pick_slot).parameters), ["self", "prompt", "patience_until"])
+    def test_pick_slot_takes_no_prompt_cache_key_and_nothing_remembers_one(self):
+        # LoRA identifies the adapter whose KV can be reused, independently of prompt_cache_key.
+        params = inspect.signature(StrataEngine.pick_slot).parameters
+        self.assertEqual(list(params), ["self", "prompt", "patience_until", "lora_key"])
+        self.assertIsNone(params["lora_key"].default)
         for gone in ("note_cache_key", "cache_key_of", "_pick_slot"):
             self.assertFalse(hasattr(StrataEngine, gone), gone)
 
