@@ -60,6 +60,12 @@ Probe Group::links_for(int stage_idx) const {
     }
     return pair[stage_idx]->links();
 }
+Probe Group::column_links_for(int lane) const {
+    if (count != 4 || lane < 0 || lane >= 2 || !link[lane]) {
+        throw std::out_of_range("invalid Glimmer column lane index");
+    }
+    return link[lane]->links();
+}
 Group::~Group() {
     int original=-1;
     cudaGetDevice(&original);

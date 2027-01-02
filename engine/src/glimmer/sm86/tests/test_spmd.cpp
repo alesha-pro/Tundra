@@ -245,48 +245,90 @@ void run_width_with_changing_replays(Group& group, Rank* ranks, int nr, int m, i
     }
 }
 
-// P1-7: Validate peer/spin transport invariants without masking fallback as PASS.
-// Returns true to proceed, false if peer=1 was requested but hardware P2P is unavailable (caller should SKIP).
-bool check_transport_expectations(const char* context, bool host, const tundra::mgpu::Probe& links) {
+// P1-7: Validate peer/spin transport invariants across ALL engaged pairs and vertical links
+// without masking peer or spin fallbacks as PASS.
+// Returns true to proceed, false if requested hardware capability (peer=1 or spin=1) is unavailable (caller exits 77).
+bool check_transport_expectations(const char* context, bool host, int require_spin,
+                                  const Group& group, int nr, tundra::mgpu::Probe& out_primary) {
     const char* ns = std::getenv("TUNDRA_MGPU_NO_SPIN");
     const bool expect_no_spin = (ns && std::atoi(ns) != 0);
-    if (host && links.peer) {
-        throw std::runtime_error(std::string("P1-7 ") + context + ": host=1 requested but Transport selected peer=1");
+    if (expect_no_spin && require_spin == 1) {
+        throw std::invalid_argument(std::string("P1-7 ") + context +
+                                    ": conflicting --require-spin 1 and TUNDRA_MGPU_NO_SPIN=1");
     }
-    if (expect_no_spin && links.spin) {
-        throw std::runtime_error(std::string("P1-7 ") + context + ": TUNDRA_MGPU_NO_SPIN=1 requested but spin=1");
+    const int stages = nr / 2;
+    auto validate_probe = [&](const char* which, const tundra::mgpu::Probe& links) -> bool {
+        if (host && links.peer) {
+            throw std::runtime_error(std::string("P1-7 ") + context + " [" + which +
+                                     "]: host=1 requested but Transport selected peer=1");
+        }
+        if ((expect_no_spin || require_spin == 0) && links.spin) {
+            throw std::runtime_error(std::string("P1-7 ") + context + " [" + which +
+                                     "]: spin=0 required but Transport selected spin=1");
+        }
+        if (!host && !links.peer) {
+            std::fprintf(stderr,
+                         "SKIP %s [%s] host=0 requested_peer=1 actual_peer=0 spin=%d "
+                         "(P2P unavailable; refusing to mask fallback as PASS)\n",
+                         context, which, int(links.spin));
+            return false;
+        }
+        if (require_spin == 1 && !links.spin) {
+            std::fprintf(stderr,
+                         "SKIP %s [%s] host=%d requested_spin=1 actual_spin=0 peer=%d "
+                         "(spin unavailable; refusing to substitute DMA for spin test)\n",
+                         context, which, int(host), int(links.peer));
+            return false;
+        }
+        return true;
+    };
+    out_primary = group.links_for(0);
+    for (int s = 0; s < stages; ++s) {
+        const auto p = group.links_for(s);
+        const std::string tag = "pair[" + std::to_string(s) + "]";
+        if (!validate_probe(tag.c_str(), p)) return false;
+        if (p.peer != out_primary.peer || p.spin != out_primary.spin) {
+            throw std::runtime_error(std::string("P1-7 ") + context + ": inconsistent probe across " + tag);
+        }
     }
-    if (!host && !links.peer) {
-        std::fprintf(stderr,
-                     "SKIP %s host=0 requested_peer=1 actual_peer=0 spin=%d "
-                     "(P2P unavailable; refusing to mask fallback as PASS)\n",
-                     context, int(links.spin));
-        return false;
+    if (nr == 4) {
+        for (int lane = 0; lane < 2; ++lane) {
+            const auto col = group.column_links_for(lane);
+            const std::string tag = "link[" + std::to_string(lane) + "]";
+            if (!validate_probe(tag.c_str(), col)) return false;
+            if (col.peer != out_primary.peer || col.spin != out_primary.spin) {
+                throw std::runtime_error(std::string("P1-7 ") + context + ": inconsistent probe across " + tag);
+            }
+        }
     }
     return true;
 }
 
-Algorithm verify_sum_algo_for_width(const Group& group, const tundra::mgpu::Probe& links,
+Algorithm verify_sum_algo_for_width(const Group& group, int nr, const tundra::mgpu::Probe& links,
                                     int m, const char* context) {
-    const auto actual_algo = group.algorithm_for(0, m, m > 16);
+    const int stages = nr / 2;
+    Algorithm expected = Algorithm::UvaD2D;
     if (m == 1 && links.spin) {
-        const Algorithm exp_m1 = links.peer ? Algorithm::Posted : Algorithm::Mapped;
-        if (actual_algo != exp_m1) {
-            throw std::runtime_error(std::string("P1-7 ") + context + ": M=1 spin=1 expected " +
-                                     algo_name(exp_m1) + " got " + algo_name(actual_algo));
-        }
+        expected = links.peer ? Algorithm::Posted : Algorithm::Mapped;
     } else {
-        const Algorithm exp_dma = links.peer ? Algorithm::UvaD2D : Algorithm::PinnedDma;
-        if (actual_algo != exp_dma) {
-            throw std::runtime_error(std::string("P1-7 ") + context + ": M=" + std::to_string(m) +
-                                     " spin=" + std::to_string(int(links.spin)) + " expected " +
-                                     algo_name(exp_dma) + " got " + algo_name(actual_algo));
+        expected = links.peer ? Algorithm::UvaD2D : Algorithm::PinnedDma;
+    }
+    for (int s = 0; s < stages; ++s) {
+        const auto actual_algo = group.algorithm_for(s, m, m > 16);
+        if (actual_algo != expected) {
+            throw std::runtime_error(std::string("P1-7 ") + context + " stage=" + std::to_string(s) +
+                                     ": M=" + std::to_string(m) + " spin=" + std::to_string(int(links.spin)) +
+                                     " expected " + algo_name(expected) + " got " + algo_name(actual_algo));
         }
     }
-    return actual_algo;
+    return expected;
 }
 
-int test(bool host, bool eager, int cut = glimmer::spmd::kDefaultStageCut) {
+const char* dma_route_name(const tundra::mgpu::Probe& links) noexcept {
+    return links.peer ? "peer_dma" : "host_dma";
+}
+
+int test(bool host, bool eager, int cut = glimmer::spmd::kDefaultStageCut, int require_spin = -1) {
     // Two logical pipeline stages on the same two GPUs, with reversed
     // ordinals for the second pair. Every pair and vertical link is real.
     const std::vector<int> ids{0, 1, 1, 0};
@@ -294,16 +336,17 @@ int test(bool host, bool eager, int cut = glimmer::spmd::kDefaultStageCut) {
     tundra::mgpu::TransportConfig cfg;
     cfg.force_p2p_off = host;
     cfg.wire = tundra::mgpu::WireFormat::FP32_Strict;
+    if (require_spin == 0) cfg.allow_spin_kernels = false;
     Group group(ids, Max, cfg, cut);
     for (int i = 0; i < 4; ++i) {
         ranks[i].init(ids[i]);
         group.bind(i, ranks[i].stream, ranks[i].partial);
     }
-    const auto links = group.links_for(0);
-    if (!check_transport_expectations("test_spmd", host, links)) return 77;
-    const auto algo_m1 = verify_sum_algo_for_width(group, links, 1, "test_spmd");
-    const auto algo_m2 = verify_sum_algo_for_width(group, links, 2, "test_spmd");
-    const auto algo_m16 = verify_sum_algo_for_width(group, links, 16, "test_spmd");
+    tundra::mgpu::Probe links{};
+    if (!check_transport_expectations("test_spmd", host, require_spin, group, 4, links)) return 77;
+    const auto algo_m1 = verify_sum_algo_for_width(group, 4, links, 1, "test_spmd");
+    const auto algo_m2 = verify_sum_algo_for_width(group, 4, links, 2, "test_spmd");
+    const auto algo_m16 = verify_sum_algo_for_width(group, 4, links, 16, "test_spmd");
     const std::vector<int> widths = (cut == glimmer::spmd::kDefaultStageCut)
         ? std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 16, 64}
         : std::vector<int>{1, 16};
@@ -311,26 +354,76 @@ int test(bool host, bool eager, int cut = glimmer::spmd::kDefaultStageCut) {
         run_width_with_changing_replays(group, ranks, 4, m, cut, eager, /*replays=*/3,
                                         /*do_sum=*/true, /*do_boundary=*/true, /*do_exchange=*/true);
     }
-    std::printf("PASS mapped_requested=%d peer=%d spin=%d eager=%d cut=%d widths=%zu sum_algo_m1=%s sum_algo_m2=%s sum_algo_m16=%s\n",
+    std::printf("PASS mapped_requested=%d peer=%d spin=%d eager=%d cut=%d pairs_checked=2 cols_checked=2 "
+                "widths=%zu sum_algo_m1=%s sum_algo_m2=%s sum_algo_m16=%s dma_route=%s\n",
                 int(host), int(links.peer), int(links.spin), int(eager), cut, widths.size(),
-                algo_name(algo_m1), algo_name(algo_m2), algo_name(algo_m16));
+                algo_name(algo_m1), algo_name(algo_m2), algo_name(algo_m16), dma_route_name(links));
+    return 0;
+}
+
+// P1-10 / P1-7: Separate probe vs replay modes for initcheck diagnosis:
+//   --initcheck-mode <probe_only|replay_m1_eager|replay_m1_graph_spin|replay_m1_graph_spin_prezero|replay_m1_graph_nospin|replay_m2_graph> [host:0|1]
+int run_initcheck_mode(const std::string& mode, bool host) {
+    const int ids[2]{0, 1};
+    tundra::mgpu::TransportConfig cfg;
+    cfg.force_p2p_off = host;
+    cfg.wire = tundra::mgpu::WireFormat::FP32_Strict;
+    if (mode == "probe_only") {
+        const auto p = tundra::mgpu::probe(2, ids, cfg);
+        std::printf("INITCHECK_MODE PASS mode=probe_only host=%d peer=%d verified=%d spin=%d peer_calls=%d\n",
+                    int(host), int(p.peer), p.verified, int(p.spin), p.peer_calls);
+        return 0;
+    }
+    const bool eager = (mode == "replay_m1_eager");
+    const bool prezero = (mode == "replay_m1_graph_spin_prezero");
+    const bool nospin = (mode == "replay_m1_graph_nospin");
+    const int m = (mode == "replay_m2_graph") ? 2 : 1;
+    const int req_spin = nospin ? 0 : ((mode == "replay_m1_graph_spin" || prezero) ? 1 : -1);
+    if (!eager && !prezero && !nospin && mode != "replay_m1_graph_spin" && mode != "replay_m2_graph") {
+        throw std::invalid_argument("unknown --initcheck-mode: " + mode);
+    }
+    if (nospin) cfg.allow_spin_kernels = false;
+    Rank ranks[2];
+    Group group({0, 1}, Max, cfg);
+    for (int i = 0; i < 2; ++i) {
+        ranks[i].init(i);
+        if (prezero) {
+            check(cudaSetDevice(i), "prezero dev");
+            check(cudaMemset(ranks[i].partial, 0, size_t(H) * size_t(Max) * 4u), "prezero partial");
+            check(cudaDeviceSynchronize(), "prezero sync");
+        }
+        group.bind(i, ranks[i].stream, ranks[i].partial);
+    }
+    tundra::mgpu::Probe links{};
+    if (!check_transport_expectations(("initcheck:" + mode).c_str(), host, req_spin, group, 2, links)) return 77;
+    const auto algo = verify_sum_algo_for_width(group, 2, links, m, mode.c_str());
+    std::fprintf(stderr,
+                 "INITCHECK_MODE START mode=%s host=%d peer=%d spin=%d m=%d sum_algo=%s prezero=%d "
+                 "rank0_partial=%p rank1_partial=%p\n",
+                 mode.c_str(), int(host), int(links.peer), int(links.spin), m, algo_name(algo), int(prezero),
+                 static_cast<void*>(ranks[0].partial), static_cast<void*>(ranks[1].partial));
+    std::fflush(stderr);
+    run_width_with_changing_replays(group, ranks, 2, m, glimmer::spmd::kDefaultStageCut,
+                                    eager, /*replays=*/3, /*do_sum=*/true, /*do_boundary=*/false, /*do_exchange=*/false);
+    std::printf("INITCHECK_MODE PASS mode=%s host=%d peer=%d spin=%d m=%d sum_algo=%s prezero=%d replays=3\n",
+                mode.c_str(), int(host), int(links.peer), int(links.spin), m, algo_name(algo), int(prezero));
     return 0;
 }
 
 // P1-7 Parameterized CUDA Graph racecheck localization ladder:
-//   --localize <step> [host:0|1] [M:1|2|16|64]
+//   --localize <step> [host:0|1] [M:1|2|16|64] [--require-spin 0|1]
 // Steps:
 //   1gpu       -> single-device CUDA Graph (changing-input copy + verify on every replay)
 //   fork_join  -> 2-device CUDA Graph fork/join with zero peer exchange (exchange=none)
-//   transfer   -> 2-device CUDA Graph fork/join + 4-byte transfer only (route=transfer, verified per replay)
+//   transfer   -> 2-device CUDA Graph fork/join + 4-byte transfer only (route=transfer, dma_route=peer_dma|host_dma)
 //   sum        -> 2-device CUDA Graph fork/join + SUM (all_reduce) only (verified per replay)
-//   boundary   -> 4-rank (2-GPU) CUDA Graph fork/join + vertical boundary link only (route=boundary_link, verified per replay)
+//   boundary   -> 4-rank (2-GPU) CUDA Graph fork/join + vertical boundary link only (route=boundary_link, 7*m*H*2 B)
 //   full       -> 4-rank (2-GPU) CUDA Graph full (SUM + boundary_link + 4B transfer, verified per replay)
 //   per_device -> 2 independent per-device CUDA Graphs (no cross-device edges) + SUM (verified per replay)
 //   repeat     -> 2-device CUDA Graph SUM replayed 4x at M with changing inputs verified on every replay
 //   seq_1_2    -> 2-device CUDA Graph SUM M=1 then M=2 on same Group (transition Posted/Mapped -> UvaD2D/PinnedDma)
 //   seq_2_1    -> 2-device CUDA Graph SUM M=2 then M=1 on same Group (transition UvaD2D/PinnedDma -> Posted/Mapped)
-int localize(const std::string& step, bool host, int m) {
+int localize(const std::string& step, bool host, int m, int require_spin) {
     if (m <= 0 || m > Max) throw std::invalid_argument("invalid localize M=" + std::to_string(m));
     if (step == "1gpu") {
         Rank r;
@@ -372,28 +465,33 @@ int localize(const std::string& step, bool host, int m) {
     tundra::mgpu::TransportConfig cfg;
     cfg.force_p2p_off = host;
     cfg.wire = tundra::mgpu::WireFormat::FP32_Strict;
+    if (require_spin == 0) cfg.allow_spin_kernels = false;
     Group group(ids, Max, cfg);
     for (int i = 0; i < nr; ++i) {
         ranks[i].init(ids[i]);
         group.bind(i, ranks[i].stream, ranks[i].partial);
     }
-    const auto links = group.links_for(0);
-    if (!check_transport_expectations(("localize:" + step).c_str(), host, links)) return 77;
+    tundra::mgpu::Probe links{};
+    if (!check_transport_expectations(("localize:" + step).c_str(), host, require_spin, group, nr, links)) return 77;
 
-    const int stride = std::max(16, m);
     const size_t sum_bytes = size_t(m) * size_t(H) * 4u;
-    const size_t boundary_link_bytes = (size_t(2) * size_t(m) + size_t(5) * size_t(stride)) * size_t(H) * 2u;
+    // P1-7: Exact vertical boundary bytes across boundary(...,true,false) + boundary(...,true,true):
+    // 1 residual + 1 norm + 5 taps = 7 * m * H * 2 bytes per lane (stride only offsets base pointer).
+    const size_t boundary_link_bytes = size_t(7) * size_t(m) * size_t(H) * 2u;
     const size_t transfer_bytes = 4u;
+    const char* dma_route = dma_route_name(links);
+    const int pairs_checked = nr / 2;
+    const int cols_checked = (nr == 4) ? 2 : 0;
 
     if (step == "seq_1_2" || step == "seq_2_1") {
         const int first_m = (step == "seq_1_2") ? 1 : 2;
         const int second_m = (step == "seq_1_2") ? 2 : 1;
-        const auto algo_first = verify_sum_algo_for_width(group, links, first_m, step.c_str());
-        const auto algo_second = verify_sum_algo_for_width(group, links, second_m, step.c_str());
+        const auto algo_first = verify_sum_algo_for_width(group, 2, links, first_m, step.c_str());
+        const auto algo_second = verify_sum_algo_for_width(group, 2, links, second_m, step.c_str());
         std::fprintf(stderr,
-                     "LOCALIZE START step=%s route=sum_seq host=%d peer=%d spin=%d "
+                     "LOCALIZE START step=%s route=sum_seq host=%d peer=%d spin=%d pairs_checked=%d "
                      "m1=%d sum_bytes1=%zu sum_algo1=%s m2=%d sum_bytes2=%zu sum_algo2=%s\n",
-                     step.c_str(), int(host), int(links.peer), int(links.spin),
+                     step.c_str(), int(host), int(links.peer), int(links.spin), pairs_checked,
                      first_m, size_t(first_m) * size_t(H) * 4u, algo_name(algo_first),
                      second_m, size_t(second_m) * size_t(H) * 4u, algo_name(algo_second));
         std::fflush(stderr);
@@ -407,18 +505,20 @@ int localize(const std::string& step, bool host, int m) {
         std::fflush(stderr);
         run_width_with_changing_replays(group, ranks, 2, second_m, glimmer::spmd::kDefaultStageCut,
                                         false, 3, true, false, false);
-        std::printf("LOCALIZE PASS step=%s route=sum_seq host=%d peer=%d spin=%d "
+        std::printf("LOCALIZE PASS step=%s route=sum_seq host=%d peer=%d spin=%d pairs_checked=%d "
                     "m1=%d sum_algo1=%s m2=%d sum_algo2=%s replays_each=3\n",
-                    step.c_str(), int(host), int(links.peer), int(links.spin),
+                    step.c_str(), int(host), int(links.peer), int(links.spin), pairs_checked,
                     first_m, algo_name(algo_first), second_m, algo_name(algo_second));
         return 0;
     }
 
     if (step == "per_device") {
-        const auto actual_algo = verify_sum_algo_for_width(group, links, m, step.c_str());
+        const auto actual_algo = verify_sum_algo_for_width(group, 2, links, m, step.c_str());
         std::fprintf(stderr,
-                     "LOCALIZE START step=%s route=per_device_sum host=%d m=%d sum_bytes=%zu peer=%d spin=%d sum_algo=%s\n",
-                     step.c_str(), int(host), m, sum_bytes, int(links.peer), int(links.spin), algo_name(actual_algo));
+                     "LOCALIZE START step=%s route=per_device_sum host=%d m=%d sum_bytes=%zu peer=%d spin=%d "
+                     "pairs_checked=%d sum_algo=%s\n",
+                     step.c_str(), int(host), m, sum_bytes, int(links.peer), int(links.spin),
+                     pairs_checked, algo_name(actual_algo));
         std::fflush(stderr);
         glimmer::Graph graphs[2];
         std::thread cap[2];
@@ -461,35 +561,37 @@ int localize(const std::string& step, bool host, int m) {
             group.verify();
             verify_full_outputs(ranks, 2, m, iter, glimmer::spmd::kDefaultStageCut, true, false, false);
         }
-        std::printf("LOCALIZE PASS step=%s route=per_device_sum host=%d m=%d sum_bytes=%zu peer=%d spin=%d sum_algo=%s replays=3\n",
-                    step.c_str(), int(host), m, sum_bytes, int(links.peer), int(links.spin), algo_name(actual_algo));
+        std::printf("LOCALIZE PASS step=%s route=per_device_sum host=%d m=%d sum_bytes=%zu peer=%d spin=%d "
+                    "pairs_checked=%d sum_algo=%s replays=3\n",
+                    step.c_str(), int(host), m, sum_bytes, int(links.peer), int(links.spin),
+                    pairs_checked, algo_name(actual_algo));
         return 0;
     }
 
     const int reps = (step == "repeat") ? 4 : 3;
     if (step == "fork_join") {
         std::fprintf(stderr,
-                     "LOCALIZE START step=%s route=fork_join exchange=none host=%d m=%d peer=%d spin=%d\n",
-                     step.c_str(), int(host), m, int(links.peer), int(links.spin));
+                     "LOCALIZE START step=%s route=fork_join exchange=none host=%d m=%d peer=%d spin=%d pairs_checked=%d\n",
+                     step.c_str(), int(host), m, int(links.peer), int(links.spin), pairs_checked);
     } else if (step == "transfer") {
         std::fprintf(stderr,
-                     "LOCALIZE START step=%s route=transfer transfer_bytes=%zu host=%d m=%d peer=%d spin=%d\n",
-                     step.c_str(), transfer_bytes, int(host), m, int(links.peer), int(links.spin));
+                     "LOCALIZE START step=%s route=transfer dma_route=%s transfer_bytes=%zu host=%d m=%d peer=%d spin=%d pairs_checked=%d\n",
+                     step.c_str(), dma_route, transfer_bytes, int(host), m, int(links.peer), int(links.spin), pairs_checked);
     } else if (step == "boundary") {
         std::fprintf(stderr,
-                     "LOCALIZE START step=%s route=boundary_link link_bytes=%zu host=%d m=%d peer=%d spin=%d\n",
-                     step.c_str(), boundary_link_bytes, int(host), m, int(links.peer), int(links.spin));
+                     "LOCALIZE START step=%s route=boundary_link dma_route=%s link_bytes=%zu host=%d m=%d peer=%d spin=%d pairs_checked=%d cols_checked=%d\n",
+                     step.c_str(), dma_route, boundary_link_bytes, int(host), m, int(links.peer), int(links.spin), pairs_checked, cols_checked);
     } else if (step == "full") {
-        const auto actual_algo = verify_sum_algo_for_width(group, links, m, step.c_str());
+        const auto actual_algo = verify_sum_algo_for_width(group, nr, links, m, step.c_str());
         std::fprintf(stderr,
-                     "LOCALIZE START step=%s route=full sum_bytes=%zu sum_algo=%s link_bytes=%zu transfer_bytes=%zu host=%d m=%d peer=%d spin=%d\n",
-                     step.c_str(), sum_bytes, algo_name(actual_algo), boundary_link_bytes, transfer_bytes,
-                     int(host), m, int(links.peer), int(links.spin));
+                     "LOCALIZE START step=%s route=full sum_bytes=%zu sum_algo=%s dma_route=%s link_bytes=%zu transfer_bytes=%zu host=%d m=%d peer=%d spin=%d pairs_checked=%d cols_checked=%d\n",
+                     step.c_str(), sum_bytes, algo_name(actual_algo), dma_route, boundary_link_bytes, transfer_bytes,
+                     int(host), m, int(links.peer), int(links.spin), pairs_checked, cols_checked);
     } else {
-        const auto actual_algo = verify_sum_algo_for_width(group, links, m, step.c_str());
+        const auto actual_algo = verify_sum_algo_for_width(group, nr, links, m, step.c_str());
         std::fprintf(stderr,
-                     "LOCALIZE START step=%s route=sum sum_bytes=%zu sum_algo=%s host=%d m=%d peer=%d spin=%d\n",
-                     step.c_str(), sum_bytes, algo_name(actual_algo), int(host), m, int(links.peer), int(links.spin));
+                     "LOCALIZE START step=%s route=sum sum_bytes=%zu sum_algo=%s host=%d m=%d peer=%d spin=%d pairs_checked=%d\n",
+                     step.c_str(), sum_bytes, algo_name(actual_algo), int(host), m, int(links.peer), int(links.spin), pairs_checked);
     }
     std::fflush(stderr);
 
@@ -497,23 +599,23 @@ int localize(const std::string& step, bool host, int m) {
                                     false, reps, do_sum, do_boundary, do_exchange);
 
     if (step == "fork_join") {
-        std::printf("LOCALIZE PASS step=%s route=fork_join exchange=none host=%d m=%d peer=%d spin=%d replays=%d\n",
-                    step.c_str(), int(host), m, int(links.peer), int(links.spin), reps);
+        std::printf("LOCALIZE PASS step=%s route=fork_join exchange=none host=%d m=%d peer=%d spin=%d pairs_checked=%d replays=%d\n",
+                    step.c_str(), int(host), m, int(links.peer), int(links.spin), pairs_checked, reps);
     } else if (step == "transfer") {
-        std::printf("LOCALIZE PASS step=%s route=transfer transfer_bytes=%zu host=%d m=%d peer=%d spin=%d replays=%d\n",
-                    step.c_str(), transfer_bytes, int(host), m, int(links.peer), int(links.spin), reps);
+        std::printf("LOCALIZE PASS step=%s route=transfer dma_route=%s transfer_bytes=%zu host=%d m=%d peer=%d spin=%d pairs_checked=%d replays=%d\n",
+                    step.c_str(), dma_route, transfer_bytes, int(host), m, int(links.peer), int(links.spin), pairs_checked, reps);
     } else if (step == "boundary") {
-        std::printf("LOCALIZE PASS step=%s route=boundary_link link_bytes=%zu host=%d m=%d peer=%d spin=%d replays=%d\n",
-                    step.c_str(), boundary_link_bytes, int(host), m, int(links.peer), int(links.spin), reps);
+        std::printf("LOCALIZE PASS step=%s route=boundary_link dma_route=%s link_bytes=%zu host=%d m=%d peer=%d spin=%d pairs_checked=%d cols_checked=%d replays=%d\n",
+                    step.c_str(), dma_route, boundary_link_bytes, int(host), m, int(links.peer), int(links.spin), pairs_checked, cols_checked, reps);
     } else if (step == "full") {
         const auto actual_algo = group.algorithm_for(0, m, m > 16);
-        std::printf("LOCALIZE PASS step=%s route=full sum_bytes=%zu sum_algo=%s link_bytes=%zu transfer_bytes=%zu host=%d m=%d peer=%d spin=%d replays=%d\n",
-                    step.c_str(), sum_bytes, algo_name(actual_algo), boundary_link_bytes, transfer_bytes,
-                    int(host), m, int(links.peer), int(links.spin), reps);
+        std::printf("LOCALIZE PASS step=%s route=full sum_bytes=%zu sum_algo=%s dma_route=%s link_bytes=%zu transfer_bytes=%zu host=%d m=%d peer=%d spin=%d pairs_checked=%d cols_checked=%d replays=%d\n",
+                    step.c_str(), sum_bytes, algo_name(actual_algo), dma_route, boundary_link_bytes, transfer_bytes,
+                    int(host), m, int(links.peer), int(links.spin), pairs_checked, cols_checked, reps);
     } else {
         const auto actual_algo = group.algorithm_for(0, m, m > 16);
-        std::printf("LOCALIZE PASS step=%s route=sum sum_bytes=%zu sum_algo=%s host=%d m=%d peer=%d spin=%d replays=%d\n",
-                    step.c_str(), sum_bytes, algo_name(actual_algo), int(host), m, int(links.peer), int(links.spin), reps);
+        std::printf("LOCALIZE PASS step=%s route=sum sum_bytes=%zu sum_algo=%s host=%d m=%d peer=%d spin=%d pairs_checked=%d replays=%d\n",
+                    step.c_str(), sum_bytes, algo_name(actual_algo), int(host), m, int(links.peer), int(links.spin), pairs_checked, reps);
     }
     return 0;
 }
@@ -521,22 +623,47 @@ int localize(const std::string& step, bool host, int m) {
 
 int main(int argc, char** argv) {
     int n = 0;
-    const bool is_1gpu = (argc >= 3 && std::string(argv[1]) == "--localize" && std::string(argv[2]) == "1gpu");
+    std::vector<std::string> pos;
+    int require_spin = -1;
+    std::string localize_step;
+    std::string initcheck_mode;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--require-spin" && i + 1 < argc) {
+            const int v = std::atoi(argv[++i]);
+            if (v != 0 && v != 1) {
+                std::fprintf(stderr, "FAIL test_spmd: --require-spin expects 0 or 1\n");
+                return 2;
+            }
+            require_spin = v;
+        } else if (a == "--localize" && i + 1 < argc) {
+            localize_step = argv[++i];
+        } else if (a == "--initcheck-mode" && i + 1 < argc) {
+            initcheck_mode = argv[++i];
+        } else {
+            pos.push_back(a);
+        }
+    }
+    const bool is_1gpu = (!localize_step.empty() && localize_step == "1gpu");
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < (is_1gpu ? 1 : 2)) return 77;
     try {
         const char* env_host = std::getenv("GLIMMER_TP_HOST");
         const bool default_host = (env_host && std::atoi(env_host) != 0);
-        if (argc >= 3 && std::string(argv[1]) == "--localize") {
-            const bool host = (argc >= 4) ? (std::atoi(argv[3]) != 0) : default_host;
-            const int m = (argc >= 5) ? std::atoi(argv[4]) : 16;
-            return localize(argv[2], host, m);
+        if (!initcheck_mode.empty()) {
+            const bool host = !pos.empty() ? (std::atoi(pos[0].c_str()) != 0) : default_host;
+            return run_initcheck_mode(initcheck_mode, host);
+        }
+        if (!localize_step.empty()) {
+            const bool host = !pos.empty() ? (std::atoi(pos[0].c_str()) != 0) : default_host;
+            const int m = (pos.size() >= 2) ? std::atoi(pos[1].c_str()) : 16;
+            return localize(localize_step, host, m, require_spin);
         }
         const bool eager = std::getenv("TUNDRA_TEST_EAGER") != nullptr;
         for (bool host : {false, true}) {
-            if ((argc == 1 && !env_host) || (argc >= 2 && std::atoi(argv[1]) == int(host)) ||
-                (argc == 1 && env_host && default_host == host)) {
+            if ((pos.empty() && !env_host) || (!pos.empty() && std::atoi(pos[0].c_str()) == int(host)) ||
+                (pos.empty() && env_host && default_host == host)) {
                 for (int cut : {26, 24, 28}) {
-                    const int rc = test(host, eager, cut);
+                    const int rc = test(host, eager, cut, require_spin);
                     if (rc != 0) return rc;
                 }
             }
