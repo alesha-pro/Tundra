@@ -1651,6 +1651,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                            off, acc, err, r.cum)) {
                     if (gpu_fatal_text(err)) die_gpu_fatal(err);
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                    std::printf("ERR %s\n", err.c_str());   // (not a "cancel": the client would take the text so far for the answer)
+                    std::fflush(stdout);
+                    nan_stop = true;   // (the same end: the ERR is its last line, the conversation is dropped)
                     finish = "cancel";
                     break;
                 }
@@ -1781,6 +1784,18 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                          acts.size() + 1, a.d_acc, a.d_off);
             release(a);
         };
+        // a round that failed: a dead GPU context ends the engine, as with one conversation; else the request ends with the error -
+        // not as a "cancel", the client would take the text so far for the answer - and its conversation is dropped
+        const auto round_failed = [&](Act& a) {
+            if (gpu_fatal_text(err)) die_gpu_fatal(err);
+            std::fprintf(stderr, "ds4: request %lld: %s\n", a.r.rid, err.c_str());
+            std::printf("ERR %lld %s\n", a.r.rid, err.c_str());
+            bind(a.seq);
+            m.reset();
+            held.clear();
+            a.finish = "cancel";
+            a.done = true;
+        };
         // one round of the running requests: each writes its next token, the model makes the next ones (a plain step, its rounds with
         // drafts alone, or one multi step for several)
         const auto round_turn = [&]() {
@@ -1842,9 +1857,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
             if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
                        a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum)) {
-                std::fprintf(stderr, "ds4: %s\n", err.c_str());
-                a.finish = "cancel";
-                a.done = true;
+                round_failed(a);
             } else {
                 a.d_off += off;
                 a.d_acc += acc;
@@ -1860,11 +1873,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             // this round: a token of each
             const int nn = (int) need.size(), share = m.verify_max() / nn;
             const auto cancel_all = [&] {
-                std::fprintf(stderr, "ds4: %s\n", err.c_str());
-                for (Act* a : need) {
-                    a->finish = "cancel";
-                    a->done = true;
-                }
+                for (Act* a : need) round_failed(*a);
             };
             std::vector<std::vector<int>> drafts((size_t) nn);
             std::vector<std::vector<float>> confs((size_t) nn);
