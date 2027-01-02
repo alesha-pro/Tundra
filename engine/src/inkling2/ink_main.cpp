@@ -250,6 +250,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
 
     double t_dec0 = now_s();
     int total_gen = 0;
+    backend->reset_spec_stats();
     if (use_dspark && P == 1 && b_so.greedy()) {
         int cur_pos = prompt_len;
         while (total_gen < gen_len && cur_pos < eff_ctx) {
@@ -277,6 +278,37 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             int32_t best = 0;
             for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
             next_tok[0] = best;
+            ++total_gen;
+        }
+    } else if (use_dspark && P == 1 && !b_so.greedy() && !b_so.penalties() && backend->supports_sampled_spec()) {
+        int cur_pos = prompt_len;
+        while (total_gen < gen_len && cur_pos < eff_ctx) {
+            const int rem = std::min(gen_len - total_gen, eff_ctx - cur_pos);
+            if (rem >= 2 && cur_pos + 16 < eff_ctx) {
+                int32_t emitted[32]{};
+                int drafted = 0;
+                const uint64_t rng_seed = b_so.seed ? b_so.seed : rngs[0]();
+                const uint64_t rng_off = static_cast<uint64_t>(cur_pos) * 65537ULL + static_cast<uint64_t>(total_gen) * 131ULL;
+                const int n_emit = backend->dspark_spec_step_sampled(
+                    0, next_tok[0], cur_pos, rem,
+                    b_so.temperature, b_so.top_k, b_so.top_p, b_so.min_p,
+                    rng_seed, rng_off, emitted, &drafted, err);
+                if (n_emit < 0) { fprintf(stderr, "bench sampled spec err: %s\n", err.c_str()); return 1; }
+                if (n_emit > 0) {
+                    next_tok[0] = emitted[n_emit - 1];
+                    cur_pos += n_emit;
+                    total_gen += n_emit;
+                    continue;
+                }
+            }
+            batch.clear();
+            batch.capture_taps = true;
+            batch.push(0, cur_pos++, next_tok[0], true);
+            if (!backend->forward_batch(batch, logits.data(), nullptr, err)) {
+                fprintf(stderr, "bench decode err: %s\n", err.c_str());
+                return 1;
+            }
+            next_tok[0] = sample_logits(logits.data(), V, b_so, empty_hist, rngs[0]);
             ++total_gen;
         }
     } else if (use_dspark && P >= 2 && b_so.greedy() && backend->supports_batched_dspark()) {
@@ -485,6 +517,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
+    backend->flush_spec_stats(tps_agg, pf_s * 1000.0);
     return 0;
 }
 
@@ -1185,6 +1218,8 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
     // (b) the speculative loop, the way ink_serve.h drives it
     {
         if (!prefill()) return 1;
+        backend->reset_spec_stats();
+        const double t_spec0 = now_s();
         int32_t next = argmax_f32(logits.data(), V);
         b.assign(1, next);
         int pos = P;
@@ -1255,6 +1290,8 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         }
         printf("\n[spec-check] steps=%ld (fused %ld, draft+verify %ld, single %ld), drafted %ld, emitted %ld\n", steps, spec_steps,
                draft_steps, single_steps, drafted_sum, emitted_sum);
+        const double spec_s = std::max(1e-9, now_s() - t_spec0);
+        backend->flush_spec_stats(static_cast<double>(b.size()) / spec_s, 0.0);
         if (const char* e = std::getenv("STRATA_SPEC_CHECK_IDS"); e && e[0] == '1') {   // the generated ids, for a quality check of the answer text
             printf("[spec-check] IDS plain:");
             for (size_t i = 0; i < a1.size(); ++i) printf("%c%d", i ? ',' : ' ', a1[i]);
@@ -1555,6 +1592,10 @@ int main(int argc, char** argv) {
             cfg.bopts.spec_adapt = true;
         } else if (a == "--draft-plain") {
             cfg.bopts.spec_plain = std::atof(next().c_str());
+        } else if (a == "--draft-tree") {
+            cfg.bopts.draft_tree = std::atoi(next().c_str());
+        } else if (a == "--spec-stats") {
+            cfg.bopts.spec_stats = true;
         } else if (a == "--dspark") {
             cfg.bopts.dspark_path = next();
         } else if (a == "--no-prompt-cache") {
@@ -1635,7 +1676,9 @@ int main(int argc, char** argv) {
                    "  --info PATH [--vision VISION] [--dspark PATH]\n"
                    "  --export-tokenizer PATH OUT_DIR\n"
                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv-type|--kv auto|fp16|bf16|fp8|q8|q4|k8v8|k8v4]\n"
-                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--tp 1|2] [--fast-prefill] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv-type|--kv auto|fp16|bf16|fp8|q8|q4|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off] [--prompt-len N] [--gen N]\n"
+                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--tp 1|2] [--fast-prefill] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv-type|--kv auto|fp16|bf16|fp8|q8|q4|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off] [--draft-tree 0|1|2..24] [--spec-stats] [--prompt-len N] [--gen N]\n"
+                   "  --draft-tree 0|1|2..24   opt-in lossless hybrid linear+tree speculative decoding (default 0 = off; 1 = adaptive up to 16 nodes; 2..24 = explicit node cap; TUNDRA_INK_DRAFT_TREE / STRATA_INK_DRAFT_TREE)\n"
+                   "  --spec-stats             emit per-request [SPEC_STATS] JSON speculative telemetry summary to stderr (default off; TUNDRA_SPEC_STATS=1 / STRATA_SPEC_STATS=1)\n"
                    "  --fast-prefill   opt-in Ampere/Ada W4A8/W8A8 INT8 Tensor Core prefill + 12-warp GQA-3 FlashAttention-2 (TUNDRA_INK_FAST_PREFILL=1)\n"
                    "  --tp 1|2         2-card Tensor Parallel (12Q/4KV sharded attention + 50/50 EP MoE) with P2P and pinned host-RAM fallback (TUNDRA_INK_TP=2, TUNDRA_INK_TP_NO_P2P=1)\n"
                    "  --turbo | --turbo-max   opt-in speed presets (answers differ slightly; CUDA, HIP, Intel Arc B-series; see docs/INKLING_TURBO.md)\n"
