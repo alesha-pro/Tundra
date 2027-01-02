@@ -81,8 +81,21 @@ void Weights::load_gguf(const filesystem::path& path,bool draft){
         expect(t&&t->shape==shape,"missing or wrong shape: "+name);
         return *t;
     };
-    auto mat=[&](string key,string name,int n,int k,bool permute=false,bool embed=false){
+    if(const auto* fb=file->frost_books()){
+        frost_books_=*fb;
+        if(const auto* p=file->get("tundra.frost.profile"))frost_profile_=p->s;
+        if(const auto* m=file->get("tundra.frost.method"))frost_method_=m->s;
+    }
+    auto mat=[&](string key,string name,int n,int k,bool permute=false,bool embed=false,bool allow_frost=false){
         const auto& t=find(name+".weight",{uint64_t(k),uint64_t(n)});
+        if(allow_frost&&tundra::frost::known(t.type)){
+            expect(!permute&&!embed,"FROST tensor must be dense FFN without RoPE permutation: "+name);
+            expect(frost_books_.has_value(),"FROST weights require tundra.frost.version=1 metadata: "+name);
+            expect(tundra::frost::dense_shape(t.type,n,k),"invalid FROST dense shape: "+name);
+            has_frost_ffn_=true;
+            linear[key]={n,k,file->tensor_data(t),nullptr,nullptr,int(t.type),tundra::frost::tile_bytes(t.type),false};
+            return;
+        }
         static const set<uint32_t> allowed={8,10,11,12,13,14,16,17,18,19,21,22,23,29,42};
         if(embed){
             expect(t.type==30||t.type==12,"matrix type (expected BF16=30 or Q4_K=12): "+name);
@@ -140,9 +153,9 @@ void Weights::load_gguf(const filesystem::path& path,bool draft){
         mat(a+"self_attn.k_proj",b+"attn_k",draft?1024:256,H,!draft);
         mat(a+"self_attn.v_proj",b+"attn_v",draft?1024:256,H);
         mat(a+"self_attn.o_proj",b+"attn_output",H,4096);
-        mat(a+"mlp.gate_proj",b+"ffn_gate",I,H);
-        mat(a+"mlp.up_proj",b+"ffn_up",I,H);
-        mat(a+"mlp.down_proj",b+"ffn_down",H,I);
+        mat(a+"mlp.gate_proj",b+"ffn_gate",I,H,false,false,!draft);
+        mat(a+"mlp.up_proj",b+"ffn_up",I,H,false,false,!draft);
+        mat(a+"mlp.down_proj",b+"ffn_down",H,I,false,false,!draft);
         gain(a+"input_layernorm.weight",b+"attn_norm.weight",{H},!draft);
         gain(a+"post_attention_layernorm.weight",b+(draft?"ffn_norm.weight":"post_attention_norm.weight"),{H},!draft);
         if(draft){

@@ -1,7 +1,9 @@
 #pragma once
 #include "layout.hpp"
+#include "strata/quant/frost.hpp"
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <filesystem>
 #include <string>
@@ -25,6 +27,10 @@ class Weights {
     std::vector<std::shared_ptr<const uint8_t>> maps;
     std::map<std::string,Tensor> tensors;
     std::map<std::string,Matrix> linear;
+    std::optional<tundra::frost::Books> frost_books_;
+    std::string frost_profile_;
+    std::string frost_method_;
+    bool has_frost_ffn_=false;
     void load_gguf(const std::filesystem::path&,bool);
 public:
     Weights()=default; // target-only plans have no assistant
@@ -33,6 +39,10 @@ public:
     const auto& matrices()const{return linear;}
     const auto& views()const{return tensors;}
     const Tensor& at(const std::string& name)const{return tensors.at(name);}
+    bool has_frost()const noexcept{return has_frost_ffn_;}
+    const tundra::frost::Books* frost_books()const noexcept{return frost_books_?&*frost_books_:nullptr;}
+    const std::string& frost_profile()const noexcept{return frost_profile_;}
+    const std::string& frost_method()const noexcept{return frost_method_;}
 };
 struct Slice {int row,n,col,k;};
 struct AlignedFree {void operator()(void*)const noexcept;};

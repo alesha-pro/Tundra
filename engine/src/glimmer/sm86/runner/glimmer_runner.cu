@@ -13,6 +13,7 @@
 #include "glimmer/prefill/transport.hpp"
 #include "glimmer/weights/weights.hpp"
 #ifdef GLIMMER_GGUF
+#include "glimmer/kernels/frost_dense.cuh"
 #include "glimmer/kernels/gguf.cuh"
 #include "glimmer/prefill/fast_prefill.hpp"
 #include "glimmer/weights/gguf_tile.hpp"
@@ -513,6 +514,7 @@ struct Arena {
 #ifdef GLIMMER_GGUF
     std::unique_ptr<gguf::Compute> native;
     std::unique_ptr<prefill::FastPrefill> fast;
+    std::unique_ptr<frost::DenseCompute> frost;
 #endif
     void *pinned=nullptr;
     vector<uint8_t> host_embed;
@@ -541,6 +543,19 @@ struct Arena {
                 auto dst=alloc<uint8_t>(matrix_slice_gpu_bytes(w,slice));
                 CU(cudaMemcpy2D(dst,k*2,w.codes+(size_t(row)*w.k+col)*2,w.k*2,k*2,n,cudaMemcpyHostToDevice));
                 return {layout,dst,nullptr};
+            }
+            if(tundra::frost::known(w.ggml)){
+                require(!(row%16)&&!(n%16)&&!(col%128)&&!(k%128)&&!w.interleaved,"invalid FROST dense slice");
+                Layout fl{n,k,0,w.ggml};
+                const size_t tb=size_t(tundra::frost::tile_bytes(w.ggml));
+                const size_t src_pitch=size_t(w.k/128)*tb;
+                const size_t dst_pitch=size_t(k/128)*tb;
+                const size_t row_groups=size_t(n/16);
+                auto dst=alloc<uint8_t>(row_groups*dst_pitch);
+                const uint8_t* src=w.codes+size_t(row/16)*src_pitch+size_t(col/128)*tb;
+                if(k==w.k)CU(cudaMemcpy(dst,src,row_groups*dst_pitch,cudaMemcpyHostToDevice));
+                else CU(cudaMemcpy2D(dst,dst_pitch,src,src_pitch,dst_pitch,row_groups,cudaMemcpyHostToDevice));
+                return {fl,dst,nullptr,nullptr};
             }
             size_t pitch=w.k/256*w.bytes256,bytes=matrix_slice_gpu_bytes(w,slice);
             vector<int> order;
@@ -774,6 +789,7 @@ struct Rank: t::Linear {
     }
     bool skip_head=false,rsag=false,tune=false,canonical=true;
     bool fast_prefill=false;
+    bool has_frost_ffn=false;
     int batch=16,dp=1,allocation=0;
     int *d_wide_pos=nullptr;
     KvChoice kv_choice=KvChoice::Q8;
@@ -956,11 +972,17 @@ struct Rank: t::Linear {
         allocation=cfg.bucket=capacity;cfg.chunk=env("GLIMMER_CHUNK",256);
         w.fine=false;
 #ifdef GLIMMER_GGUF
+        has_frost_ffn=wt.has_frost();
         fast_prefill=enable_fast_prefill&&tiles;
         if(tiles||(!dr.matrices().empty()&&dr.matrices().at("fc").ggml))
             mem.native=std::make_unique<gguf::Compute>(stream);
         if(fast_prefill)
             mem.fast=std::make_unique<prefill::FastPrefill>(stream);
+        if(has_frost_ffn){
+            const auto& active_books=tundra::frost::books(wt.frost_books());
+            mem.frost=std::make_unique<frost::DenseCompute>(active_books);
+            mem.frost->prepare();
+        }
 #else
         (void)enable_fast_prefill;
         (void)active_lora;
@@ -968,7 +990,7 @@ struct Rank: t::Linear {
         embedding=mem.embed(wt.matrices().at("model.language_model.embed_tokens"));
         if(tiles){
             cfg.fused=false;
-            cfg.fast_swiglu=fast_prefill&&!use_gathered_tp&&n==1&&!active_lora&&!control.additive&&control.directions.empty();
+            cfg.fast_swiglu=fast_prefill&&!has_frost_ffn&&!use_gathered_tp&&n==1&&!active_lora&&!control.additive&&control.directions.empty();
         }
         head=mem.weight(wt.matrices().at("lm_head"),
                         use_gathered_tp?Slice{head_shard.offset,head_shard.count,0,H}:Slice{id*(V/n),V/n,0,H});
@@ -1211,6 +1233,13 @@ struct Rank: t::Linear {
     void run(l::Job& j,cudaStream_t st,bool draft=false){
 #ifdef GLIMMER_GGUF
         if(j.w[0].l.ggml){
+            if(!draft&&tundra::frost::known(j.w[0].l.ggml)){
+                if(mem.native)mem.native->forget();
+                if(mem.fast)mem.fast->forget();
+                require(mem.frost!=nullptr,"FROST dense executor not initialized");
+                mem.frost->run(j,scratch,size,st);
+                return;
+            }
             if(!draft&&fast_prefill&&mem.fast&&mem.fast->can_run(j)){
                 mem.fast->run(j,scratch,size,st);
                 return;
@@ -1253,6 +1282,13 @@ struct Rank: t::Linear {
     bool fused(int m)const{return m==16&&fuse_sum&&wire==c::Wire::BF16;}
     bool sum_norm(t::Op op,int m,t::Workspace& z,const B* post,const B* pre,
                   t::Quant quant,bool final,cudaStream_t st)override{
+        if(op==t::Op::o&&has_frost_ffn){
+            if(mem.native)mem.native->forget();
+#ifdef GLIMMER_GGUF
+            if(mem.fast)mem.fast->forget();
+#endif
+            return false;
+        }
         if((n==1||use_gathered_tp)&&head.l.ggml&&!sim&&!quant.a&&!quant.amax&&
            !cfg.directions&&!cfg.add_directions&&!cfg.residual){
             if((m==1||m==16)&&mem.native){
@@ -3056,6 +3092,8 @@ std::unique_ptr<glimmer::TokenStream> glimmer::open_stream(const string& model,c
     if(const char* dt=getenv("GLIMMER_DRAFT_TREE");dt&&*dt)
         require(parse_draft_tree(dt,tree_mode),"invalid GLIMMER_DRAFT_TREE value '"+string(dt)+"' (expected pastree or chain)");
     Weights wt(model,false);
+    if(has_active_glimmer_lora(loaded_loras)&&wt.has_frost())
+        throw InvalidArgExit2("Muse-Glimmer --lora is not supported with FROST FFN weights yet");
     Weights dr=draft.empty()?Weights{}:Weights(draft,true);
     int cap=capacity>0?std::min(capacity,262144):262144;
     auto session=std::make_unique<Session>(n,attention,wt,dr,cap,control,devices,kv_res.choice,tree_mode,loaded_loras);
@@ -3464,6 +3502,8 @@ int glimmer::runner_main(int argc,char** argv){
             return t.mode!="serial"&&!getenv("GLIMMER_TEACHER");
         });
         Weights wt(gguf_path.empty()?string(argv[1])+"/packed-int4":gguf_path,false);
+        if(active_lora&&wt.has_frost())
+            throw InvalidArgExit2("Muse-Glimmer --lora is not supported with FROST FFN weights yet");
         Weights dr=need_draft?Weights(draft_path.empty()?string(argv[1])+"/packed-int4-assistant":draft_path,true):Weights{};
         if(!gguf_path.empty())for(auto& t:tests)t.precision="a16";
         cerr<<"verified weights in "<<now()-started<<" s\n";

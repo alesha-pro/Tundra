@@ -225,6 +225,20 @@ void test_bytes_per_token_and_tp_divisors() {
     require(even_down == (6656ull / 8ull) * 20ull * 784ull, "TP4 even down_proj = 20 groups");
     require(odd_down  == (6656ull / 8ull) * 20ull * 784ull, "TP4 odd down_proj = 20 groups (phase=128, 128+4992=5120)");
     require(4ull * odd_down > full_down, "TP4 down_proj retains boundary superblocks (> full/4 per rank)");
+
+    // FROST dense 16x128 tiles have exact divisibility on TP1, TP2, TP3, and TP4 with zero boundary overhead.
+    require(weight_slice_bytes(19968, 0, 6656, 160, 0) == 1248ull * 52ull * 960ull, "FROST3 TP1 gate/up");
+    require(weight_slice_bytes(6656, 0, 19968, 161, 0) == 416ull * 156ull * 1184ull, "FROST4 TP1 down");
+    require(weight_slice_bytes(9984, 0, 6656, 160, 0) == 624ull * 52ull * 960ull, "FROST3 TP2 gate/up");
+    require(weight_slice_bytes(6656, 9984, 9984, 161, 0) == 416ull * 78ull * 1184ull, "FROST4 TP2 K-sharded down");
+    require(weight_slice_bytes(4992, 0, 6656, 160, 0) == 312ull * 52ull * 960ull, "FROST3 TP4 gate/up");
+    const uint64_t frost_tp4_down = weight_slice_bytes(6656, 4992, 4992, 161, 0);
+    require(frost_tp4_down == 416ull * 39ull * 1184ull, "FROST4 TP4 down exact 39 K128 tiles");
+    require(4ull * frost_tp4_down == weight_slice_bytes(6656, 0, 19968, 161, 0),
+            "FROST4 TP4 down has zero boundary duplication");
+    require(weight_slice_bytes(2304, 0, 19968, 161, 0) == 144ull * 156ull * 1184ull, "FROST4 TP3 rank0 down");
+    require(weight_slice_bytes(2176, 0, 19968, 161, 0) == 136ull * 156ull * 1184ull, "FROST4 TP3 rank1/2 down");
+    require(weight_slice_bytes(6656, 64, 4992, 160, 0) == 0ull, "FROST rejects non-128 col offset");
 }
 
 void test_memory_planner_and_tp4_counterexample() {

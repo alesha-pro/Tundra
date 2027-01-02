@@ -5,6 +5,7 @@
 #include "glimmer/kernels/float_norm.cuh"
 #include "glimmer/kernels/gguf.cuh"
 #include "glimmer/kernels/gguf_tile.cuh"
+#include "strata/quant/frost.hpp"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -3386,7 +3387,8 @@ bool FastPrefill::can_run(const linear::Job& j) const noexcept {
     }
     const int groups = j.w[0].l.groups();
     for (int i = 0; i < j.count; ++i) {
-        if (!j.w[i].codes || !tile_bytes(j.w[i].l.ggml) ||
+        if (!j.w[i].codes || tundra::frost::known(j.w[i].l.ggml) ||
+            !tile_bytes(j.w[i].l.ggml) ||
             (j.w[i].l.n % 16) != 0 || j.w[i].l.groups() != groups) {
             return false;
         }

@@ -4,6 +4,7 @@
 #include "glimmer/kernels/attn_paged.cuh"
 #include "glimmer/kernels/embed_q4k.cuh"
 #include "glimmer/kernels/float_norm.cuh"
+#include "glimmer/kernels/frost_dense.cuh"
 #include "glimmer/kernels/gguf.cuh"
 #include "glimmer/kernels/norm_internal.cuh"
 #include "glimmer/prefill/fast_prefill.hpp"
@@ -329,7 +330,7 @@ size_t ms_weight_gpu_bytes(const Matrix& w, Slice slice) {
     (void)col;
     (void)k;
     const size_t sz = std::max<size_t>(1, ms_slice_bytes(w, slice));
-    if (w.ggml == 30) return sz;
+    if (w.ggml == 30 || tundra::frost::known(w.ggml)) return sz;
     return sz + std::max<size_t>(1, size_t(n)) * sizeof(float);
 }
 
@@ -455,6 +456,7 @@ struct MsArena {
     std::vector<void*> ptrs;
     std::unique_ptr<gguf::Compute> native;
     std::unique_ptr<prefill::FastPrefill> fast;
+    std::unique_ptr<frost::DenseCompute> frost;
     void* pinned = nullptr;
     std::vector<uint8_t> host_embed;
     size_t embed_vram_bytes = 0;
@@ -489,6 +491,23 @@ struct MsArena {
             MS_CU(cudaMemcpy2D(dst, size_t(k) * 2, w.codes + (size_t(row) * w.k + col) * 2,
                                size_t(w.k) * 2, size_t(k) * 2, n, cudaMemcpyHostToDevice));
             return {layout, dst, nullptr};
+        }
+        if (tundra::frost::known(w.ggml)) {
+            ms_require(!(row % 16) && !(n % 16) && !(col % 128) && !(k % 128) && !w.interleaved,
+                       "invalid FROST dense slice");
+            Layout fl{n, k, 0, w.ggml};
+            const size_t tb = size_t(tundra::frost::tile_bytes(w.ggml));
+            const size_t src_pitch = size_t(w.k / 128) * tb;
+            const size_t dst_pitch = size_t(k / 128) * tb;
+            const size_t row_groups = size_t(n / 16);
+            auto* dst = alloc<uint8_t>(row_groups * dst_pitch);
+            const uint8_t* src = w.codes + size_t(row / 16) * src_pitch + size_t(col / 128) * tb;
+            if (k == w.k) {
+                MS_CU(cudaMemcpy(dst, src, row_groups * dst_pitch, cudaMemcpyHostToDevice));
+            } else {
+                MS_CU(cudaMemcpy2D(dst, dst_pitch, src, src_pitch, dst_pitch, row_groups, cudaMemcpyHostToDevice));
+            }
+            return {fl, dst, nullptr, nullptr};
         }
         const size_t pitch = size_t(w.k / 256) * w.bytes256;
         const size_t sz = ms_slice_bytes(w, slice);
@@ -560,6 +579,7 @@ struct MsRank {
     int total_pages = 0;
     int wide_pf_min = 64;
     bool fast_prefill_enabled = false;
+    bool has_frost_ffn = false;
     KvChoice kv_choice = KvChoice::Q8;
     size_t kv_bytes = 0;
     size_t compute_scratch_bytes = 0;
@@ -665,6 +685,12 @@ struct MsRank {
         mem.native = std::make_unique<gguf::Compute>(stream);
         if (fast_prefill_enabled) {
             mem.fast = std::make_unique<prefill::FastPrefill>(stream);
+        }
+        has_frost_ffn = wt.has_frost();
+        if (has_frost_ffn) {
+            const auto& active_books = tundra::frost::books(wt.frost_books());
+            mem.frost = std::make_unique<frost::DenseCompute>(active_books);
+            mem.frost->prepare();
         }
 
         embedding = mem.embed(wt.matrices().at("model.language_model.embed_tokens"));
@@ -776,6 +802,13 @@ struct MsRank {
     }
 
     void run_job(l::Job& j, bool allow_fast) {
+        if (tundra::frost::known(j.w[0].l.ggml)) {
+            if (mem.native) mem.native->forget();
+            if (mem.fast) mem.fast->forget();
+            ms_require(mem.frost != nullptr, "FROST dense executor not initialized");
+            mem.frost->run(j, scratch, scratch_bytes, stream);
+            return;
+        }
         if (allow_fast && fast_prefill_enabled && mem.fast && j.m >= wide_pf_min && mem.fast->can_run(j)) {
             mem.fast->run(j, scratch, scratch_bytes, stream);
             return;
@@ -814,8 +847,12 @@ struct MsRank {
         const bool fuse_1_16 = (ng == 1) && (m == 1 || m == 16) && !d_sub_directions && !d_add_directions && !has_lora;
         const bool fuse_fast = use_fast && !d_sub_directions && !d_add_directions;
 
-        auto do_norm = [&](const B* br, const B* post, const B* pre, bool last_norm) {
-            if (fuse_fast && !last_norm) {
+        auto do_norm = [&](const B* br, const B* post, const B* pre, bool last_norm, bool next_is_frost = false) {
+            if (next_is_frost) {
+                if (mem.native) mem.native->forget();
+                if (mem.fast) mem.fast->forget();
+                t::norm(m, res, br, post, pre, x, t::Quant{}, last_norm, stream);
+            } else if (fuse_fast && !last_norm) {
                 if (mem.native) mem.native->forget();
                 mem.fast->norm(m, res, br, post, pre, x, false, scratch, scratch_bytes, stream, has_lora);
             } else if (fuse_1_16) {
@@ -1022,7 +1059,7 @@ struct MsRank {
                         stream));
                 }
             }
-            do_norm(branch, L.post_attn, L.pre_ffn, false);
+            do_norm(branch, L.post_attn, L.pre_ffn, false, tundra::frost::known(L.g.l.ggml));
 
             // 4. Gate + Up + SwiGLU (+ gather on TP2/TP3).
             {
@@ -1359,6 +1396,10 @@ int run_multi_slot_stdio(int devices, const std::vector<int>& explicit_gpu_ids,
     if (active_lora && devices > 1) {
         throw std::invalid_argument(
             "Muse-Glimmer --lora is not supported with multi-GPU tensor parallelism (TP > 1) in Phase 2A");
+    }
+    if (active_lora && wt.has_frost()) {
+        throw std::invalid_argument(
+            "Muse-Glimmer --lora is not supported with FROST FFN weights yet");
     }
     const int active_slots = std::min(parallel_slots, kMaxActiveSlots);
 

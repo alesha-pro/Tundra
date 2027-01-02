@@ -6,6 +6,7 @@ add_library(glimmer86 STATIC
   glimmer/weights/gguf_tile.cpp runner/control.cpp runner/request.cpp
   glimmer/kernels/linear.cu glimmer/kernels/attn_prep.cu glimmer/kernels/attn_int8.cu
   glimmer/kernels/attn_sm86.cu glimmer/kernels/norm_quant_sm86.cu glimmer/kernels/gguf.cu
+  glimmer/kernels/frost_dense.cu
   glimmer/prefill/attention.cu glimmer/prefill/linear.cu glimmer/prefill/transport.cu
   glimmer/target/target_engine.cu glimmer/draft/dflash_engine.cu glimmer/draft/spec_commit.cu
   glimmer/selector/selector_sm86.cu glimmer/tp/tp_collectives.cu
@@ -68,6 +69,14 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(glimmer86_filtered_gumbel_gpu PRIVATE .)
   target_link_libraries(glimmer86_filtered_gumbel_gpu PRIVATE glimmer86)
   set_target_properties(glimmer86_filtered_gumbel_gpu PROPERTIES CUDA_STANDARD 17)
+  add_executable(glimmer86_frost_dense tests/test_frost_dense.cu)
+  target_include_directories(glimmer86_frost_dense PRIVATE .)
+  target_link_libraries(glimmer86_frost_dense PRIVATE glimmer86)
+  set_target_properties(glimmer86_frost_dense PROPERTIES CUDA_STANDARD 17)
+  add_executable(glimmer86_frost_bench EXCLUDE_FROM_ALL tests/bench_frost_dense.cu)
+  target_include_directories(glimmer86_frost_bench PRIVATE .)
+  target_link_libraries(glimmer86_frost_bench PRIVATE glimmer86)
+  set_target_properties(glimmer86_frost_bench PROPERTIES CUDA_STANDARD 17)
   add_test(NAME glimmer86_requests COMMAND glimmer86_requests)
   add_test(NAME glimmer86_layout COMMAND glimmer86_layout)
   add_test(NAME glimmer86_kv_policy COMMAND glimmer86_kv_policy)

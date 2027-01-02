@@ -180,8 +180,13 @@ inline uint64_t kv_rank_bytes(KvChoice c, int capacity, bool gguf_tiles, int att
            kv_local_rank_bytes(c, gguf_tiles, attention_tp);
 }
 
-// Exact GPU byte size of one weight slice, matching Arena::weight() for both GGUF tiles and packed INT4.
+// Exact GPU byte size of one weight slice, matching Arena::weight() for GGUF tiles, FROST tiles, and packed INT4.
 inline uint64_t weight_slice_bytes(int rows, int col, int k, int ggml_type, int tile_bytes_val) noexcept {
+    if (ggml_type == 160 || ggml_type == 161) {
+        if (rows <= 0 || k <= 0 || (rows % 16) != 0 || (k % 128) != 0 || (col % 128) != 0) return 0;
+        const uint64_t tb = (ggml_type == 160) ? 960ull : 1184ull;
+        return (static_cast<uint64_t>(rows) / 16ull) * (static_cast<uint64_t>(k) / 128ull) * tb;
+    }
     const int phase = col % 256;
     const uint64_t groups = static_cast<uint64_t>((phase + k + 255) / 256);
     if (ggml_type == 30) {
