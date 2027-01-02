@@ -22,6 +22,23 @@ Resource usage:
 """
 
 
+@pytest.mark.parametrize("launcher", ["", "sccache"])
+def test_cuda_capture_wraps_launcher(tmp_path, launcher):
+    import subprocess
+
+    module = Path(__file__).resolve().parents[2] / "engine/cmake/SpillGate.cmake"
+    (tmp_path / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.24)
+project(probe NONE)
+include("{module.as_posix()}")
+file(WRITE launcher.txt "${{CMAKE_CUDA_COMPILER_LAUNCHER}}")
+""")
+    subprocess.run(["cmake", "-S", tmp_path, "-B", tmp_path,
+                    f"-DCMAKE_CUDA_COMPILER_LAUNCHER={launcher}"], check=True)
+    python, capture, *rest = (tmp_path / "launcher.txt").read_text().split(";")
+    assert python and Path(capture).resolve() == Path(gate.__file__).with_name("capture.py").resolve()
+    assert rest == ([launcher] if launcher else [])
+
+
 def test_resources():
     rows = gate.parse_ptxas(LOG + LOG.replace("86", "80"), "a.cu")
     assert [r["sm"] for r in rows] == ["sm_86", "sm_80"]
