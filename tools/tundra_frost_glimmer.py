@@ -27,9 +27,11 @@ import argparse
 from dataclasses import asdict, dataclass
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -502,6 +504,16 @@ def validate_dense_frost_gguf(path: Path) -> dict[str, Any]:
 
         expected_g, expected_u, expected_d = PROFILE_TYPES[profile]
         frost_tensors = []
+        all_offsets = sorted((offset, name) for name, _, _, offset in tensors)
+        next_offset_by_name: dict[str, int] = {}
+        for idx_o, (off_o, nm_o) in enumerate(all_offsets):
+            if off_o > file_size - data_start:
+                raise ValueError(f"Tensor {nm_o} offset={off_o} exceeds file bounds")
+            nxt_o = all_offsets[idx_o + 1][0] if (idx_o + 1 < len(all_offsets)) else (file_size - data_start)
+            if nxt_o <= off_o:
+                raise ValueError(f"Duplicate or non-monotonic tensor offset for {nm_o}")
+            next_offset_by_name[nm_o] = nxt_o
+
         spans: list[tuple[int, int, str]] = []
         layer_ffn_frost: dict[int, dict[str, bool]] = {}
         for name, dims, qtype, offset in tensors:
@@ -512,6 +524,9 @@ def validate_dense_frost_gguf(path: Path) -> dict[str, Any]:
                 if len(parts) == 4 and parts[1].isdigit() and parts[2] in ("ffn_gate", "ffn_up", "ffn_down"):
                     layer_ffn_frost.setdefault(int(parts[1]), {})[parts[2]] = qtype in (FROST3, FROST4)
             if qtype not in (FROST3, FROST4):
+                nxt_o = next_offset_by_name[name]
+                if nxt_o > offset:
+                    spans.append((offset, nxt_o, name))
                 continue
             if "_exps." in name:
                 raise ValueError(f"Unexpected MoE expert tensor in dense Glimmer GGUF: {name}")
@@ -533,22 +548,23 @@ def validate_dense_frost_gguf(path: Path) -> dict[str, Any]:
             need = frost_dense_bytes(qtype, n_out, k_in)
             if offset + need > file_size - data_start:
                 raise ValueError(f"FROST tensor {name} payload exceeds file bounds")
+            if offset + need > next_offset_by_name[name]:
+                raise ValueError(f"FROST tensor {name} overlaps following tensor")
             spans.append((offset, offset + need, name))
             frost_tensors.append((name, (k_in, n_out), qtype, need))
 
         for layer_idx, flags in layer_ffn_frost.items():
-            if len(flags) == 3:
-                vals = set(flags.values())
-                if len(vals) > 1:
+            if any(flags.values()):
+                if set(flags.keys()) != {"ffn_gate", "ffn_up", "ffn_down"} or not all(flags.values()):
                     raise ValueError(
-                        f"Mixed FROST/non-FROST FFN tensors in blk.{layer_idx}: {flags}"
+                        f"Incomplete or mixed FROST FFN tensors in blk.{layer_idx}: {flags}"
                     )
 
         spans.sort()
         for i in range(1, len(spans)):
             if spans[i - 1][1] > spans[i][0]:
                 raise ValueError(
-                    f"Overlapping FROST tensors: {spans[i - 1][2]} and {spans[i][2]}"
+                    f"Overlapping tensors: {spans[i - 1][2]} and {spans[i][2]}"
                 )
 
     return {
@@ -561,6 +577,15 @@ def validate_dense_frost_gguf(path: Path) -> dict[str, Any]:
         "frost_tensor_count": len(frost_tensors),
         "frost_bytes": sum(item[3] for item in frost_tensors),
     }
+
+
+def _parse_i8_array_kv(vt: int, rv: bytes, expected_len: int) -> np.ndarray | None:
+    if vt != 9 or len(rv) < 12:
+        return None
+    elem_t, arr_n = struct.unpack("<IQ", rv[:12])
+    if elem_t != 1 or arr_n != expected_len or len(rv) != 12 + expected_len:
+        return None
+    return np.frombuffer(rv[12:], dtype=np.int8).copy()
 
 
 def export_dense_frost_gguf(
@@ -577,117 +602,220 @@ def export_dense_frost_gguf(
     """Rewrite a Muse-Glimmer GGUF template replacing selected FFN weights with FROST payloads.
 
     `replacements` maps GGUF tensor name (e.g. 'blk.0.ffn_gate.weight') to
-    `(qtype, (k_in, n_out), packed_bytes)`. Always emits explicit
-    `tundra.frost.codebook3` and `tundra.frost.codebook4` and enforces 32-byte alignment.
+    `(qtype, (k_in, n_out), packed_bytes)`. Refuses in-place overwrite (samefile/symlink),
+    validates exact requested/found/replaced names, shapes, per-layer FFN triples, and
+    codebook compatibility on reused FROST tiles, writes to a sibling temporary file,
+    validates fully, and commits via atomic `os.replace`.
     """
     if alignment <= 0 or (alignment % REQUIRED_GGUF_ALIGNMENT) != 0:
         raise ValueError(f"alignment must be a positive multiple of {REQUIRED_GGUF_ALIGNMENT}")
     if profile not in PROFILE_TYPES:
         raise ValueError(f"Unsupported profile: {profile}")
+    if not replacements:
+        raise ValueError("replacements must not be empty")
     use_zero = default_zero_for_profile(profile) if zero is None else bool(zero)
     cb3 = codebook_table(3, zero=use_zero, custom_books=custom_books).reshape(-1)
     cb4 = codebook_table(4, zero=False, custom_books=custom_books).reshape(-1)
+    expected_g, expected_u, expected_d = PROFILE_TYPES[profile]
 
     template_gguf = Path(template_gguf)
     output_gguf = Path(output_gguf)
+    if not template_gguf.is_file():
+        raise FileNotFoundError(f"Template GGUF not found: {template_gguf}")
+    if output_gguf.exists() and os.path.samefile(template_gguf, output_gguf):
+        raise ValueError("output_gguf must not refer to the same file as template_gguf")
+    if template_gguf.resolve() == output_gguf.resolve():
+        raise ValueError("output_gguf resolves to the same path as template_gguf")
 
-    with template_gguf.open("rb") as src:
-        file_size = src.seek(0, 2)
-        src.seek(0)
-        if src.read(4) != b"GGUF":
-            raise ValueError("Template is not a GGUF file")
-        version, n_tensors, n_kv = struct.unpack("<IQQ", src.read(20))
-        if version != 3:
-            raise ValueError(f"Expected GGUF v3 template, got v{version}")
+    # Validate replacement names, profile types, and full 3-matrix layer triples upfront.
+    rep_layers: dict[int, set[str]] = {}
+    for rname, (rep_qtype, (k_in, n_out), payload) in replacements.items():
+        parts = rname.split(".")
+        if len(parts) != 4 or parts[0] != "blk" or not parts[1].isdigit() or parts[3] != "weight":
+            raise ValueError(f"Invalid dense FROST replacement tensor name: {rname}")
+        role = parts[2]
+        if role == "ffn_gate":
+            want_q = expected_g
+        elif role == "ffn_up":
+            want_q = expected_u
+        elif role == "ffn_down":
+            want_q = expected_d
+        else:
+            raise ValueError(f"Replacement tensor is not a dense FFN projection: {rname}")
+        if rep_qtype != want_q:
+            raise ValueError(f"Replacement {rname} qtype={rep_qtype} != expected {want_q} for {profile}")
+        if len(payload) != frost_dense_bytes(rep_qtype, n_out, k_in):
+            raise ValueError(f"Replacement payload size mismatch for {rname}")
+        rep_layers.setdefault(int(parts[1]), set()).add(role)
 
-        kvs: list[tuple[str, int, bytes]] = []
-        tpl_align = REQUIRED_GGUF_ALIGNMENT
-        for _ in range(n_kv):
-            k, vt, rv = _gguf_read_raw_kv_bytes(src)
-            if k == "general.alignment" and vt == 4 and len(rv) == 4:
-                tpl_align = struct.unpack("<I", rv)[0]
-            if k.startswith("tundra.frost.") or k == "general.alignment":
-                continue
-            kvs.append((k, vt, rv))
+    for layer_idx, roles in rep_layers.items():
+        if roles != {"ffn_gate", "ffn_up", "ffn_down"}:
+            raise ValueError(
+                f"Partial layer replacement in blk.{layer_idx}: expected all 3 FFN matrices, got {sorted(roles)}"
+            )
 
-        out_align = max(alignment, tpl_align if (tpl_align % REQUIRED_GGUF_ALIGNMENT) == 0 else alignment)
-        kvs.append(("general.alignment", 4, struct.pack("<I", out_align)))
-        kvs.append(("tundra.frost.version", 4, struct.pack("<I", 1)))
-        kvs.append(("tundra.frost.profile", 8, _gguf_pack_str(profile)))
-        kvs.append(("tundra.frost.method", 8, _gguf_pack_str(method)))
-        kvs.append(("tundra.frost.codebook3", 9, struct.pack("<IQ", 1, 512) + cb3.tobytes()))
-        kvs.append(("tundra.frost.codebook4", 9, struct.pack("<IQ", 1, 256) + cb4.tobytes()))
+    tmp_path: Path | None = None
+    try:
+        with template_gguf.open("rb") as src:
+            file_size = src.seek(0, 2)
+            src.seek(0)
+            if src.read(4) != b"GGUF":
+                raise ValueError("Template is not a GGUF file")
+            version, n_tensors, n_kv = struct.unpack("<IQQ", src.read(20))
+            if version != 3:
+                raise ValueError(f"Expected GGUF v3 template, got v{version}")
 
-        tpl_tensors: list[tuple[str, tuple[int, ...], int, int]] = []
-        for _ in range(n_tensors):
-            nlen = struct.unpack("<Q", src.read(8))[0]
-            tname = src.read(nlen).decode("utf-8")
-            nd = struct.unpack("<I", src.read(4))[0]
-            dims = struct.unpack("<" + "Q" * nd, src.read(8 * nd))
-            qtype, offset = struct.unpack("<IQ", src.read(12))
-            tpl_tensors.append((tname, dims, qtype, offset))
+            kvs: list[tuple[str, int, bytes]] = []
+            tpl_align = REQUIRED_GGUF_ALIGNMENT
+            tpl_cb3: np.ndarray | None = None
+            tpl_cb4: np.ndarray | None = None
+            for _ in range(n_kv):
+                k, vt, rv = _gguf_read_raw_kv_bytes(src)
+                if k == "general.alignment" and vt == 4 and len(rv) == 4:
+                    tpl_align = struct.unpack("<I", rv)[0]
+                elif k == "tundra.frost.codebook3":
+                    tpl_cb3 = _parse_i8_array_kv(vt, rv, 512)
+                elif k == "tundra.frost.codebook4":
+                    tpl_cb4 = _parse_i8_array_kv(vt, rv, 256)
+                if k.startswith("tundra.frost.") or k == "general.alignment":
+                    continue
+                kvs.append((k, vt, rv))
 
-        tpl_data_start = ((src.tell() + tpl_align - 1) // tpl_align) * tpl_align
-        # Compute exact byte span of each template tensor from sorted offsets.
-        by_off = sorted((off, idx) for idx, (_, _, _, off) in enumerate(tpl_tensors))
-        tpl_sizes = [0] * len(tpl_tensors)
-        for pos_idx, (off, tidx) in enumerate(by_off):
-            nxt = by_off[pos_idx + 1][0] if (pos_idx + 1 < len(by_off)) else (file_size - tpl_data_start)
-            tpl_sizes[tidx] = nxt - off
+            if tpl_align <= 0:
+                raise ValueError(f"Invalid template alignment: {tpl_align}")
+            out_align = max(alignment, tpl_align if (tpl_align % REQUIRED_GGUF_ALIGNMENT) == 0 else alignment)
+            kvs.append(("general.alignment", 4, struct.pack("<I", out_align)))
+            kvs.append(("tundra.frost.version", 4, struct.pack("<I", 1)))
+            kvs.append(("tundra.frost.profile", 8, _gguf_pack_str(profile)))
+            kvs.append(("tundra.frost.method", 8, _gguf_pack_str(method)))
+            kvs.append(("tundra.frost.codebook3", 9, struct.pack("<IQ", 1, 512) + cb3.tobytes()))
+            kvs.append(("tundra.frost.codebook4", 9, struct.pack("<IQ", 1, 256) + cb4.tobytes()))
 
-        # Prepare output tensor directory with strict 32-byte alignment.
-        out_entries: list[tuple[str, tuple[int, ...], int, int, bytes | tuple[int, int]]] = []
-        cur_off = 0
-        for tidx, (tname, dims, qtype, off) in enumerate(tpl_tensors):
-            if tname in replacements:
-                rep_qtype, (k_in, n_out), payload = replacements[tname]
-                if len(payload) != frost_dense_bytes(rep_qtype, n_out, k_in):
-                    raise ValueError(f"Replacement payload size mismatch for {tname}")
-                out_dims = (k_in, n_out)
-                out_qtype = rep_qtype
-                sz = len(payload)
-                source_ref: bytes | tuple[int, int] = payload
-            else:
-                out_dims = dims
-                out_qtype = qtype
-                sz = tpl_sizes[tidx]
-                source_ref = (tpl_data_start + off, sz)
-            out_entries.append((tname, out_dims, out_qtype, cur_off, source_ref))
-            cur_off = ((cur_off + sz + out_align - 1) // out_align) * out_align
+            tpl_tensors: list[tuple[str, tuple[int, ...], int, int]] = []
+            tpl_seen: set[str] = set()
+            for _ in range(n_tensors):
+                nlen = struct.unpack("<Q", src.read(8))[0]
+                tname = src.read(nlen).decode("utf-8")
+                if tname in tpl_seen:
+                    raise ValueError(f"Duplicate tensor in template: {tname}")
+                tpl_seen.add(tname)
+                nd = struct.unpack("<I", src.read(4))[0]
+                dims = struct.unpack("<" + "Q" * nd, src.read(8 * nd))
+                qtype, offset = struct.unpack("<IQ", src.read(12))
+                tpl_tensors.append((tname, dims, qtype, offset))
 
-        output_gguf.parent.mkdir(parents=True, exist_ok=True)
-        with output_gguf.open("wb") as dst:
-            dst.write(struct.pack("<4sIQQ", b"GGUF", 3, len(out_entries), len(kvs)))
-            for k, vt, rv in kvs:
-                dst.write(_gguf_pack_str(k))
-                dst.write(struct.pack("<I", vt))
-                dst.write(rv)
-            for tname, dims, qtype, off, _ in out_entries:
-                dst.write(_gguf_pack_str(tname))
-                dst.write(struct.pack("<I" + "Q" * len(dims) + "IQ", len(dims), *dims, qtype, off))
-            header_end = dst.tell()
-            out_data_start = ((header_end + out_align - 1) // out_align) * out_align
-            if out_data_start > header_end:
-                dst.write(b"\x00" * (out_data_start - header_end))
-            for _, _, _, off, source_ref in out_entries:
-                target_pos = out_data_start + off
-                cur_pos = dst.tell()
-                if target_pos > cur_pos:
-                    dst.write(b"\x00" * (target_pos - cur_pos))
-                if isinstance(source_ref, bytes):
-                    dst.write(source_ref)
+            missing_rep = sorted(set(replacements.keys()) - tpl_seen)
+            if missing_rep:
+                raise ValueError(f"Requested replacement tensors not found in template: {missing_rep}")
+
+            tpl_data_start = ((src.tell() + tpl_align - 1) // tpl_align) * tpl_align
+            if tpl_data_start > file_size:
+                raise ValueError("Template GGUF data_start exceeds file size")
+
+            # Compute and validate exact byte span of every template tensor from sorted offsets.
+            by_off = sorted((off, idx) for idx, (_, _, _, off) in enumerate(tpl_tensors))
+            tpl_sizes = [0] * len(tpl_tensors)
+            data_avail = file_size - tpl_data_start
+            for pos_idx, (off, tidx) in enumerate(by_off):
+                if off > data_avail:
+                    raise ValueError(f"Template tensor {tpl_tensors[tidx][0]} offset past EOF")
+                nxt = by_off[pos_idx + 1][0] if (pos_idx + 1 < len(by_off)) else data_avail
+                if nxt <= off:
+                    raise ValueError(f"Duplicate or overlapping offsets in template at {tpl_tensors[tidx][0]}")
+                tpl_sizes[tidx] = nxt - off
+
+            # Validate preserved FROST tiles share identical codebooks, and verify replacement shapes.
+            out_entries: list[tuple[str, tuple[int, ...], int, int, bytes | tuple[int, int]]] = []
+            cur_off = 0
+            replaced_count = 0
+            for tidx, (tname, dims, qtype, off) in enumerate(tpl_tensors):
+                if tname in replacements:
+                    rep_qtype, (k_in, n_out), payload = replacements[tname]
+                    if len(dims) < 2 or int(dims[0]) != k_in or int(dims[1]) != n_out or any(d != 1 for d in dims[2:]):
+                        raise ValueError(
+                            f"Replacement shape mismatch for {tname}: replacement=({k_in}, {n_out}), template={dims}"
+                        )
+                    out_dims = (k_in, n_out)
+                    out_qtype = rep_qtype
+                    sz = len(payload)
+                    source_ref: bytes | tuple[int, int] = payload
+                    replaced_count += 1
                 else:
-                    src_off, sz = source_ref
-                    src.seek(src_off)
-                    rem = sz
-                    while rem > 0:
-                        chunk = src.read(min(rem, 16 << 20))
-                        if not chunk:
-                            raise ValueError("Unexpected EOF copying template tensor")
-                        dst.write(chunk)
-                        rem -= len(chunk)
+                    if qtype == FROST3:
+                        if tpl_cb3 is None or not np.array_equal(tpl_cb3, cb3):
+                            raise ValueError(
+                                f"Partial export preserves FROST3 tensor {tname} with incompatible codebook3; "
+                                "match the template codebook or re-quantize all FROST3 layers"
+                            )
+                    elif qtype == FROST4:
+                        if tpl_cb4 is None or not np.array_equal(tpl_cb4, cb4):
+                            raise ValueError(
+                                f"Partial export preserves FROST4 tensor {tname} with incompatible codebook4; "
+                                "match the template codebook or re-quantize all FROST4 layers"
+                            )
+                    out_dims = dims
+                    out_qtype = qtype
+                    sz = tpl_sizes[tidx]
+                    source_ref = (tpl_data_start + off, sz)
+                out_entries.append((tname, out_dims, out_qtype, cur_off, source_ref))
+                cur_off = ((cur_off + sz + out_align - 1) // out_align) * out_align
 
-    return validate_dense_frost_gguf(output_gguf)
+            if replaced_count != len(replacements):
+                raise ValueError(
+                    f"Replaced {replaced_count} tensors, expected {len(replacements)}"
+                )
+
+            output_gguf.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=output_gguf.parent,
+                prefix=f".{output_gguf.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as dst:
+                tmp_path = Path(dst.name)
+                dst.write(struct.pack("<4sIQQ", b"GGUF", 3, len(out_entries), len(kvs)))
+                for k, vt, rv in kvs:
+                    dst.write(_gguf_pack_str(k))
+                    dst.write(struct.pack("<I", vt))
+                    dst.write(rv)
+                for tname, dims, qtype, off, _ in out_entries:
+                    dst.write(_gguf_pack_str(tname))
+                    dst.write(struct.pack("<I" + "Q" * len(dims) + "IQ", len(dims), *dims, qtype, off))
+                header_end = dst.tell()
+                out_data_start = ((header_end + out_align - 1) // out_align) * out_align
+                if out_data_start > header_end:
+                    dst.write(b"\x00" * (out_data_start - header_end))
+                for _, _, _, off, source_ref in out_entries:
+                    target_pos = out_data_start + off
+                    cur_pos = dst.tell()
+                    if target_pos > cur_pos:
+                        dst.write(b"\x00" * (target_pos - cur_pos))
+                    if isinstance(source_ref, bytes):
+                        dst.write(source_ref)
+                    else:
+                        src_off, sz = source_ref
+                        src.seek(src_off)
+                        rem = sz
+                        while rem > 0:
+                            chunk = src.read(min(rem, 16 << 20))
+                            if not chunk:
+                                raise ValueError("Unexpected EOF copying template tensor")
+                            dst.write(chunk)
+                            rem -= len(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+
+        validation = validate_dense_frost_gguf(tmp_path)
+        os.replace(tmp_path, output_gguf)
+        tmp_path = None
+        return validation
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -776,33 +904,92 @@ class MuseGlimmerBF16Loader:
         return cand
 
     def audit_layer_tensors(self, layer_idx: int) -> dict[str, Any]:
-        """Verify expected FFN tensor names and inspect optional q_norm/k_norm."""
+        """Verify expected FFN tensor names, header shapes/dtypes, and optional q_norm/k_norm."""
         pref = self._prefix(layer_idx)
         req = {
             "gate": pref + "mlp.gate_proj.weight",
             "up": pref + "mlp.up_proj.weight",
             "down": pref + "mlp.down_proj.weight",
         }
-        missing = [name for name in req.values() if name not in self.weight_map or not self.weight_map[name].is_file()]
+        expected_shapes = {
+            "gate": (self.intermediate_size, self.hidden_size),
+            "up": (self.intermediate_size, self.hidden_size),
+            "down": (self.hidden_size, self.intermediate_size),
+        }
+        missing: list[str] = []
+        shape_errors: list[str] = []
+        header_cache: dict[Path, dict[str, Any]] = {}
+        ffn_headers: dict[str, dict[str, Any]] = {}
+        for role, name in req.items():
+            shard = self.weight_map.get(name)
+            if shard is None or not shard.is_file():
+                missing.append(name)
+                continue
+            if shard not in header_cache:
+                header_cache[shard], _ = _read_safetensors_header(shard)
+            info = header_cache[shard].get(name)
+            if info is None:
+                missing.append(name)
+                continue
+            shape = tuple(int(d) for d in info.get("shape", ()))
+            dtype_str = str(info.get("dtype", ""))
+            ffn_headers[role] = {"shape": list(shape), "dtype": dtype_str}
+            if shape != expected_shapes[role]:
+                shape_errors.append(
+                    f"{name}: shape {shape} != expected {expected_shapes[role]}"
+                )
+            if dtype_str not in ("BF16", "F16", "F32"):
+                shape_errors.append(f"{name}: unsupported dtype {dtype_str!r}")
+
         qn_name = pref + "self_attn.q_norm.weight"
         kn_name = pref + "self_attn.k_norm.weight"
-        qk_info: dict[str, Any] = {"q_norm_present": False, "k_norm_present": False}
+        qk_info: dict[str, Any] = {
+            "q_norm_present": False,
+            "k_norm_present": False,
+            "qk_norm_ok": True,
+        }
         if qn_name in self.weight_map and self.weight_map[qn_name].is_file():
             q_vec = _load_safetensors_tensor_f32(self.weight_map[qn_name], qn_name)
+            q_finite = bool(q_vec.isfinite().all().item())
+            q_diff = float((q_vec - 3.87).abs().max().item()) if q_finite else float("inf")
+            q_ok = (tuple(q_vec.shape) == (self.head_dim,)) and q_finite and (q_diff <= 0.05)
             qk_info["q_norm_present"] = True
             qk_info["q_norm_shape"] = list(q_vec.shape)
-            qk_info["q_norm_max_diff_from_3_87"] = float((q_vec - 3.87).abs().max().item())
+            qk_info["q_norm_finite"] = q_finite
+            qk_info["q_norm_max_diff_from_3_87"] = q_diff
+            qk_info["q_norm_ok"] = q_ok
+            if not q_ok:
+                qk_info["qk_norm_ok"] = False
+                shape_errors.append(
+                    f"{qn_name}: invalid shape/values shape={tuple(q_vec.shape)} finite={q_finite} max_diff={q_diff}"
+                )
         if kn_name in self.weight_map and self.weight_map[kn_name].is_file():
             k_vec = _load_safetensors_tensor_f32(self.weight_map[kn_name], kn_name)
+            k_finite = bool(k_vec.isfinite().all().item())
+            k_diff = float((k_vec - 1.0).abs().max().item()) if k_finite else float("inf")
+            k_ok = (tuple(k_vec.shape) == (self.head_dim,)) and k_finite and (k_diff <= 0.05)
             qk_info["k_norm_present"] = True
             qk_info["k_norm_shape"] = list(k_vec.shape)
-            qk_info["k_norm_max_diff_from_1_00"] = float((k_vec - 1.0).abs().max().item())
+            qk_info["k_norm_finite"] = k_finite
+            qk_info["k_norm_max_diff_from_1_00"] = k_diff
+            qk_info["k_norm_ok"] = k_ok
+            if not k_ok:
+                qk_info["qk_norm_ok"] = False
+                shape_errors.append(
+                    f"{kn_name}: invalid shape/values shape={tuple(k_vec.shape)} finite={k_finite} max_diff={k_diff}"
+                )
+        if not qk_info["q_norm_present"] and not qk_info["k_norm_present"]:
+            qk_info["note"] = "absent_in_hf_inherited_from_gguf_template"
+
         return {
             "layer": layer_idx,
             "prefix": pref,
             "ffn_names": req,
+            "ffn_headers": ffn_headers,
             "missing": missing,
+            "shape_errors": shape_errors,
             "qk_norm": qk_info,
+            "audit_ok": (not missing and not shape_errors),
         }
 
     def load_layer_ffn(self, layer_idx: int):
@@ -810,6 +997,8 @@ class MuseGlimmerBF16Loader:
         audit = self.audit_layer_tensors(layer_idx)
         if audit["missing"]:
             raise FileNotFoundError(f"Layer {layer_idx} missing safetensors weights: {audit['missing']}")
+        if audit["shape_errors"]:
+            raise ValueError(f"Layer {layer_idx} tensor audit failed: {audit['shape_errors']}")
         names = audit["ffn_names"]
         w_gate = _load_safetensors_tensor_f32(self.weight_map[names["gate"]], names["gate"])
         w_up = _load_safetensors_tensor_f32(self.weight_map[names["up"]], names["up"])
@@ -820,6 +1009,9 @@ class MuseGlimmerBF16Loader:
             raise ValueError(f"Layer {layer_idx} up_proj shape {tuple(w_up.shape)} != ({self.intermediate_size}, {self.hidden_size})")
         if tuple(w_down.shape) != (self.hidden_size, self.intermediate_size):
             raise ValueError(f"Layer {layer_idx} down_proj shape {tuple(w_down.shape)} != ({self.hidden_size}, {self.intermediate_size})")
+        for role, wt in (("gate", w_gate), ("up", w_up), ("down", w_down)):
+            if not bool(wt.isfinite().all().item()):
+                raise ValueError(f"Layer {layer_idx} {role} weight contains non-finite values")
         return w_gate, w_up, w_down, audit
 
 
@@ -1085,25 +1277,62 @@ def _fit_k128_block(w_block, bits: int, book_t, diag_weights=None):
     )
 
 
-def safe_cholesky_gptq(
+def _validate_calibration_params(
+    *,
+    ridge: float = 0.02,
+    shrink: float = 0.0,
+    max_shift: float = 0.10,
+    max_rel_residual: float = 1e-4,
+    down_local_aq: float = 0.25,
+    swi_power: float = 0.45,
+    cd_passes: int = 3,
+    tokens: int = 1,
+    chunk_tokens: int = 1,
+) -> None:
+    if not isinstance(ridge, (int, float)) or not math.isfinite(ridge) or ridge < 0.0:
+        raise ValueError(f"ridge must be finite and >= 0.0, got {ridge!r}")
+    if not isinstance(shrink, (int, float)) or not math.isfinite(shrink) or not (0.0 <= shrink < 1.0):
+        raise ValueError(f"shrink must be finite and in [0.0, 1.0), got {shrink!r}")
+    if not isinstance(max_shift, (int, float)) or not math.isfinite(max_shift) or not (0.0 <= max_shift <= 0.10):
+        raise ValueError(f"max_shift must be finite and in [0.0, 0.10], got {max_shift!r}")
+    if (
+        not isinstance(max_rel_residual, (int, float))
+        or not math.isfinite(max_rel_residual)
+        or not (0.0 < max_rel_residual <= 1e-2)
+    ):
+        raise ValueError(f"max_rel_residual must be finite and in (0.0, 1e-2], got {max_rel_residual!r}")
+    if not isinstance(down_local_aq, (int, float)) or not math.isfinite(down_local_aq) or not (0.0 <= down_local_aq <= 0.50):
+        raise ValueError(f"down_local_aq must be finite and in [0.0, 0.50], got {down_local_aq!r}")
+    if not isinstance(swi_power, (int, float)) or not math.isfinite(swi_power) or not (0.0 <= swi_power <= 1.0):
+        raise ValueError(f"swi_power must be finite and in [0.0, 1.0], got {swi_power!r}")
+    if not isinstance(cd_passes, int) or cd_passes < 0:
+        raise ValueError(f"cd_passes must be an integer >= 0, got {cd_passes!r}")
+    if not isinstance(tokens, int) or tokens <= 0:
+        raise ValueError(f"tokens must be > 0, got {tokens!r}")
+    if not isinstance(chunk_tokens, int) or chunk_tokens <= 0:
+        raise ValueError(f"chunk_tokens must be > 0, got {chunk_tokens!r}")
+
+
+def _resolve_indexed_device(dev) -> Any:
+    import torch as t
+
+    d = t.device(dev)
+    if d.type == "cuda" and d.index is None:
+        return t.device("cuda", t.cuda.current_device())
+    return d
+
+
+def prepare_regularized_hessian_cpu(
     H_perm,
     WCt_perm,
     *,
     ridge: float = 0.02,
     shrink: float = 0.0,
-    max_rel_residual: float = 1e-4,
-    chol_device: str = "auto",
-):
-    """Compute regularized Cholesky L, W_corr = WCt @ H^-1, and GPTQ upper factor U.
-
-    Separates shrink, ridge, cond(H_try), and relative solve residual <= 1e-4 before clip.
-    Offloads FP32 H buffers to CPU and empties CUDA cache before escalating to CUDA FP64
-    so FP32 and FP64 Hessians never coexist on GPU.
-    """
+) -> tuple[Any, Any, float]:
+    """Symmetrize and apply shrink/ridge to H_perm, returning CPU float32 (H_reg_cpu, WCt_cpu, diag_mean)."""
     import torch as t
 
-    orig_device = H_perm.device
-    k = H_perm.size(0)
+    _validate_calibration_params(ridge=ridge, shrink=shrink)
     H_sym = 0.5 * (H_perm + H_perm.T)
     diag = H_sym.diagonal().clone()
     diag_mean = float(diag.mean().clamp_min(1e-8).item())
@@ -1112,103 +1341,224 @@ def safe_cholesky_gptq(
         H_sym.diagonal().add_(shrink * diag)
     H_sym.diagonal().add_(ridge * diag_mean + 1e-10)
     del diag
-
-    # Stage base H_reg and WCt on CPU so GPU FP32 copies can be freed before FP64 attempts.
-    H_reg_cpu = H_sym.detach().cpu()
-    WCt_cpu = WCt_perm.detach().cpu()
+    H_reg_cpu = H_sym.detach().to(device="cpu", dtype=t.float32)
+    WCt_cpu = WCt_perm.detach().to(device="cpu", dtype=t.float32)
     del H_sym
-    if orig_device.type == "cuda":
-        t.cuda.empty_cache()
+    return H_reg_cpu, WCt_cpu, diag_mean
 
-    use_cpu = (chol_device == "cpu") or (orig_device.type != "cuda")
-    attempts: list[tuple[str, Any, float]] = []
+
+def safe_cholesky_gptq_from_cpu(
+    H_reg_cpu,
+    WCt_cpu,
+    diag_mean: float,
+    orig_device,
+    *,
+    ridge: float = 0.02,
+    shrink: float = 0.0,
+    max_rel_residual: float = 1e-4,
+    chol_device: str = "auto",
+    force_dtype: str | None = None,
+):
+    """Solve regularized Cholesky and GPTQ upper factor from CPU-staged inputs.
+
+    Caller MUST drop all GPU Hessian/WCt/weight references before calling this function
+    so FP32 and FP64 Hessians never coexist on GPU. Always operates strictly on the
+    exact indexed CUDA device (`orig_device`) via `torch.cuda.device(target_device)`.
+    Checks solve residual on the actual cast FP32 correction before clipping, and
+    reports both `l_diag_ratio_sq` and exact `cond_h_inf = ||H||_inf * ||H^-1||_inf`.
+    """
+    import torch as t
+
+    _validate_calibration_params(ridge=ridge, shrink=shrink, max_rel_residual=max_rel_residual)
+    if force_dtype not in (None, "float32", "float64"):
+        raise ValueError(f"force_dtype must be None, 'float32', or 'float64', got {force_dtype!r}")
+
+    target_device = _resolve_indexed_device(orig_device)
+    k = int(H_reg_cpu.size(0))
+    use_cpu = (chol_device == "cpu") or (target_device.type != "cuda")
+
+    attempts: list[tuple[Any, Any, float]] = []
     if not use_cpu:
-        attempts.extend([("cuda", t.float32, 1.0), ("cuda", t.float64, 1.0), ("cuda", t.float64, 4.0)])
-    attempts.extend([("cpu", t.float64, 1.0), ("cpu", t.float64, 4.0), ("cpu", t.float64, 16.0)])
+        if force_dtype != "float64":
+            attempts.append((target_device, t.float32, 1.0))
+        if force_dtype != "float32":
+            attempts.append((target_device, t.float64, 1.0))
+            attempts.append((target_device, t.float64, 4.0))
+    if force_dtype != "float32":
+        attempts.extend([
+            (t.device("cpu"), t.float64, 1.0),
+            (t.device("cpu"), t.float64, 4.0),
+            (t.device("cpu"), t.float64, 16.0),
+        ])
+    else:
+        attempts.append((t.device("cpu"), t.float32, 1.0))
 
     last_err = ""
-    for dev_name, dtype, mult in attempts:
+    for dev, dtype, mult in attempts:
         H_try = None
         L = None
         wct_dev = None
         w_corr_d = None
+        w_corr_f32_cpu = None
+        w_corr_eval = None
         H_inv = None
         U = None
+        U_cpu = None
         try:
-            if dev_name == "cuda":
-                t.cuda.empty_cache()
-            dev = t.device(dev_name)
-            H_try = H_reg_cpu.to(device=dev, dtype=dtype)
-            if mult > 1.0:
-                H_try.diagonal().add_((mult - 1.0) * ridge * diag_mean + 1e-8)
-            L, info = t.linalg.cholesky_ex(H_try)
-            if int(info.item()) != 0 or not bool(t.isfinite(L).all().item()):
-                last_err = f"cholesky_ex info={int(info.item())} on {dev_name}/{dtype}"
-                continue
+            ctx = t.cuda.device(dev) if dev.type == "cuda" else None
+            if ctx is not None:
+                ctx.__enter__()
+            try:
+                if dev.type == "cuda":
+                    t.cuda.empty_cache()
+                H_try = H_reg_cpu.to(device=dev, dtype=dtype)
+                if mult > 1.0:
+                    H_try.diagonal().add_((mult - 1.0) * ridge * diag_mean + 1e-8)
+                L, info = t.linalg.cholesky_ex(H_try)
+                if int(info.item()) != 0 or not bool(t.isfinite(L).all().item()):
+                    last_err = f"cholesky_ex info={int(info.item())} on {dev}/{dtype}"
+                    continue
 
-            l_diag = L.diagonal().abs()
-            l_max = float(l_diag.max().item())
-            l_min = float(l_diag.min().clamp_min(1e-30).item())
-            cond_est = (l_max / l_min) ** 2
+                l_diag = L.diagonal().abs()
+                l_max = float(l_diag.max().item())
+                l_min = float(l_diag.min().clamp_min(1e-30).item())
+                l_diag_ratio_sq = (l_max / l_min) ** 2
 
-            wct_dev = WCt_cpu.to(device=dev, dtype=dtype)
-            w_corr_d = t.cholesky_solve(wct_dev.T, L).T
-            wct_norm = float(t.linalg.vector_norm(wct_dev).item())
-            if wct_norm > 0.0:
-                res_norm = float(t.linalg.vector_norm((w_corr_d @ H_try) - wct_dev).item())
-                rel_residual = res_norm / wct_norm
-            else:
-                rel_residual = 0.0
-            if not math.isfinite(rel_residual) or rel_residual > max_rel_residual:
-                last_err = (
-                    f"rel_residual={rel_residual:.3e} > {max_rel_residual:.1e} "
-                    f"(cond_est={cond_est:.3e}) on {dev_name}/{dtype}"
-                )
-                continue
+                wct_dev = WCt_cpu.to(device=dev, dtype=dtype)
+                w_corr_d = t.cholesky_solve(wct_dev.T, L).T
+                if not bool(t.isfinite(w_corr_d).all().item()):
+                    last_err = f"non-finite w_corr_d on {dev}/{dtype}"
+                    continue
 
-            w_corr = w_corr_d.to(device=orig_device, dtype=t.float32)
-            del wct_dev, w_corr_d
-            wct_dev = None
-            w_corr_d = None
+                # Check residual of the ACTUAL cast FP32 correction before clipping.
+                w_corr_f32_cpu = w_corr_d.detach().to(device="cpu", dtype=t.float32)
+                del w_corr_d
+                w_corr_d = None
+                if not bool(t.isfinite(w_corr_f32_cpu).all().item()):
+                    last_err = f"non-finite FP32 cast w_corr on {dev}/{dtype}"
+                    continue
 
-            H_inv = t.cholesky_inverse(L)
-            del L
-            L = None
-            U, u_info = t.linalg.cholesky_ex(0.5 * (H_inv + H_inv.T), upper=True)
-            del H_inv
-            H_inv = None
-            if int(u_info.item()) != 0 or not bool(t.isfinite(U).all().item()):
-                last_err = f"upper cholesky_ex info={int(u_info.item())} on {dev_name}/{dtype}"
-                continue
+                wct_norm = float(t.linalg.vector_norm(wct_dev).item())
+                if wct_norm > 0.0:
+                    w_corr_eval = w_corr_f32_cpu.to(device=dev, dtype=dtype)
+                    res_norm = float(t.linalg.vector_norm((w_corr_eval @ H_try) - wct_dev).item())
+                    del w_corr_eval
+                    w_corr_eval = None
+                    rel_residual = res_norm / wct_norm
+                else:
+                    rel_residual = 0.0
+                del wct_dev
+                wct_dev = None
+                if not math.isfinite(rel_residual) or rel_residual > max_rel_residual:
+                    last_err = (
+                        f"rel_residual={rel_residual:.3e} > {max_rel_residual:.1e} "
+                        f"(l_diag_ratio_sq={l_diag_ratio_sq:.3e}) on {dev}/{dtype}"
+                    )
+                    continue
 
-            U_out = U.to(device=orig_device, dtype=t.float32)
-            del U
-            U = None
-            H_out = H_try.to(device=orig_device, dtype=t.float32)
-            del H_try
-            H_try = None
-            if not (t.isfinite(w_corr).all() and t.isfinite(U_out).all()):
-                last_err = f"non-finite output on {dev_name}/{dtype}"
-                continue
+                # Compute ||H||_inf and free H_try BEFORE cholesky_inverse(L) so H_try, L,
+                # and H_inv never coexist in FP64 on GPU; then compute ||H^-1||_inf and U.
+                h_norm_inf = float(t.linalg.matrix_norm(H_try, ord=float("inf")).item())
+                del H_try
+                H_try = None
+                if dev.type == "cuda":
+                    t.cuda.empty_cache()
+
+                H_inv = t.cholesky_inverse(L)
+                del L
+                L = None
+                if dev.type == "cuda":
+                    t.cuda.empty_cache()
+
+                hinv_norm_inf = float(t.linalg.matrix_norm(H_inv, ord=float("inf")).item())
+                cond_h_inf = h_norm_inf * hinv_norm_inf
+                # Symmetrize H_inv in-place (peak 2x instead of 4x from 0.5*(H_inv + H_inv.T)).
+                H_inv.add_(H_inv.T.clone()).mul_(0.5)
+                if dev.type == "cuda":
+                    t.cuda.empty_cache()
+
+                U, u_info = t.linalg.cholesky_ex(H_inv, upper=True)
+                del H_inv
+                H_inv = None
+                if int(u_info.item()) != 0 or not bool(t.isfinite(U).all().item()):
+                    last_err = f"upper cholesky_ex info={int(u_info.item())} on {dev}/{dtype}"
+                    continue
+
+                U_cpu = U.detach().to(device="cpu", dtype=t.float32)
+                del U
+                U = None
+                if dev.type == "cuda":
+                    t.cuda.empty_cache()
+                if not bool(t.isfinite(U_cpu).all().item()):
+                    last_err = f"non-finite FP32 cast U on {dev}/{dtype}"
+                    continue
+            finally:
+                del H_try, L, wct_dev, w_corr_d, w_corr_eval, H_inv, U
+                H_try = L = wct_dev = w_corr_d = w_corr_eval = H_inv = U = None
+                if dev.type == "cuda":
+                    t.cuda.empty_cache()
+                if ctx is not None:
+                    ctx.__exit__(None, None, None)
+
+            # All FP64 GPU allocations are completely freed; stage FP32 outputs on target_device.
+            out_ctx = t.cuda.device(target_device) if target_device.type == "cuda" else None
+            if out_ctx is not None:
+                out_ctx.__enter__()
+            try:
+                H_out = H_reg_cpu.to(device=target_device, dtype=t.float32)
+                if mult > 1.0:
+                    H_out.diagonal().add_((mult - 1.0) * ridge * diag_mean + 1e-8)
+                w_corr = w_corr_f32_cpu.to(device=target_device, dtype=t.float32)
+                U_out = U_cpu.to(device=target_device, dtype=t.float32)
+            finally:
+                if out_ctx is not None:
+                    out_ctx.__exit__(None, None, None)
+            del w_corr_f32_cpu, U_cpu
+
             chol_meta = {
-                "solver": f"{dev_name}:{str(dtype).split('.')[-1]}:ridge_x{mult:g}",
+                "solver": f"{dev}:{str(dtype).split('.')[-1]}:ridge_x{mult:g}",
                 "shrink": float(shrink),
                 "ridge_applied": float(ridge * mult),
-                "cond_est": float(cond_est),
+                "l_diag_ratio_sq": float(l_diag_ratio_sq),
+                "cond_h_inf": float(cond_h_inf),
                 "rel_residual": float(rel_residual),
             }
             return H_out, w_corr, U_out, chol_meta
         except RuntimeError as exc:
             if "out of memory" in str(exc).lower():
-                last_err = f"OOM on {dev_name}/{dtype}"
+                last_err = f"OOM on {dev}/{dtype}"
                 continue
             raise
-        finally:
-            del H_try, L, wct_dev, w_corr_d, H_inv, U
-            if orig_device.type == "cuda":
-                t.cuda.empty_cache()
 
     raise RuntimeError(f"Cholesky failed for K={k}: {last_err}")
+
+
+def safe_cholesky_gptq(
+    H_perm,
+    WCt_perm,
+    *,
+    ridge: float = 0.02,
+    shrink: float = 0.0,
+    max_rel_residual: float = 1e-4,
+    chol_device: str = "auto",
+    force_dtype: str | None = None,
+):
+    """Compatibility wrapper staging H_perm/WCt_perm to CPU and solving on H_perm.device."""
+    orig_device = _resolve_indexed_device(H_perm.device)
+    H_reg_cpu, WCt_cpu, diag_mean = prepare_regularized_hessian_cpu(
+        H_perm, WCt_perm, ridge=ridge, shrink=shrink
+    )
+    return safe_cholesky_gptq_from_cpu(
+        H_reg_cpu,
+        WCt_cpu,
+        diag_mean,
+        orig_device,
+        ridge=ridge,
+        shrink=shrink,
+        max_rel_residual=max_rel_residual,
+        chol_device=chol_device,
+        force_dtype=force_dtype,
+    )
 
 
 def quantize_matrix_full_k_cd_gptaq(
@@ -1227,20 +1577,30 @@ def quantize_matrix_full_k_cd_gptaq(
     verify_decode: bool = True,
     custom_books: dict[str, np.ndarray] | None = None,
     allow_cd_skip: bool = False,
+    device=None,
+    force_chol_dtype: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Run memory-bounded Full-K CD-GPTAQ on one dense matrix W [N, K].
 
-    `activations_iter` yields either:
-      - X_c tensors of shape [T_c, K] (standard mode: ac = q_fn(X_c), delta = X_c - ac), OR
-      - (ac, delta) pairs of [T_c, K] tensors (used for down projection with down_local_aq).
+    `w_fp32` may reside on CPU or GPU; if `device` is supplied it controls the compute
+    device while keeping inactive copies offloaded to CPU during Stage 2 Cholesky so
+    FP32 and FP64 Hessians never coexist on GPU.
     """
     import torch as t
+
+    _validate_calibration_params(
+        ridge=ridge,
+        shrink=shrink,
+        max_shift=max_shift,
+        max_rel_residual=max_rel_residual,
+        cd_passes=cd_passes,
+    )
 
     t0 = time.monotonic()
     t.backends.cuda.matmul.allow_tf32 = False
     t.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 
-    device = w_fp32.device
+    target_device = _resolve_indexed_device(w_fp32.device if device is None else device)
     n_out, k_in = int(w_fp32.shape[0]), int(w_fp32.shape[1])
     if (n_out % 16) != 0 or (k_in % 128) != 0:
         raise ValueError(f"Dense FROST requires N%16==0, K%128==0; got ({n_out}, {k_in})")
@@ -1249,186 +1609,213 @@ def quantize_matrix_full_k_cd_gptaq(
 
     q_fn = quantize_act_a32 if act_mode == "a32" else quantize_act_a64
     book_np = codebook_table(bits, zero=zero, custom_books=custom_books)
-    book_t = t.tensor(book_np, device=device, dtype=t.int8)
 
-    # Stage 1: Streaming chunked accumulation of H = A^T A and W@C^T = (W @ Delta^T) @ A
-    H = t.zeros((k_in, k_in), device=device, dtype=t.float32)
-    WCt = t.zeros((n_out, k_in), device=device, dtype=t.float32)
-    total_tokens = 0
-    for item in activations_iter:
-        if isinstance(item, tuple):
-            ac_raw, delta_raw = item
-            ac = ac_raw.to(device=device, dtype=t.float32, non_blocking=True)
-            delta = delta_raw.to(device=device, dtype=t.float32, non_blocking=True)
-        else:
-            xc = item.to(device=device, dtype=t.float32, non_blocking=True)
-            ac = q_fn(xc)
-            delta = xc - ac
-            del xc
-        H.addmm_(ac.T, ac)
-        w_delta_t = t.mm(w_fp32, delta.T)
-        WCt.addmm_(w_delta_t, ac)
-        total_tokens += int(ac.size(0))
-        del ac, delta, w_delta_t
+    dev_ctx = t.cuda.device(target_device) if target_device.type == "cuda" else None
+    if dev_ctx is not None:
+        dev_ctx.__enter__()
+    try:
+        book_t = t.tensor(book_np, device=target_device, dtype=t.int8)
+        w_stage1 = w_fp32.to(device=target_device, dtype=t.float32)
 
-    if total_tokens <= 0:
-        raise ValueError("Empty activation stream")
-    inv_tok = 1.0 / float(total_tokens)
-    H.mul_(inv_tok)
-    WCt.mul_(inv_tok)
+        # Stage 1: Streaming chunked accumulation of H = A^T A and W@C^T = (W @ Delta^T) @ A
+        H = t.zeros((k_in, k_in), device=target_device, dtype=t.float32)
+        WCt = t.zeros((n_out, k_in), device=target_device, dtype=t.float32)
+        total_tokens = 0
+        for item in activations_iter:
+            if isinstance(item, tuple):
+                ac_raw, delta_raw = item
+                ac = ac_raw.to(device=target_device, dtype=t.float32, non_blocking=True)
+                delta = delta_raw.to(device=target_device, dtype=t.float32, non_blocking=True)
+            else:
+                xc = item.to(device=target_device, dtype=t.float32, non_blocking=True)
+                ac = q_fn(xc)
+                delta = xc - ac
+                del xc
+            H.addmm_(ac.T, ac)
+            w_delta_t = t.mm(w_stage1, delta.T)
+            WCt.addmm_(w_delta_t, ac)
+            total_tokens += int(ac.size(0))
+            del ac, delta, w_delta_t
 
-    # Stage 2: Hierarchical 128/8 actorder + regularized Cholesky + GPTQ inverse factor
-    perm, inv_perm, p128, p8, p1 = build_hierarchical_actorder(H.diagonal())
-    H_perm = H.index_select(0, perm).index_select(1, perm)
-    del H
-    # Offload W_perm to CPU during Cholesky so FP64 escalation has maximum VRAM headroom.
-    W_perm_cpu = w_fp32.index_select(1, perm).detach().cpu()
-    WCt_perm = WCt.index_select(1, perm)
-    del WCt
+        if total_tokens <= 0:
+            raise ValueError("Empty activation stream")
+        inv_tok = 1.0 / float(total_tokens)
+        H.mul_(inv_tok)
+        WCt.mul_(inv_tok)
 
-    H_reg, w_corr, U, chol_meta = safe_cholesky_gptq(
-        H_perm,
-        WCt_perm,
-        ridge=ridge,
-        shrink=shrink,
-        max_rel_residual=max_rel_residual,
-        chol_device=chol_device,
-    )
-    del H_perm, WCt_perm
-    W_perm = W_perm_cpu.to(device=device, dtype=t.float32)
-    del W_perm_cpu
-
-    # Fix 1: max_shift <= 0.10 * ||W|| clamp + ||dW||F/||W||F telemetry BEFORE forming W*.
-    w_norm = float(t.linalg.vector_norm(W_perm).item())
-    corr_norm = float(t.linalg.vector_norm(w_corr).item())
-    shift_ratio_raw = corr_norm / max(w_norm, 1e-12)
-    shift_clipped = False
-    if max_shift > 0.0 and w_norm > 0.0 and corr_norm > max_shift * w_norm:
-        w_corr.mul_((max_shift * w_norm) / corr_norm)
-        shift_clipped = True
-        shift_ratio_applied = float(max_shift)
-    else:
-        shift_ratio_applied = float(shift_ratio_raw)
-
-    W_star = W_perm + w_corr
-    del W_perm, w_corr
-
-    # Stage 3a: Sequential Full-K GPTQ over K128 blocks using full upper factor U
-    n_k128 = k_in // 128
-    W_work = W_star.clone()
-    W_hat = t.empty_like(W_star)
-    codes_perm = t.empty((n_out, k_in), device=device, dtype=t.uint8)
-    tids_perm = t.empty((n_out, k_in // 8), device=device, dtype=t.uint8)
-    scales_perm = t.empty((n_out, n_k128), device=device, dtype=t.uint16)
-
-    diag_h_reg = H_reg.diagonal()
-    for b_idx in range(n_k128):
-        c0 = b_idx * 128
-        c1 = c0 + 128
-        w_blk = W_work[:, c0:c1]
-        q_blk, c_blk, tid_blk, s_blk = _fit_k128_block(
-            w_blk, bits, book_t, diag_weights=diag_h_reg[c0:c1]
+        # Stage 2: Hierarchical 128/8 actorder + CPU staging BEFORE Cholesky.
+        # Drop ALL GPU FP32 H, WCt, and W references before entering Cholesky so FP32+FP64 never coexist.
+        perm, inv_perm, p128, p8, p1 = build_hierarchical_actorder(H.diagonal())
+        W_perm_cpu = w_stage1.index_select(1, perm).detach().cpu()
+        del w_stage1
+        H_perm = H.index_select(0, perm).index_select(1, perm)
+        del H
+        WCt_perm = WCt.index_select(1, perm)
+        del WCt
+        H_reg_cpu, WCt_cpu, diag_mean = prepare_regularized_hessian_cpu(
+            H_perm, WCt_perm, ridge=ridge, shrink=shrink
         )
-        W_hat[:, c0:c1] = q_blk
-        codes_perm[:, c0:c1] = c_blk
-        tids_perm[:, b_idx * 16 : (b_idx + 1) * 16] = tid_blk
-        scales_perm[:, b_idx] = s_blk
+        del H_perm, WCt_perm
+        if target_device.type == "cuda":
+            t.cuda.empty_cache()
 
-        if c1 < k_in:
-            err = w_blk - q_blk
-            U_bb = U[c0:c1, c0:c1]
-            err_scaled = t.linalg.solve_triangular(U_bb.T, err.T, upper=False).T
-            W_work[:, c1:].addmm_(err_scaled, U[c0:c1, c1:], beta=1.0, alpha=-1.0)
-            del err, err_scaled
+        H_reg, w_corr, U, chol_meta = safe_cholesky_gptq_from_cpu(
+            H_reg_cpu,
+            WCt_cpu,
+            diag_mean,
+            target_device,
+            ridge=ridge,
+            shrink=shrink,
+            max_rel_residual=max_rel_residual,
+            chol_device=chol_device,
+            force_dtype=force_chol_dtype,
+        )
+        del H_reg_cpu, WCt_cpu
+        W_perm = W_perm_cpu.to(device=target_device, dtype=t.float32)
+        del W_perm_cpu
 
-    del W_work, U
+        # Fix 1 / P1-3: max_shift in [0.0, 0.10] strictly enforced; max_shift==0 zeroes w_corr.
+        w_norm = float(t.linalg.vector_norm(W_perm).item())
+        corr_norm = float(t.linalg.vector_norm(w_corr).item())
+        shift_ratio_raw = corr_norm / max(w_norm, 1e-12)
+        shift_clipped = False
+        if max_shift == 0.0:
+            if corr_norm > 0.0:
+                w_corr.zero_()
+                shift_clipped = True
+            shift_ratio_applied = 0.0
+        elif w_norm > 0.0 and corr_norm > max_shift * w_norm:
+            w_corr.mul_((max_shift * w_norm) / corr_norm)
+            shift_clipped = True
+            shift_ratio_applied = float(max_shift)
+        else:
+            shift_ratio_applied = float(shift_ratio_raw)
 
-    def quad_loss(w_q, w_ref, h_mat) -> float:
-        diff = w_q - w_ref
-        return float((diff * (diff @ h_mat)).sum().item())
+        W_star = W_perm + w_corr
+        del W_perm, w_corr
 
-    loss_after_gptq = quad_loss(W_hat, W_star, H_reg)
+        # Stage 3a: Sequential Full-K GPTQ over K128 blocks using full upper factor U
+        n_k128 = k_in // 128
+        W_work = W_star.clone()
+        W_hat = t.empty_like(W_star)
+        codes_perm = t.empty((n_out, k_in), device=target_device, dtype=t.uint8)
+        tids_perm = t.empty((n_out, k_in // 8), device=target_device, dtype=t.uint8)
+        scales_perm = t.empty((n_out, n_k128), device=target_device, dtype=t.uint16)
 
-    # Stage 3b: Monotonic Coordinate Descent over K128 blocks (cd_passes).
-    # Fix 4 & 5: Precompute L_bb ONCE per K128 block before the CD pass loop and
-    # fail/log on any info_bb != 0 block skip.
-    cd_accepted_rows = 0
-    cd_total_rows = 0
-    cd_skipped_blocks = 0
-    cd_chol_calls = 0
-    if cd_passes > 0:
-        L_blocks: list[Any] = []
+        diag_h_reg = H_reg.diagonal()
         for b_idx in range(n_k128):
             c0 = b_idx * 128
             c1 = c0 + 128
-            H_bb = H_reg[c0:c1, c0:c1]
-            L_bb, info_bb = t.linalg.cholesky_ex(0.5 * (H_bb + H_bb.T))
-            cd_chol_calls += 1
-            if int(info_bb.item()) != 0 or not bool(t.isfinite(L_bb).all().item()):
-                cd_skipped_blocks += 1
-                L_blocks.append(None)
-            else:
-                L_blocks.append(L_bb)
-        if cd_skipped_blocks > 0 and not allow_cd_skip:
-            raise RuntimeError(
-                f"CD block Cholesky failed on {cd_skipped_blocks}/{n_k128} K128 blocks"
+            w_blk = W_work[:, c0:c1]
+            q_blk, c_blk, tid_blk, s_blk = _fit_k128_block(
+                w_blk, bits, book_t, diag_weights=diag_h_reg[c0:c1]
             )
+            W_hat[:, c0:c1] = q_blk
+            codes_perm[:, c0:c1] = c_blk
+            tids_perm[:, b_idx * 16 : (b_idx + 1) * 16] = tid_blk
+            scales_perm[:, b_idx] = s_blk
 
-        G = (W_hat - W_star) @ H_reg
-        for _pass in range(cd_passes):
+            if c1 < k_in:
+                err = w_blk - q_blk
+                U_bb = U[c0:c1, c0:c1]
+                err_scaled = t.linalg.solve_triangular(U_bb.T, err.T, upper=False).T
+                W_work[:, c1:].addmm_(err_scaled, U[c0:c1, c1:], beta=1.0, alpha=-1.0)
+                del err, err_scaled
+
+        del W_work, U
+
+        def quad_loss(w_q, w_ref, h_mat) -> float:
+            diff = w_q - w_ref
+            return float((diff * (diff @ h_mat)).sum().item())
+
+        loss_after_gptq = quad_loss(W_hat, W_star, H_reg)
+
+        # Stage 3b: Monotonic Coordinate Descent over K128 blocks (cd_passes).
+        cd_accepted_rows = 0
+        cd_total_rows = 0
+        cd_skipped_blocks = 0
+        cd_chol_calls = 0
+        if cd_passes > 0:
+            L_blocks: list[Any] = []
             for b_idx in range(n_k128):
-                L_bb = L_blocks[b_idx]
-                if L_bb is None:
-                    continue
                 c0 = b_idx * 128
                 c1 = c0 + 128
                 H_bb = H_reg[c0:c1, c0:c1]
-                G_b = G[:, c0:c1]
-                step = t.cholesky_solve(G_b.T, L_bb).T
-                w_target = W_hat[:, c0:c1] - step
-                q_new, c_new, tid_new, s_new = _fit_k128_block(
-                    w_target, bits, book_t, diag_weights=H_bb.diagonal()
+                L_bb, info_bb = t.linalg.cholesky_ex(0.5 * (H_bb + H_bb.T))
+                cd_chol_calls += 1
+                if int(info_bb.item()) != 0 or not bool(t.isfinite(L_bb).all().item()):
+                    cd_skipped_blocks += 1
+                    L_blocks.append(None)
+                else:
+                    L_blocks.append(L_bb)
+            if cd_skipped_blocks > 0 and not allow_cd_skip:
+                raise RuntimeError(
+                    f"CD block Cholesky failed on {cd_skipped_blocks}/{n_k128} K128 blocks"
                 )
-                dw = q_new - W_hat[:, c0:c1]
-                delta_loss = (dw * (2.0 * G_b + dw @ H_bb)).sum(dim=1)
-                accept = delta_loss < 0.0
-                cd_total_rows += n_out
-                if accept.any():
-                    cd_accepted_rows += int(accept.sum().item())
-                    dw_acc = t.where(accept[:, None], dw, t.zeros_like(dw))
-                    W_hat[:, c0:c1] = t.where(accept[:, None], q_new, W_hat[:, c0:c1])
-                    codes_perm[:, c0:c1] = t.where(accept[:, None], c_new, codes_perm[:, c0:c1])
-                    tids_perm[:, b_idx * 16 : (b_idx + 1) * 16] = t.where(
-                        accept[:, None], tid_new, tids_perm[:, b_idx * 16 : (b_idx + 1) * 16]
+
+            G = (W_hat - W_star) @ H_reg
+            for _pass in range(cd_passes):
+                for b_idx in range(n_k128):
+                    L_bb = L_blocks[b_idx]
+                    if L_bb is None:
+                        continue
+                    c0 = b_idx * 128
+                    c1 = c0 + 128
+                    H_bb = H_reg[c0:c1, c0:c1]
+                    G_b = G[:, c0:c1]
+                    step = t.cholesky_solve(G_b.T, L_bb).T
+                    w_target = W_hat[:, c0:c1] - step
+                    q_new, c_new, tid_new, s_new = _fit_k128_block(
+                        w_target, bits, book_t, diag_weights=H_bb.diagonal()
                     )
-                    scales_perm[:, b_idx] = t.where(accept, s_new, scales_perm[:, b_idx])
-                    G.addmm_(dw_acc, H_reg[c0:c1, :])
-        del G, L_blocks
+                    dw = q_new - W_hat[:, c0:c1]
+                    delta_loss = (dw * (2.0 * G_b + dw @ H_bb)).sum(dim=1)
+                    accept = delta_loss < 0.0
+                    cd_total_rows += n_out
+                    if accept.any():
+                        cd_accepted_rows += int(accept.sum().item())
+                        dw_acc = t.where(accept[:, None], dw, t.zeros_like(dw))
+                        W_hat[:, c0:c1] = t.where(accept[:, None], q_new, W_hat[:, c0:c1])
+                        codes_perm[:, c0:c1] = t.where(accept[:, None], c_new, codes_perm[:, c0:c1])
+                        tids_perm[:, b_idx * 16 : (b_idx + 1) * 16] = t.where(
+                            accept[:, None], tid_new, tids_perm[:, b_idx * 16 : (b_idx + 1) * 16]
+                        )
+                        scales_perm[:, b_idx] = t.where(accept, s_new, scales_perm[:, b_idx])
+                        G.addmm_(dw_acc, H_reg[c0:c1, :])
+            del G, L_blocks
 
-    loss_after_cd = quad_loss(W_hat, W_star, H_reg)
-    del W_star, H_reg
+        loss_after_cd = quad_loss(W_hat, W_star, H_reg)
+        del W_star, H_reg
 
-    # Stage 4: Lossless hierarchical unpermute back to original column order
-    inv_p128 = t.empty_like(p128)
-    inv_p128[p128] = t.arange(n_k128, device=device, dtype=p128.dtype)
-    scales_orig = scales_perm.index_select(1, inv_p128)
+        # Stage 4: Lossless hierarchical unpermute back to original column order
+        inv_p128 = t.empty_like(p128)
+        inv_p128[p128] = t.arange(n_k128, device=target_device, dtype=p128.dtype)
+        scales_orig = scales_perm.index_select(1, inv_p128)
 
-    tids_3d = tids_perm.reshape(n_out, n_k128, 16)
-    inv_p8 = t.empty_like(p8)
-    inv_p8.scatter_(1, p8, t.arange(16, device=device, dtype=p8.dtype).unsqueeze(0).expand(n_k128, -1))
-    tids_unp8 = t.gather(tids_3d, 2, inv_p8.unsqueeze(0).expand(n_out, -1, -1))
-    tids_orig = tids_unp8.index_select(1, inv_p128).reshape(n_out, k_in // 8)
+        tids_3d = tids_perm.reshape(n_out, n_k128, 16)
+        inv_p8 = t.empty_like(p8)
+        inv_p8.scatter_(1, p8, t.arange(16, device=target_device, dtype=p8.dtype).unsqueeze(0).expand(n_k128, -1))
+        tids_unp8 = t.gather(tids_3d, 2, inv_p8.unsqueeze(0).expand(n_out, -1, -1))
+        tids_orig = tids_unp8.index_select(1, inv_p128).reshape(n_out, k_in // 8)
 
-    codes_orig = codes_perm.index_select(1, inv_perm)
-    w_hat_orig = W_hat.index_select(1, inv_perm)
+        codes_orig = codes_perm.index_select(1, inv_perm)
+        w_hat_orig = W_hat.index_select(1, inv_perm)
 
-    codes_np = codes_orig.cpu().numpy()
-    tids_np = tids_orig.cpu().numpy()
-    scales_np = scales_orig.cpu().numpy()
+        codes_np = codes_orig.cpu().numpy()
+        tids_np = tids_orig.cpu().numpy()
+        scales_np = scales_orig.cpu().numpy()
+        w_hat_np = w_hat_orig.cpu().numpy() if verify_decode else None
+        del codes_orig, tids_orig, scales_orig, w_hat_orig, codes_perm, tids_perm, scales_perm, W_hat
+    finally:
+        if target_device.type == "cuda":
+            t.cuda.empty_cache()
+        if dev_ctx is not None:
+            dev_ctx.__exit__(None, None, None)
+
     packed = pack_dense_tiles(bits, codes_np, tids_np, scales_np)
 
-    decode_max_diff = 0
-    dequant_max_diff = 0.0
+    decode_max_diff: int | None
+    dequant_max_diff: float | None
     if verify_decode:
         dec_levels, dec_scales = decode_dense_tiles(packed, bits, n_out, k_in, book_np)
         bank = (scales_np >> np.uint16(15)).astype(np.int32)
@@ -1440,12 +1827,17 @@ def quantize_matrix_full_k_cd_gptaq(
             exp_levels = np.where((codes_np & 8) != 0, -exp_levels, exp_levels)
         decode_max_diff = int(np.max(np.abs(dec_levels - exp_levels)))
         dec_w = dec_levels.astype(np.float32) * np.repeat(dec_scales, 128, axis=1)
-        dequant_max_diff = float(np.max(np.abs(dec_w - w_hat_orig.cpu().numpy())))
+        dequant_max_diff = float(np.max(np.abs(dec_w - w_hat_np)))
         if decode_max_diff != 0 or dequant_max_diff != 0.0:
             raise RuntimeError(
                 f"Tile roundtrip failed: decode_max_diff={decode_max_diff}, "
                 f"dequant_max_diff={dequant_max_diff}"
             )
+        verify_decode_status = "passed"
+    else:
+        decode_max_diff = None
+        dequant_max_diff = None
+        verify_decode_status = "skipped"
 
     elapsed = time.monotonic() - t0
     stats = {
@@ -1458,7 +1850,8 @@ def quantize_matrix_full_k_cd_gptaq(
         "chol_solver": chol_meta["solver"],
         "shrink": chol_meta["shrink"],
         "ridge_applied": chol_meta["ridge_applied"],
-        "cond_est": chol_meta["cond_est"],
+        "l_diag_ratio_sq": chol_meta["l_diag_ratio_sq"],
+        "cond_h_inf": chol_meta["cond_h_inf"],
         "rel_residual": chol_meta["rel_residual"],
         "max_shift": float(max_shift),
         "shift_ratio_raw": float(shift_ratio_raw),
@@ -1471,6 +1864,7 @@ def quantize_matrix_full_k_cd_gptaq(
         "cd_total_rows": cd_total_rows,
         "cd_chol_calls": cd_chol_calls,
         "cd_skipped_blocks": cd_skipped_blocks,
+        "verify_decode_status": verify_decode_status,
         "decode_max_diff": decode_max_diff,
         "dequant_max_diff": dequant_max_diff,
         "packed_bytes": len(packed),
@@ -1498,11 +1892,14 @@ def calibrate_layer_ffn(
     device_str: str = "auto",
     chol_device: str = "auto",
     custom_books: dict[str, np.ndarray] | None = None,
+    force_chol_dtype: str | None = None,
 ) -> tuple[dict[str, bytes], dict[str, Any]]:
     """Calibrate one dense FFN layer (gate, up, down) sequentially with quantized readback.
 
-    Fix 2 & Fix 7:
-      - Keeps inactive matrices offloaded on CPU.
+    Fix 2, Fix 7, P1-2, P1-3:
+      - Validates all calibration parameters upfront.
+      - Pins all CUDA work strictly to the exact indexed device via torch.cuda.device(device).
+      - Keeps inactive matrices on CPU so caller holds ZERO GPU weight copies during Stage 2 Cholesky.
       - Quantizes gate and up sequentially, reads back packed tiles via decode_dense_matrix_f32
         using the active codebooks, and forms hq_raw WITHOUT double-dividing up by alpha.
       - Feeds down (a64(hq_raw), Delta_h) where:
@@ -1510,150 +1907,180 @@ def calibrate_layer_ffn(
     """
     import torch as t
 
-    if device_str == "auto":
-        device = t.device("cuda" if t.cuda.is_available() else "cpu")
-    else:
-        device = t.device(device_str)
+    if profile not in PROFILE_TYPES:
+        raise ValueError(f"Unsupported FROST profile {profile!r}")
+    if x_cpu.ndim != 2 or int(x_cpu.shape[0]) <= 0:
+        raise ValueError(f"x_cpu must be 2D [T, hidden] with T > 0, got shape {tuple(x_cpu.shape)}")
+    ffn, hidden = int(w_gate_cpu.shape[0]), int(w_gate_cpu.shape[1])
+    if int(x_cpu.shape[1]) != hidden:
+        raise ValueError(f"x_cpu hidden dim {int(x_cpu.shape[1])} != weight hidden dim {hidden}")
+    if tuple(w_up_cpu.shape) != (ffn, hidden) or tuple(w_down_cpu.shape) != (hidden, ffn):
+        raise ValueError(
+            f"FFN shape mismatch: gate={tuple(w_gate_cpu.shape)} up={tuple(w_up_cpu.shape)} down={tuple(w_down_cpu.shape)}"
+        )
+    if not bool(t.isfinite(x_cpu.float()).all().item()):
+        raise ValueError("x_cpu contains non-finite values")
+    tokens = int(x_cpu.shape[0])
+    _validate_calibration_params(
+        ridge=ridge,
+        shrink=shrink,
+        max_shift=max_shift,
+        max_rel_residual=max_rel_residual,
+        down_local_aq=down_local_aq,
+        swi_power=swi_power,
+        cd_passes=cd_passes,
+        tokens=tokens,
+        chunk_tokens=chunk_tokens,
+    )
 
-    if device.type == "cuda":
-        t.cuda.reset_peak_memory_stats(device)
+    if device_str == "auto":
+        device = _resolve_indexed_device("cuda" if t.cuda.is_available() else "cpu")
+    else:
+        device = _resolve_indexed_device(device_str)
 
     g_type, u_type, d_type = PROFILE_TYPES[profile]
     use_zero = default_zero_for_profile(profile) if zero is None else bool(zero)
     g_bits, u_bits, d_bits = g_type - 157, u_type - 157, d_type - 157
-    ffn, hidden = int(w_gate_cpu.shape[0]), int(w_gate_cpu.shape[1])
-    tokens = int(x_cpu.shape[0])
 
-    # Pass 1: SwiGLU channel scaling (keep only gate + up active briefly, then offload).
-    w_gate_dev = w_gate_cpu.to(device=device, dtype=t.float32)
-    w_up_dev = w_up_cpu.to(device=device, dtype=t.float32)
-    h_abs_sum = t.zeros((ffn,), device=device, dtype=t.float32)
-    for t0 in range(0, tokens, chunk_tokens):
-        xc = x_cpu[t0 : t0 + chunk_tokens].to(device=device, dtype=t.float32)
-        g = xc @ w_gate_dev.T
-        u = xc @ w_up_dev.T
-        h = (g * t.sigmoid(g)) * u
-        h_abs_sum += h.abs().sum(dim=0)
-        del xc, g, u, h
-    alpha = compute_swi_scale(h_abs_sum / float(tokens), swi_power=swi_power)
-    alpha_cpu = alpha.detach().cpu()
-    del w_up_dev
-    if device.type == "cuda":
-        t.cuda.empty_cache()
+    dev_ctx = t.cuda.device(device) if device.type == "cuda" else None
+    if dev_ctx is not None:
+        dev_ctx.__enter__()
+    try:
+        if device.type == "cuda":
+            t.cuda.reset_peak_memory_stats(device)
 
-    def gu_chunks():
+        # Pass 1: SwiGLU channel scaling (keep only gate + up active briefly, then release both).
+        w_gate_dev = w_gate_cpu.to(device=device, dtype=t.float32)
+        w_up_dev = w_up_cpu.to(device=device, dtype=t.float32)
+        h_abs_sum = t.zeros((ffn,), device=device, dtype=t.float32)
         for t0 in range(0, tokens, chunk_tokens):
-            yield x_cpu[t0 : t0 + chunk_tokens]
+            xc = x_cpu[t0 : t0 + chunk_tokens].to(device=device, dtype=t.float32)
+            g = xc @ w_gate_dev.T
+            u = xc @ w_up_dev.T
+            h = (g * t.sigmoid(g)) * u
+            h_abs_sum += h.abs().sum(dim=0)
+            del xc, g, u, h
+        alpha = compute_swi_scale(h_abs_sum / float(tokens), swi_power=swi_power)
+        alpha_cpu = alpha.detach().cpu()
+        del w_gate_dev, w_up_dev, h_abs_sum, alpha
+        if device.type == "cuda":
+            t.cuda.empty_cache()
 
-    # Step 2a: Quantize gate alone on GPU, then offload and read back quantized tiles.
-    packed_gate, st_gate = quantize_matrix_full_k_cd_gptaq(
-        w_gate_dev,
-        gu_chunks(),
-        bits=g_bits,
-        zero=use_zero,
-        act_mode="a32",
-        ridge=ridge,
-        shrink=shrink,
-        max_shift=max_shift,
-        max_rel_residual=max_rel_residual,
-        cd_passes=cd_passes,
-        chol_device=chol_device,
-        custom_books=custom_books,
-    )
-    del w_gate_dev
-    if device.type == "cuda":
-        t.cuda.empty_cache()
-
-    # Step 2b: Quantize scaled up alone on GPU, then offload.
-    w_up_scaled_cpu = w_up_cpu.float() / alpha_cpu[:, None]
-    w_up_scaled_dev = w_up_scaled_cpu.to(device=device, dtype=t.float32)
-    packed_up, st_up = quantize_matrix_full_k_cd_gptaq(
-        w_up_scaled_dev,
-        gu_chunks(),
-        bits=u_bits,
-        zero=use_zero,
-        act_mode="a32",
-        ridge=ridge,
-        shrink=shrink,
-        max_shift=max_shift,
-        max_rel_residual=max_rel_residual,
-        cd_passes=cd_passes,
-        chol_device=chol_device,
-        custom_books=custom_books,
-    )
-    del w_up_scaled_dev
-    if device.type == "cuda":
-        t.cuda.empty_cache()
-
-    # Step 2c: Read back quantized gate/up matrices from packed FROST tiles and active books!
-    book_g = codebook_table(g_bits, zero=use_zero, custom_books=custom_books)
-    book_u = codebook_table(u_bits, zero=use_zero, custom_books=custom_books)
-    w_hat_gate_cpu = t.from_numpy(decode_dense_matrix_f32(packed_gate, g_bits, ffn, hidden, book_g))
-    w_hat_up_scaled_cpu = t.from_numpy(decode_dense_matrix_f32(packed_up, u_bits, ffn, hidden, book_u))
-
-    # Pre-stream (a_down, Delta_h) pairs on CPU chunks -> down GPU pass never holds gate/up weights!
-    w_down_scaled_dev = (w_down_cpu.float() * alpha_cpu[None, :]).to(device=device, dtype=t.float32)
-    dn = float(down_local_aq)
-
-    hq_rms_acc = 0.0
-    hloc_rms_acc = 0.0
-    hdiff_rms_acc = 0.0
-
-    def down_pair_chunks():
-        nonlocal hq_rms_acc, hloc_rms_acc, hdiff_rms_acc
-        wg_q = w_hat_gate_cpu.to(device=device, dtype=t.float32)
-        wu_q_s = w_hat_up_scaled_cpu.to(device=device, dtype=t.float32)
-        wg_fp = w_gate_cpu.to(device=device, dtype=t.float32) if dn != 0.0 else None
-        wu_fp_s = w_up_scaled_cpu.to(device=device, dtype=t.float32) if dn != 0.0 else None
-        try:
+        def gu_chunks():
             for t0 in range(0, tokens, chunk_tokens):
-                xc = x_cpu[t0 : t0 + chunk_tokens].to(device=device, dtype=t.float32)
-                xq = quantize_act_a32(xc)
-                # IMPORTANT: wu_q_s already has / alpha baked in -- do NOT divide by alpha again!
-                g_q = xq @ wg_q.T
-                u_q = xq @ wu_q_s.T
-                hq_raw = (g_q * t.sigmoid(g_q)) * u_q
-                a_down = quantize_act_a64(hq_raw)
-                delta = hq_raw - a_down
-                hq_rms_acc += float((hq_raw * hq_raw).sum().item())
-                if dn != 0.0:
-                    g_fp = xc @ wg_fp.T
-                    u_fp_s = xc @ wu_fp_s.T
-                    h_local = (g_fp * t.sigmoid(g_fp)) * u_fp_s
-                    diff_h = h_local - hq_raw
-                    hloc_rms_acc += float((h_local * h_local).sum().item())
-                    hdiff_rms_acc += float((diff_h * diff_h).sum().item())
-                    delta = delta + dn * diff_h
-                    del g_fp, u_fp_s, h_local, diff_h
-                yield (a_down, delta)
-                del xc, xq, g_q, u_q, hq_raw, a_down, delta
-        finally:
-            # Release gate/up copies before Stage 2 Cholesky on down!
-            del wg_q, wu_q_s, wg_fp, wu_fp_s
-            if device.type == "cuda":
-                t.cuda.empty_cache()
+                yield x_cpu[t0 : t0 + chunk_tokens]
 
-    packed_down, st_down = quantize_matrix_full_k_cd_gptaq(
-        w_down_scaled_dev,
-        down_pair_chunks(),
-        bits=d_bits,
-        zero=use_zero,
-        act_mode="a64",
-        ridge=ridge,
-        shrink=shrink,
-        max_shift=max_shift,
-        max_rel_residual=max_rel_residual,
-        cd_passes=cd_passes,
-        chol_device=chol_device,
-        custom_books=custom_books,
-    )
-    del w_down_scaled_dev
-    if device.type == "cuda":
-        t.cuda.empty_cache()
+        # Step 2a: Quantize gate from CPU weight (caller holds zero GPU weight copies during Cholesky).
+        packed_gate, st_gate = quantize_matrix_full_k_cd_gptaq(
+            w_gate_cpu,
+            gu_chunks(),
+            bits=g_bits,
+            zero=use_zero,
+            act_mode="a32",
+            ridge=ridge,
+            shrink=shrink,
+            max_shift=max_shift,
+            max_rel_residual=max_rel_residual,
+            cd_passes=cd_passes,
+            chol_device=chol_device,
+            custom_books=custom_books,
+            device=device,
+            force_chol_dtype=force_chol_dtype,
+        )
 
-    peak_vram_gib = 0.0
-    if device.type == "cuda":
-        peak_vram_gib = round(t.cuda.max_memory_allocated(device) / float(1 << 30), 4)
+        # Step 2b: Quantize scaled up from CPU weight.
+        w_up_scaled_cpu = w_up_cpu.float() / alpha_cpu[:, None]
+        packed_up, st_up = quantize_matrix_full_k_cd_gptaq(
+            w_up_scaled_cpu,
+            gu_chunks(),
+            bits=u_bits,
+            zero=use_zero,
+            act_mode="a32",
+            ridge=ridge,
+            shrink=shrink,
+            max_shift=max_shift,
+            max_rel_residual=max_rel_residual,
+            cd_passes=cd_passes,
+            chol_device=chol_device,
+            custom_books=custom_books,
+            device=device,
+            force_chol_dtype=force_chol_dtype,
+        )
+
+        # Step 2c: Read back quantized gate/up matrices from packed FROST tiles and active books!
+        book_g = codebook_table(g_bits, zero=use_zero, custom_books=custom_books)
+        book_u = codebook_table(u_bits, zero=use_zero, custom_books=custom_books)
+        w_hat_gate_cpu = t.from_numpy(decode_dense_matrix_f32(packed_gate, g_bits, ffn, hidden, book_g))
+        w_hat_up_scaled_cpu = t.from_numpy(decode_dense_matrix_f32(packed_up, u_bits, ffn, hidden, book_u))
+
+        # Keep w_down_scaled on CPU so caller holds ZERO GPU tensors during down Stage 2 Cholesky!
+        w_down_scaled_cpu = w_down_cpu.float() * alpha_cpu[None, :]
+        dn = float(down_local_aq)
+
+        hq_rms_acc = 0.0
+        hloc_rms_acc = 0.0
+        hdiff_rms_acc = 0.0
+
+        def down_pair_chunks():
+            nonlocal hq_rms_acc, hloc_rms_acc, hdiff_rms_acc
+            wg_q = w_hat_gate_cpu.to(device=device, dtype=t.float32)
+            wu_q_s = w_hat_up_scaled_cpu.to(device=device, dtype=t.float32)
+            wg_fp = w_gate_cpu.to(device=device, dtype=t.float32) if dn != 0.0 else None
+            wu_fp_s = w_up_scaled_cpu.to(device=device, dtype=t.float32) if dn != 0.0 else None
+            try:
+                for t0 in range(0, tokens, chunk_tokens):
+                    xc = x_cpu[t0 : t0 + chunk_tokens].to(device=device, dtype=t.float32)
+                    xq = quantize_act_a32(xc)
+                    # IMPORTANT: wu_q_s already has / alpha baked in -- do NOT divide by alpha again!
+                    g_q = xq @ wg_q.T
+                    u_q = xq @ wu_q_s.T
+                    hq_raw = (g_q * t.sigmoid(g_q)) * u_q
+                    a_down = quantize_act_a64(hq_raw)
+                    delta = hq_raw - a_down
+                    hq_rms_acc += float((hq_raw * hq_raw).sum().item())
+                    if dn != 0.0:
+                        g_fp = xc @ wg_fp.T
+                        u_fp_s = xc @ wu_fp_s.T
+                        h_local = (g_fp * t.sigmoid(g_fp)) * u_fp_s
+                        diff_h = h_local - hq_raw
+                        hloc_rms_acc += float((h_local * h_local).sum().item())
+                        hdiff_rms_acc += float((diff_h * diff_h).sum().item())
+                        delta = delta + dn * diff_h
+                        del g_fp, u_fp_s, h_local, diff_h
+                    yield (a_down, delta)
+                    del xc, xq, g_q, u_q, hq_raw, a_down, delta
+            finally:
+                # Release gate/up copies before Stage 2 Cholesky on down!
+                del wg_q, wu_q_s, wg_fp, wu_fp_s
+                if device.type == "cuda":
+                    t.cuda.empty_cache()
+
+        packed_down, st_down = quantize_matrix_full_k_cd_gptaq(
+            w_down_scaled_cpu,
+            down_pair_chunks(),
+            bits=d_bits,
+            zero=use_zero,
+            act_mode="a64",
+            ridge=ridge,
+            shrink=shrink,
+            max_shift=max_shift,
+            max_rel_residual=max_rel_residual,
+            cd_passes=cd_passes,
+            chol_device=chol_device,
+            custom_books=custom_books,
+            device=device,
+            force_chol_dtype=force_chol_dtype,
+        )
+        del w_down_scaled_cpu, w_up_scaled_cpu, w_hat_gate_cpu, w_hat_up_scaled_cpu
+        if device.type == "cuda":
+            t.cuda.empty_cache()
+
+        peak_vram_gib = 0.0
+        if device.type == "cuda":
+            peak_vram_gib = round(t.cuda.max_memory_allocated(device) / float(1 << 30), 4)
+    finally:
+        if dev_ctx is not None:
+            dev_ctx.__exit__(None, None, None)
 
     n_elems = float(tokens * ffn)
     hq_rms = math.sqrt(hq_rms_acc / max(n_elems, 1.0))
@@ -1672,6 +2099,7 @@ def calibrate_layer_ffn(
         "chunk_tokens": chunk_tokens,
         "swi_power": swi_power,
         "down_local_aq": dn,
+        "hq_eval_precision": "fp32_proxy",
         "alpha_min_mean_max": [
             round(float(alpha_cpu.min().item()), 4),
             round(float(alpha_cpu.mean().item()), 4),
@@ -1709,10 +2137,22 @@ def run_synthetic_layer_dry_run(
     chol_device: str = "auto",
     seed: int = 2027,
     custom_books: dict[str, np.ndarray] | None = None,
+    force_chol_dtype: str | None = None,
 ) -> dict[str, Any]:
     """Run a full 1-layer synthetic dense FROST calibration dry run (no real model weights)."""
     import torch as t
 
+    _validate_calibration_params(
+        ridge=ridge,
+        shrink=shrink,
+        max_shift=max_shift,
+        max_rel_residual=max_rel_residual,
+        down_local_aq=down_local_aq,
+        swi_power=swi_power,
+        cd_passes=cd_passes,
+        tokens=tokens,
+        chunk_tokens=chunk_tokens,
+    )
     gen = t.Generator(device="cpu").manual_seed(seed)
     w_gate = t.randn((ffn, hidden), generator=gen) * (1.0 / math.sqrt(hidden))
     w_up = t.randn((ffn, hidden), generator=gen) * (1.0 / math.sqrt(hidden))
@@ -1737,7 +2177,12 @@ def run_synthetic_layer_dry_run(
         device_str=device_str,
         chol_device=chol_device,
         custom_books=custom_books,
+        force_chol_dtype=force_chol_dtype,
     )
+    summary["weight_source"] = "synthetic_randn"
+    summary["activation_source"] = "synthetic_randn_0.5_bf16"
+    summary["activation_tokens"] = int(tokens)
+    summary["activation_seed"] = int(seed)
     return summary
 
 
@@ -1761,11 +2206,38 @@ def run_bf16_layer_stream(
     template_gguf: Path | None = None,
     output_gguf: Path | None = None,
     activations_dir: Path | None = None,
+    synthetic_activations: bool = False,
     custom_books: dict[str, np.ndarray] | None = None,
     seed: int = 2027,
+    force_chol_dtype: str | None = None,
 ) -> dict[str, Any]:
-    """Stream selected BF16 layers from a Muse-Glimmer safetensors directory and optionally export GGUF."""
+    """Stream selected BF16 layers from a Muse-Glimmer safetensors directory and optionally export GGUF.
+
+    Requires EITHER --activations-dir (real saved FFN inputs) OR explicit synthetic_activations=True;
+    never silently substitutes random activations.
+    """
     import torch as t
+
+    if (template_gguf is None) != (output_gguf is None):
+        raise ValueError("template_gguf and output_gguf must be specified together")
+    if (activations_dir is not None) == bool(synthetic_activations):
+        raise ValueError(
+            "Specify exactly one activation source: activations_dir (real FFN inputs) "
+            "or synthetic_activations=True (explicit synthetic smoke test)"
+        )
+    if not layer_indices:
+        raise ValueError("layer_indices must not be empty")
+    _validate_calibration_params(
+        ridge=ridge,
+        shrink=shrink,
+        max_shift=max_shift,
+        max_rel_residual=max_rel_residual,
+        down_local_aq=down_local_aq,
+        swi_power=swi_power,
+        cd_passes=cd_passes,
+        tokens=tokens,
+        chunk_tokens=chunk_tokens,
+    )
 
     loader = MuseGlimmerBF16Loader(bf16_dir)
     g_type, u_type, d_type = PROFILE_TYPES[profile]
@@ -1777,10 +2249,27 @@ def run_bf16_layer_stream(
         w_gate, w_up, w_down, audit = loader.load_layer_ffn(idx)
         if activations_dir is not None:
             act_path = Path(activations_dir) / f"layer_{idx}.pt"
+            if not act_path.is_file():
+                raise FileNotFoundError(f"Missing activation tensor for layer {idx}: {act_path}")
             x_cpu = t.load(act_path, map_location="cpu", weights_only=True)
+            if not isinstance(x_cpu, t.Tensor) or x_cpu.ndim != 2:
+                raise ValueError(f"{act_path}: expected 2D tensor [T, {loader.hidden_size}], got {type(x_cpu).__name__}")
+            if int(x_cpu.shape[0]) <= 0 or int(x_cpu.shape[1]) != loader.hidden_size:
+                raise ValueError(
+                    f"{act_path}: expected shape [T>0, {loader.hidden_size}], got {tuple(x_cpu.shape)}"
+                )
+            if not bool(t.isfinite(x_cpu.float()).all().item()):
+                raise ValueError(f"{act_path}: activation tensor contains non-finite values")
+            act_source = f"file:{act_path}"
+            act_tokens = int(x_cpu.shape[0])
+            act_seed: int | None = None
         else:
-            gen = t.Generator(device="cpu").manual_seed(seed + idx)
+            layer_seed = int(seed) + int(idx)
+            gen = t.Generator(device="cpu").manual_seed(layer_seed)
             x_cpu = (t.randn((tokens, loader.hidden_size), generator=gen) * 0.5).bfloat16()
+            act_source = "synthetic_randn_0.5_bf16"
+            act_tokens = int(tokens)
+            act_seed = layer_seed
 
         packed, summary = calibrate_layer_ffn(
             w_gate,
@@ -1800,8 +2289,12 @@ def run_bf16_layer_stream(
             device_str=device_str,
             chol_device=chol_device,
             custom_books=custom_books,
+            force_chol_dtype=force_chol_dtype,
         )
         summary["layer"] = idx
+        summary["activation_source"] = act_source
+        summary["activation_tokens"] = act_tokens
+        summary["activation_seed"] = act_seed
         summary["audit"] = audit
         layer_reports.append(summary)
 
@@ -1838,6 +2331,9 @@ def run_bf16_layer_stream(
         "profile": profile,
         "zero": use_zero,
         "layers": layer_indices,
+        "activation_mode": "file" if activations_dir is not None else "synthetic_explicit",
+        "activation_dir": str(activations_dir) if activations_dir is not None else None,
+        "seed": int(seed),
         "layer_reports": layer_reports,
         "export_validation": export_info,
     }
@@ -1865,9 +2361,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--layer-stream", action="store_true", help="Stream selected BF16 safetensors layers")
     parser.add_argument("--bf16-dir", type=Path, help="Path to BF16 safetensors directory for --layer-stream")
     parser.add_argument("--layers", default="0,51", help="Comma-separated layer list or range for --layer-stream")
-    parser.add_argument("--activations-dir", type=Path, help="Optional directory containing layer_{i}.pt calibration inputs")
-    parser.add_argument("--template-gguf", type=Path, help="Template GGUF for exporting FROST weights")
-    parser.add_argument("--output-gguf", type=Path, help="Output 32B-aligned FROST GGUF path")
+    parser.add_argument("--activations-dir", type=Path, help="Directory containing layer_{i}.pt real FFN calibration inputs")
+    parser.add_argument(
+        "--synthetic-activations",
+        action="store_true",
+        help="Explicitly run --layer-stream with synthetic Gaussian activations (smoke test only)",
+    )
+    parser.add_argument("--template-gguf", type=Path, help="Template GGUF for exporting FROST weights (requires --output-gguf)")
+    parser.add_argument("--output-gguf", type=Path, help="Output 32B-aligned FROST GGUF path (requires --template-gguf)")
     parser.add_argument("--hidden", type=int, default=DEFAULT_HIDDEN)
     parser.add_argument("--ffn", type=int, default=DEFAULT_FFN)
     parser.add_argument("--profile", choices=sorted(PROFILES), default="frost3.5")
@@ -1889,6 +2390,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vram-budget-gib", type=float, default=24.0)
     args = parser.parse_args(argv)
 
+    if (args.template_gguf is None) != (args.output_gguf is None):
+        parser.error("--template-gguf and --output-gguf must be provided together")
+
     custom_books = load_custom_books_json(args.book_json)
 
     if args.memory_plan:
@@ -1905,6 +2409,21 @@ def main(argv: list[str] | None = None) -> int:
         summary = validate_dense_frost_gguf(args.validate_gguf)
         print(json.dumps(summary, indent=2))
         return 0
+
+    try:
+        _validate_calibration_params(
+            ridge=args.ridge,
+            shrink=args.shrink,
+            max_shift=args.max_shift,
+            max_rel_residual=args.max_rel_residual,
+            down_local_aq=args.down_local_aq,
+            swi_power=args.swi_power,
+            cd_passes=args.cd_passes,
+            tokens=args.tokens,
+            chunk_tokens=args.chunk_tokens,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.synthetic_layer:
         result = run_synthetic_layer_dry_run(
@@ -1937,6 +2456,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.layer_stream:
         if args.bf16_dir is None:
             parser.error("--layer-stream requires --bf16-dir")
+        if (args.activations_dir is not None) == bool(args.synthetic_activations):
+            parser.error(
+                "--layer-stream requires exactly one of --activations-dir or --synthetic-activations"
+            )
         result = run_bf16_layer_stream(
             bf16_dir=args.bf16_dir,
             layer_indices=_parse_layers_arg(args.layers),
@@ -1956,6 +2479,7 @@ def main(argv: list[str] | None = None) -> int:
             template_gguf=args.template_gguf,
             output_gguf=args.output_gguf,
             activations_dir=args.activations_dir,
+            synthetic_activations=args.synthetic_activations,
             custom_books=custom_books,
         )
         print(json.dumps(result, indent=2))

@@ -3,10 +3,13 @@
 BF16 layer-stream loader, and 32-byte aligned GGUF exporter."""
 
 import json
+import math
+import os
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -268,14 +271,18 @@ class DenseFullKCalibratorTests(unittest.TestCase):
             self.assertEqual(st["cd_chol_calls"], k_in // 128)
             # Fix 1: Shift clamp telemetry present and bounded by max_shift!
             self.assertLessEqual(st["shift_ratio_applied"], 0.10 + 1e-9)
-            # Fix 7: Separated shrink, ridge, cond_est, rel_residual <= 1e-4!
+            # Fix 7 / P1-3: Separated shrink, ridge, l_diag_ratio_sq, cond_h_inf, rel_residual <= 1e-4!
             self.assertAlmostEqual(st["shrink"], 0.01, places=6)
             self.assertLessEqual(st["rel_residual"], 1e-4)
-            self.assertGreater(st["cond_est"], 0.0)
+            self.assertGreaterEqual(st["l_diag_ratio_sq"], 1.0 - 1e-6)
+            self.assertGreaterEqual(st["cond_h_inf"], 1.0 - 1e-6)
+            self.assertEqual(st["verify_decode_status"], "passed")
             # Fix 3: zero flag respected even on frost3 profile!
             self.assertTrue(st["zero"])
             self.assertTrue(st["cd_improved"])
             self.assertLessEqual(st["loss_after_cd"], st["loss_after_gptq"] + 1e-5)
+        self.assertEqual(res["hq_eval_precision"], "fp32_proxy")
+        self.assertEqual(res["activation_source"], "synthetic_randn_0.5_bf16")
 
     def test_max_shift_clamp_triggers_on_large_delta(self):
         gen = t.Generator().manual_seed(7)
@@ -388,27 +395,290 @@ class DenseFullKCalibratorTests(unittest.TestCase):
                 ],
             )
 
-            res = fg.run_bf16_layer_stream(
+            # P1-9: Omitting BOTH activations_dir and synthetic_activations MUST fail (no silent randn).
+            with self.assertRaises(ValueError):
+                fg.run_bf16_layer_stream(
+                    bf16_dir=bf16_dir,
+                    layer_indices=[0, 1],
+                    profile="frost3.5",
+                    zero=True,
+                    tokens=64,
+                    chunk_tokens=32,
+                    cd_passes=1,
+                    device_str="cpu",
+                    chol_device="cpu",
+                )
+
+            # P1-9: Real activations_dir path with saved layer_i.pt files + bad tensor rejection.
+            act_dir = root / "acts"
+            act_dir.mkdir()
+            for layer_idx in (0, 1):
+                x_saved = (t.randn((32, hidden), generator=gen) * 0.5).bfloat16()
+                t.save(x_saved, act_dir / f"layer_{layer_idx}.pt")
+
+            res_file = fg.run_bf16_layer_stream(
                 bf16_dir=bf16_dir,
                 layer_indices=[0, 1],
                 profile="frost3.5",
                 zero=True,
-                tokens=64,
-                chunk_tokens=32,
+                chunk_tokens=16,
                 cd_passes=1,
                 device_str="cpu",
                 chol_device="cpu",
+                activations_dir=act_dir,
                 template_gguf=tpl_gguf,
                 output_gguf=out_gguf,
             )
-            val = res["export_validation"]
+            val = res_file["export_validation"]
             self.assertIsNotNone(val)
             self.assertEqual(val["alignment"], 32)
             self.assertEqual(val["frost_tensor_count"], 6)
             self.assertTrue(val["codebook3_zero_match"])
-            self.assertTrue(res["layer_reports"][0]["audit"]["qk_norm"]["q_norm_present"])
-            self.assertLess(res["layer_reports"][0]["audit"]["qk_norm"]["q_norm_max_diff_from_3_87"], 0.02)
-            self.assertLess(res["layer_reports"][0]["audit"]["qk_norm"]["k_norm_max_diff_from_1_00"], 0.01)
+            self.assertEqual(res_file["activation_mode"], "file")
+            self.assertTrue(res_file["layer_reports"][0]["activation_source"].startswith("file:"))
+            self.assertEqual(res_file["layer_reports"][0]["activation_tokens"], 32)
+            self.assertIsNone(res_file["layer_reports"][0]["activation_seed"])
+            self.assertEqual(res_file["layer_reports"][0]["hq_eval_precision"], "fp32_proxy")
+            self.assertTrue(res_file["layer_reports"][0]["audit"]["qk_norm"]["q_norm_present"])
+            self.assertLess(res_file["layer_reports"][0]["audit"]["qk_norm"]["q_norm_max_diff_from_3_87"], 0.02)
+            self.assertLess(res_file["layer_reports"][0]["audit"]["qk_norm"]["k_norm_max_diff_from_1_00"], 0.01)
+
+            # Reject non-finite activations file.
+            bad_act_dir = root / "bad_acts"
+            bad_act_dir.mkdir()
+            x_bad = t.zeros((16, hidden), dtype=t.float32)
+            x_bad[0, 0] = float("nan")
+            t.save(x_bad, bad_act_dir / "layer_0.pt")
+            with self.assertRaises(ValueError):
+                fg.run_bf16_layer_stream(
+                    bf16_dir=bf16_dir,
+                    layer_indices=[0],
+                    profile="frost3.5",
+                    zero=True,
+                    chunk_tokens=16,
+                    cd_passes=1,
+                    device_str="cpu",
+                    chol_device="cpu",
+                    activations_dir=bad_act_dir,
+                )
+
+            # Explicit synthetic_activations=True succeeds and logs source/T/seed/layer.
+            res_syn = fg.run_bf16_layer_stream(
+                bf16_dir=bf16_dir,
+                layer_indices=[0],
+                profile="frost3.5",
+                zero=True,
+                tokens=32,
+                chunk_tokens=16,
+                cd_passes=1,
+                device_str="cpu",
+                chol_device="cpu",
+                synthetic_activations=True,
+                seed=777,
+            )
+            self.assertEqual(res_syn["activation_mode"], "synthetic_explicit")
+            self.assertEqual(res_syn["layer_reports"][0]["activation_source"], "synthetic_randn_0.5_bf16")
+            self.assertEqual(res_syn["layer_reports"][0]["activation_tokens"], 32)
+            self.assertEqual(res_syn["layer_reports"][0]["activation_seed"], 777)
+
+            # Reject bad q_norm shape in audit_layer_tensors.
+            bad_bf16 = root / "bad_bf16"
+            bad_bf16.mkdir()
+            (bad_bf16 / "config.json").write_text((bf16_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+            bad_tensors = dict(shard_tensors)
+            bad_tensors["model.language_model.layers.0.self_attn.q_norm.weight"] = (
+                "BF16",
+                (64,),
+                bf16_bytes(t.full((64,), 3.87)),
+            )
+            _write_safetensors(bad_bf16 / shard_name, bad_tensors)
+            (bad_bf16 / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {k: shard_name for k in bad_tensors}}),
+                encoding="utf-8",
+            )
+            bad_loader = fg.MuseGlimmerBF16Loader(bad_bf16)
+            bad_audit = bad_loader.audit_layer_tensors(0)
+            self.assertFalse(bad_audit["audit_ok"])
+            self.assertTrue(bad_audit["shape_errors"])
+            self.assertFalse(bad_audit["qk_norm"]["qk_norm_ok"])
+            with self.assertRaises(ValueError):
+                bad_loader.load_layer_ffn(0)
+
+    def test_p0_1_and_p1_1_export_safety_codebooks_and_atomic_replace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tpl = root / "tpl.gguf"
+            _write_gguf(
+                tpl,
+                alignment=32,
+                include_frost_meta=False,
+                tensors=[
+                    ("token_embd.weight", (128, 32), 30, 0),
+                    ("blk.0.ffn_gate.weight", (128, 128), 12, 0),
+                    ("blk.0.ffn_up.weight", (128, 128), 12, 0),
+                    ("blk.0.ffn_down.weight", (128, 128), 12, 0),
+                    ("blk.1.ffn_gate.weight", (128, 128), 12, 0),
+                    ("blk.1.ffn_up.weight", (128, 128), 12, 0),
+                    ("blk.1.ffn_down.weight", (128, 128), 12, 0),
+                ],
+            )
+            codes3 = np.full((128, 128), 3, dtype=np.uint8)
+            tids3 = np.zeros((128, 16), dtype=np.uint8)
+            scales3 = np.full((128, 1), np.uint16(0x3C00), dtype=np.uint16)
+            p3 = fg.pack_dense_tiles(3, codes3, tids3, scales3)
+            codes4 = np.zeros((128, 128), dtype=np.uint8)
+            tids4 = np.zeros((128, 16), dtype=np.uint8)
+            scales4 = np.full((128, 1), np.uint16(0x3C00), dtype=np.uint16)
+            p4 = fg.pack_dense_tiles(4, codes4, tids4, scales4)
+
+            rep_both = {
+                "blk.0.ffn_gate.weight": (fg.FROST3, (128, 128), p3),
+                "blk.0.ffn_up.weight": (fg.FROST3, (128, 128), p3),
+                "blk.0.ffn_down.weight": (fg.FROST4, (128, 128), p4),
+                "blk.1.ffn_gate.weight": (fg.FROST3, (128, 128), p3),
+                "blk.1.ffn_up.weight": (fg.FROST3, (128, 128), p3),
+                "blk.1.ffn_down.weight": (fg.FROST4, (128, 128), p4),
+            }
+            rep_l1 = {k: v for k, v in rep_both.items() if k.startswith("blk.1.")}
+
+            # Initial valid export of both layers with zero=True.
+            frost_z = root / "frost_zero.gguf"
+            fg.export_dense_frost_gguf(tpl, frost_z, rep_both, profile="frost3.5", zero=True)
+            orig_frost_bytes = frost_z.read_bytes()
+
+            # P0-1a: Refuses samefile (in-place) BEFORE opening output; preserves file byte-for-byte.
+            with self.assertRaises(ValueError):
+                fg.export_dense_frost_gguf(frost_z, frost_z, rep_l1, profile="frost3.5", zero=True)
+            self.assertEqual(frost_z.read_bytes(), orig_frost_bytes)
+
+            # P0-1b: Refuses symlink pointing to template; preserves target byte-for-byte.
+            sym = root / "frost_link.gguf"
+            os.symlink(frost_z, sym)
+            with self.assertRaises(ValueError):
+                fg.export_dense_frost_gguf(frost_z, sym, rep_l1, profile="frost3.5", zero=True)
+            self.assertEqual(frost_z.read_bytes(), orig_frost_bytes)
+
+            # P0-1c: Copy/validation error preserves BOTH template AND pre-existing output, cleaning temp files.
+            preexisting = root / "existing_out.gguf"
+            preexisting_bytes = b"EXISTING_GOOD_PAYLOAD_SENTINEL_12345"
+            preexisting.write_bytes(preexisting_bytes)
+            with mock.patch.object(fg, "validate_dense_frost_gguf", side_effect=ValueError("simulated copy failure")):
+                with self.assertRaises(ValueError):
+                    fg.export_dense_frost_gguf(frost_z, preexisting, rep_l1, profile="frost3.5", zero=True)
+            self.assertEqual(frost_z.read_bytes(), orig_frost_bytes)
+            self.assertEqual(preexisting.read_bytes(), preexisting_bytes)
+            self.assertEqual(list(root.glob(".*.tmp")), [])
+
+            # P1-1a: Partial export changing codebook3 (zero=True -> zero=False) MUST fail.
+            out_bad_cb = root / "bad_cb_partial.gguf"
+            with self.assertRaises(ValueError):
+                fg.export_dense_frost_gguf(frost_z, out_bad_cb, rep_l1, profile="frost3.5", zero=False)
+            self.assertFalse(out_bad_cb.exists())
+
+            # P1-1b: Partial export keeping identical codebook3 (zero=True) succeeds cleanly.
+            out_good_partial = root / "good_partial.gguf"
+            info = fg.export_dense_frost_gguf(frost_z, out_good_partial, rep_l1, profile="frost3.5", zero=True)
+            self.assertEqual(info["frost_tensor_count"], 6)
+            self.assertTrue(info["codebook3_zero_match"])
+
+            # P1-1c: Missing tensor (blk.99) rejected.
+            rep_missing = {
+                "blk.99.ffn_gate.weight": (fg.FROST3, (128, 128), p3),
+                "blk.99.ffn_up.weight": (fg.FROST3, (128, 128), p3),
+                "blk.99.ffn_down.weight": (fg.FROST4, (128, 128), p4),
+            }
+            with self.assertRaises(ValueError):
+                fg.export_dense_frost_gguf(tpl, root / "miss.gguf", rep_missing, profile="frost3.5", zero=True)
+
+            # P1-1d: Partial layer (only 1 of 3 FFN tensors) rejected.
+            with self.assertRaises(ValueError):
+                fg.export_dense_frost_gguf(
+                    tpl,
+                    root / "partial_one.gguf",
+                    {"blk.0.ffn_gate.weight": (fg.FROST3, (128, 128), p3)},
+                    profile="frost3.5",
+                    zero=True,
+                )
+
+            # P1-1e: Shape mismatch rejected.
+            p3_wide = fg.pack_dense_tiles(
+                3,
+                np.zeros((128, 256), dtype=np.uint8),
+                np.zeros((128, 32), dtype=np.uint8),
+                np.full((128, 2), np.uint16(0x3C00), dtype=np.uint16),
+            )
+            p4_tall = fg.pack_dense_tiles(
+                4,
+                np.zeros((256, 128), dtype=np.uint8),
+                np.zeros((256, 16), dtype=np.uint8),
+                np.full((256, 1), np.uint16(0x3C00), dtype=np.uint16),
+            )
+            rep_shape = {
+                "blk.0.ffn_gate.weight": (fg.FROST3, (256, 128), p3_wide),
+                "blk.0.ffn_up.weight": (fg.FROST3, (256, 128), p3_wide),
+                "blk.0.ffn_down.weight": (fg.FROST4, (128, 256), p4_tall),
+            }
+            with self.assertRaises(ValueError):
+                fg.export_dense_frost_gguf(tpl, root / "shape.gguf", rep_shape, profile="frost3.5", zero=True)
+
+            # P1-1f: Unpaired CLI --template-gguf / --output-gguf rejected.
+            with self.assertRaises(SystemExit):
+                fg.main(["--template-gguf", str(tpl), "--memory-plan"])
+            with self.assertRaises(SystemExit):
+                fg.main(["--output-gguf", str(root / "only_out.gguf"), "--memory-plan"])
+
+    def test_p1_2_and_p1_3_validation_cond_h_inf_fp64_retry_and_verify_skipped(self):
+        # P1-3a: H=[[1,10],[10,101]] has L diag = [1, 1] -> l_diag_ratio_sq == 1.0,
+        # while true condition number cond_h_inf = ||H||_inf * ||H^-1||_inf = 111 * 111 = 12321!
+        h_ill = t.tensor([[1.0, 10.0], [10.0, 101.0]], dtype=t.float32)
+        wct_id = t.eye(2, dtype=t.float32)
+        _, _, _, meta = fg.safe_cholesky_gptq(h_ill, wct_id, ridge=0.0, shrink=0.0, chol_device="cpu")
+        self.assertLess(meta["l_diag_ratio_sq"], 1.05)
+        self.assertGreater(meta["cond_h_inf"], 10000.0)
+
+        # P1-3b: max_shift=0.0 zeroes w_corr cleanly; out-of-range / NaN parameters rejected.
+        gen = t.Generator().manual_seed(7)
+        w = t.randn((32, 128), generator=gen) * 0.1
+        ac = t.randn((64, 128), generator=gen)
+        big_delta = ac * 5.0
+        _, st0 = fg.quantize_matrix_full_k_cd_gptaq(
+            w, [(ac, big_delta)], bits=3, zero=True, act_mode="a32",
+            max_shift=0.0, cd_passes=1, chol_device="cpu",
+        )
+        self.assertTrue(st0["shift_clipped"])
+        self.assertEqual(st0["shift_ratio_applied"], 0.0)
+
+        for bad_kwargs in (
+            {"max_shift": 0.5},
+            {"max_shift": -0.01},
+            {"max_shift": float("nan")},
+            {"max_rel_residual": float("nan")},
+            {"max_rel_residual": 0.0},
+            {"max_rel_residual": 0.5},
+            {"down_local_aq": float("nan")},
+            {"down_local_aq": 0.75},
+            {"down_local_aq": -0.1},
+        ):
+            with self.assertRaises(ValueError):
+                fg._validate_calibration_params(**bad_kwargs)
+
+        # P1-3c: verify_decode=False returns explicit skipped status and None (not fake 0.0).
+        _, st_skip = fg.quantize_matrix_full_k_cd_gptaq(
+            w, [(ac, t.zeros_like(ac))], bits=3, zero=True, act_mode="a32",
+            cd_passes=0, chol_device="cpu", verify_decode=False,
+        )
+        self.assertEqual(st_skip["verify_decode_status"], "skipped")
+        self.assertIsNone(st_skip["decode_max_diff"])
+        self.assertIsNone(st_skip["dequant_max_diff"])
+
+        # P1-2: Forced FP64 retry path uses float64 solver cleanly via CPU-staged inputs.
+        _, st_fp64 = fg.quantize_matrix_full_k_cd_gptaq(
+            w, [(ac, big_delta)], bits=3, zero=True, act_mode="a32",
+            cd_passes=1, chol_device="cpu", force_chol_dtype="float64",
+        )
+        self.assertIn("float64", st_fp64["chol_solver"])
+        self.assertEqual(st_fp64["dequant_max_diff"], 0.0)
+        self.assertLessEqual(st_fp64["rel_residual"], 1e-4)
 
 
 if __name__ == "__main__":
