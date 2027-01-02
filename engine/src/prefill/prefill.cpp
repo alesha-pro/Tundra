@@ -12210,7 +12210,14 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
             return false;
         gr_silu(m.lo, m.lo16, T_s, cs, m.lo16_lo);
         bool upmixed = false;
-        if (wu->q8_scale == nullptr && hc_upmix() && T_s >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
+        bool fuse_up = hc_upmix();
+#ifdef STRATA_RTX30_CUDA
+        // The CUDA upmix tile always computes 128 rows. A separate BF16
+        // projection and residual mix cost less for a half tile on Ampere.
+        if (mixed && !canonical && frost && !frost->exact && T_s <= 64 && g.n_layers == 40 && N == 2048)
+            fuse_up = false;
+#endif
+        if (wu->q8_scale == nullptr && fuse_up && T_s >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
             !gr_unfused() && !m.lo16_lo && !mixed_bf_lo_out &&
             wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
             upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, R_s, m.grs, (const float*) wn->data,
