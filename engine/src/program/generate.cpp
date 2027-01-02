@@ -36861,6 +36861,7 @@ int main(int argc, char** argv) {
                     strata::core::progress_beat();
                 }
             }
+            bool replay_slot = false;
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
                 policy.set_context(p);
@@ -37539,10 +37540,27 @@ int main(int argc, char** argv) {
                 }
                 asw_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
                 dt_adapt_wait += asw_wait_ms;
+#ifdef STRATA_RTX30_CUDA
+                // The admission token came from the main session. Reconstruct
+                // its generated suffix with the same verifier as live rows.
+                if (!replay_slot && replay_at == 1 && admit_slot >= 0 && batch_pool && ver.indirect_ready() &&
+                    !bs[admit_slot].cached && !bs[admit_slot].partial && !bs[admit_slot].active &&
+                    !gm_on && !batch_direct_slot && !clone_admission && !sfx_on && !gated_proposal &&
+                    !srv_round_tree && !fol && T == 1) {
+                    if (!ver.wait_commit(err) || !direct_slot_copy(true, admit_slot, consumed, err) ||
+                        !ver.set_slot_logit_bias(admit_slot, req_bias, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                    ver.set_slot_sampling(admit_slot, req_sp);
+                    replay_slot = true;
+                }
+#endif
+                const int window_slot = replay_slot ? admit_slot : direct_slot;
                 if (hist_n > 0) {
-                    if (batch_direct_slot) {
+                    if (batch_direct_slot || replay_slot) {
                         const int64_t pen_from = std::max<int64_t>((int64_t) pen_gen0, (int64_t) consumed.size() - hist_n);
-                        ver.set_slot_history(direct_slot, consumed.data() + pen_from, (int64_t) consumed.size() - pen_from);
+                        ver.set_slot_history(window_slot, consumed.data() + pen_from, (int64_t) consumed.size() - pen_from);
                     } else {
                         // the tails the penalties count over, ONE PER ROW: the tokens the state has consumed, the
                         // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
@@ -37601,11 +37619,11 @@ int main(int argc, char** argv) {
                 };
                 if(!reserve_gen()){std::printf("ERR serial draft reservation\n");return 1;}
                 bool run_ok = false;
-                const bool indexed = linear_on ? gen_plan.kernel == exec::Kernel::slot_rows : batch_direct_slot;
+                const bool indexed = replay_slot || (linear_on ? gen_plan.kernel == exec::Kernel::slot_rows : batch_direct_slot);
                 auto verify_direct = [&] {
                     int d_rows[strata::kernels::kVerifyMaxT] = {};
                     int64_t d_pos[strata::kernels::kVerifyMaxT] = {};
-                    for (int i = 0; i < T; ++i) { d_rows[i] = direct_slot; d_pos[i] = p + i; }
+                    for (int i = 0; i < T; ++i) { d_rows[i] = window_slot; d_pos[i] = p + i; }
                     return ver.run_slot_rows(d_rows, T, window.data(), d_pos, decode_pool_fn, win_pool_user, outv.data(), err);
                 };
                 if (g_q4_add_cvec_loaded) {
@@ -37682,6 +37700,13 @@ int main(int argc, char** argv) {
                 // STOP arrived while this window ran: drop it whole (serve_skip_stopped_window).  Not committed, not printed - the server throws
                 // away every token after its STOP - so the session ends at the rows the client was sent and the next request continues
                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
+                if (replay_slot && stop_req.load()) {
+                    // This slot is temporary and has already self-committed.
+                    // Discard it without updating the live cache.
+                    cancelled = true;
+                    finish = "cancel";
+                    break;
+                }
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, merged, first_window, ver.commit_deferred())) {
                     if (!ver.drop_window(err)) {
@@ -37765,9 +37790,9 @@ int main(int argc, char** argv) {
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
                 bool commit_ok = false;
-                if (batch_direct_slot) {
+                if (batch_direct_slot || replay_slot) {
                     std::vector<int> d_keep(bs.size(), 0);
-                    d_keep[(size_t) direct_slot] = a + 1;
+                    d_keep[(size_t) window_slot] = a + 1;
                     commit_ok = ver.commit_slot_prefixes(d_keep.data(), err);
                 } else {
                     commit_ok = srv_round_tree ? ver.commit_tree16(srv_tree_path, a + 1, err) : ver.commit(a + 1, err);
@@ -38305,10 +38330,19 @@ int main(int argc, char** argv) {
                              policy.table_held() ? "when the table takes over" : "from the next request on");
             }
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
-            if (!(batch_direct_slot ? ver.commit_slot_prefixes_wait(err) : ver.wait_commit(err))) {
+            if (!((batch_direct_slot || replay_slot) ? ver.commit_slot_prefixes_wait(err) : ver.wait_commit(err))) {
                 exit_if_gpu_fatal(err);
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
+            }
+            if (replay_slot) {
+                // Return the reconstructed state to the common admission path.
+                if (!cancelled && !nf_hit && !solo_shared_kv_oom &&
+                    !direct_slot_copy(false, admit_slot, consumed, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
+                release_slot_shared_kv(admit_slot);
             }
             if (solo_shared_kv_oom) {
                 release_main_shared_kv();
