@@ -36,6 +36,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef STRATA_RTX30_CUDA
+#include "strata/kernels/batch_indirect.hpp"
+#endif
+
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
@@ -529,6 +533,47 @@ __global__ void append_paged(const float* __restrict__ raw, const int32_t* __res
                               block_pos, max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
                               mtab, rt, nullptr, nullptr, page_table, page_shift);
 }
+#ifdef STRATA_RTX30_CUDA
+template <bool TAB>
+__global__ void append_runs(const BatchStepDesc* step, int layer, const float* raw, const int32_t* pos,
+                            int stride, const float* gamma, float epsilon, float* pooled, float* journal,
+                            int max_cells, float theta_scale, RopeKernelArgs k, const int32_t* mtab,
+                            RopeTab rt, int page_shift, bool replay) {
+    if (blockIdx.x >= step->num_runs || *step->dev_err) return;
+    const auto& run = step->runs[blockIdx.x];
+    const int b = run.slot_id;
+    const auto& side = step->sidecar_pool;
+    const auto& kv = step->kv_layers[layer];
+    auto* tail = side.idx_tail_base + b * side.idx_tail_slot_stride + layer * side.idx_tail_layer_stride;
+    auto* dead = side.idx_dead_base + b * side.idx_dead_slot_stride + layer * side.idx_dead_layer_stride;
+    auto* block_pos = side.idx_block_pos_base + b * side.idx_block_pos_slot_stride + layer;
+    int n = run.row_count;
+    if (replay) {
+        if (n == 1 || !run.keep_dev || *run.keep_dev == n) return;
+        n = *run.keep_dev;
+        if (n < 1 || n > run.row_count) return;
+    }
+    if (run.row_count > 1) {
+        constexpr int tail_size = (R - 1) * D;
+        float* saved = journal + (size_t(b) * step->n_qsa_layers + layer) * (tail_size + 1);
+        if (threadIdx.x == 0) {
+            if (replay) *block_pos = __float_as_int(saved[tail_size]);
+            else saved[tail_size] = __int_as_float(*block_pos);
+        }
+        for (int i = threadIdx.x; i < (R - 1) * D; i += blockDim.x) {
+            if (replay) tail[i] = saved[i];
+            else saved[i] = tail[i];
+        }
+        __syncthreads();
+    }
+    append_body<TAB, 0, true>(raw + size_t(run.first_row) * D, pos + size_t(run.first_row) * stride,
+                              stride, n, 0, gamma, epsilon, tail, dead, pooled, block_pos,
+                              max_cells, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+                              k.attn_factor, mtab, rt, nullptr, nullptr,
+                              kv.page_tables + size_t(b) * kv.page_table_stride, page_shift);
+}
+#endif
+
 template <bool TAB>
 __global__ void append_groups_paged(const float* raw, const int32_t* pos, int pos_stride, const float* gamma,
                                     float epsilon, QsaIndexerAppendGroups groups, float theta_scale, float freq_scale,
@@ -901,6 +946,25 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+
+#ifdef STRATA_RTX30_CUDA
+void qsa_indexer_indirect(const BatchStepDesc* step, int runs, int layer, const float* raw,
+                          const int32_t* pos, int stride, const float* gamma, float epsilon,
+                          float* pooled, float* journal, int max_cells, const QsaShapes& s,
+                          const RopeScaling& scaling, bool replay, void* stream) {
+    const float scale = powf(float(scaling.freq_base), -2.0f / ROT);
+    const auto k = scaling.kernel_args(ROT);
+    const auto rt = rope_table_for(scaling);
+    const auto shift = memory::PagedKvLayout::for_cells(s.page_size).shift();
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (rt.cos)
+        append_runs<true><<<runs, THREADS, 0, st>>>(step, layer, raw, pos, stride, gamma, epsilon,
+            pooled, journal, max_cells, scale, k, mrope_table(), rt, shift, replay);
+    else
+        append_runs<false><<<runs, THREADS, 0, st>>>(step, layer, raw, pos, stride, gamma, epsilon,
+            pooled, journal, max_cells, scale, k, mrope_table(), rt, shift, replay);
+}
+#endif
 
 void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int pos_stride,
                                       const float* gamma, float epsilon, const QsaIndexerAppendGroups& groups,

@@ -206,7 +206,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const bool omit_scr = shared_kv != nullptr && shared_kv->borrow_scratch;
     uint64_t n = 0;
     if (!omit_scr) n += gdn_buffers_bytes(g);
-    if (!g_slot_gdn_elastic) n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+    if (!g_slot_gdn_elastic && !(shared_kv && shared_kv->external_gdn)) n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     // Slim/shared batch slots borrow the stage's main session RoPE table and omit single-token scratch.
     if (g.n_qsa_layers() > 0)
@@ -328,7 +328,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_vmm_idx = -1;
     s.gdn_vmm_bytes = 0;
     const uint64_t gdn_bytes = (uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4;
-    if (g_slot_gdn_elastic && gdn_bytes > 0) {
+    if (shared_kv && shared_kv->external_gdn) {
+        if (g_slot_gdn_elastic || shared_kv->external_gdn_floats < gdn_bytes / sizeof(float)) return 0;
+        s.gdn_state = shared_kv->external_gdn;
+    } else if (g_slot_gdn_elastic && gdn_bytes > 0) {
         auto pool = std::make_unique<GdnElasticPool>();
         pool->bytes = gdn_bytes;
         if (!pool->range.reserve(gdn_bytes)) {

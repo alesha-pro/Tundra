@@ -33,6 +33,11 @@
 #include <stdexcept>
 #include <string>
 
+#include "strata/kernels/batch_step_desc.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/kernels/batch_indirect.hpp"
+#endif
+
 namespace strata::kernels {
 namespace {
 constexpr int N = strata::core::kCompiledGeometry.n_embd, H = strata::core::kCompiledGeometry.hc, D = N * H, HISTORY = 9;
@@ -295,16 +300,30 @@ struct PleSlotHistories { float* p[kWindowMaxT]; int group[kWindowMaxT]; };
 
 // One thread owns one channel of a slot. Proposals of the same slot advance its history in row order;
 // different slots and channels are independent. This also avoids a device-side pointer-array upload.
+template<bool Indirect = false>
 __global__ void postops_slots_kernel(STRATA_PLE_GRID_CONSTANT PleSlotHistories histories, const float* normalized, const uint16_t* weights,
-                                     float* hidden, const float* gated, int T, int groups, float* snap) {
+                                     float* hidden, const float* gated, int T, int groups, float* snap,
+                                     const BatchStepDesc* step = nullptr) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(groups) * D) return;
     const int group = int(i / D), c = int(i % D);
-    float* h = histories.p[group] + size_t(c) * HISTORY;
-    const int first = groups == T ? group : 0;
-    const int end = groups == T ? group + 1 : T;
+    float* h;
+    int first, end;
+    if constexpr (Indirect) {
+        if (group >= step->num_runs) return;
+        const auto& run = step->runs[group];
+        const auto& pool = step->sidecar_pool;
+        h = pool.ple_hist_base + run.slot_id * pool.ple_slot_stride_floats + size_t(c) * HISTORY;
+        first = run.first_row;
+        end = first + run.row_count;
+        if (run.row_count == 1) snap = nullptr;
+    } else {
+        h = histories.p[group] + size_t(c) * HISTORY;
+        first = groups == T ? group : 0;
+        end = groups == T ? group + 1 : T;
+    }
     for (int t = first; t < end; ++t) {
-        if (histories.group[t] != group) continue;
+        if (!Indirect && histories.group[t] != group) continue;
         const size_t row = size_t(t) * D + c;
         float sum = 0;
 #pragma unroll
@@ -427,6 +446,23 @@ void native_ple_postops_tree_snap(float* key, float* hidden, const float* value,
     history_tree_snap_kernel<<<unsigned((D + 255) / 256), 256, 0, st>>>(history, query_norm, T, d_parent, snap);
     launch_check();
 }
+
+#ifdef STRATA_RTX30_CUDA
+void ple_postops_indirect(float* key, float* hidden, const float* value, const BatchStepDesc* step,
+                          const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
+                          float* snap, void* stream) {
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned rows = unsigned(T) * H;
+    const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
+    gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
+    broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
+    rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
+    postops_slots_kernel<true><<<blocks, 256, 0, st>>>({}, query_norm, w.conv1d_f16, hidden, gated, T, T, snap, step);
+    launch_check();
+}
+#endif
 
 void native_ple_postops_slot_batch(float* key, float* hidden, const float* value, float* const* histories,
                                    const PleWeights& w, float* query_norm, float* gated, float* gate, int T,

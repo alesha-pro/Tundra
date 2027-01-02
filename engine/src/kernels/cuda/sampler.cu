@@ -19,6 +19,9 @@
 //     block per token, `top_k` block-argmax rounds, each over the logits after the previous pick;
 //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`), the kernel of engine 0.1.20, kept as the reference.
 // The two new ones share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
+#ifdef STRATA_RTX30_CUDA
+#include "strata/kernels/batch_indirect.hpp"
+#endif
 #include "strata/kernels/sampler.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
@@ -904,6 +907,10 @@ sampler_slots_merge_kernel(const int2* cand, int n_blocks, int n_vocab, const Sa
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
+    if (p.greedy) {
+        if (lane == 0) out[row.out_idx] = sel_ids[0];
+        return;
+    }
     sampled_tail_warp(sel_ids, sel_logit, k, p, 0, out + row.out_idx, ex);
 }
 
@@ -1367,6 +1374,68 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     return true;
 #endif
 }
+
+#ifdef STRATA_RTX30_CUDA
+// Materialize launch metadata on the same stream as the logits. Padded
+// rows have a finite greedy chain and never publish a result.
+static __global__ void prepare_draws(const BatchStepDesc* step, int n, SamplerSlotRow* rows) {
+    const int t = threadIdx.x;
+    if (t >= n) return;
+    SamplerSlotRow row{};
+    row.logits_row = row.out_idx = t;
+    auto& p = row.params;
+    p.greedy = true;
+    p.top_k = 1;
+    if (t < step->num_rows && !*step->dev_err) {
+        const auto& run = step->runs[step->rows[t].run_idx];
+        const auto& s = step->samplers[run.slot_id];
+        const int offset = t - run.first_row;
+        p.seed = s.rng_seed;
+        p.counter = s.rng_counter + offset;
+        p.greedy = (s.flags & kSamplerSlotGreedy) || sampler_temperature_greedy(s.temperature);
+        p.gumbel = s.flags & kSamplerSlotGumbel;
+        p.top_k = p.greedy ? 1 : s.top_k;
+        p.temperature = s.temperature;
+        p.top_p = s.top_p;
+        p.min_p = s.min_p;
+        p.min_keep = s.min_keep;
+        p.logit_bias = s.logit_bias;
+        p.penalty_last_n = s.penalty_last_n;
+        p.penalty_repeat = s.penalty_repeat;
+        p.penalty_freq = s.penalty_freq;
+        p.penalty_present = s.penalty_present;
+        row.history = s.penalty_hist;
+        row.history_len = s.penalty_hist ? s.history_len + offset + 1 : 0;
+    }
+    rows[t] = row;
+}
+
+static __global__ void publish_draws(const BatchStepDesc* step, const int* picked, int* out) {
+    const int t = threadIdx.x;
+    if (t >= step->num_rows || *step->dev_err) return;
+    const auto& run = step->runs[step->rows[t].run_idx];
+    step->commits[run.slot_id].sampled_tokens_dev[t - run.first_row] = picked[t];
+    out[t] = picked[t];
+}
+
+bool sample_tokens_indirect(const BatchStepDesc* step, int n, const float* logits, int vocab,
+                            void* scratch, size_t bytes, int32_t* out, void* stream) {
+    const int blocks = (vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (!step || !logits || !scratch || !out || blocks <= 0 || blocks > kSplitMaxBlocks ||
+        n <= 0 || n > kBatchStepMaxRows) return false;
+    const size_t entries = size_t(n) * blocks * kSelMax;
+    if (entries * sizeof(int2) + n * (sizeof(SamplerSlotRow) + sizeof(int)) > bytes) return false;
+    auto* cand = static_cast<int2*>(scratch);
+    auto* rows = reinterpret_cast<SamplerSlotRow*>(cand + entries);
+    auto* picked = reinterpret_cast<int*>(rows + n);
+    auto cs = static_cast<cudaStream_t>(stream);
+    prepare_draws<<<1, 32, 0, cs>>>(step, n, rows);
+    sampler_slots_part_kernel<<<dim3(blocks, n), kSplitWarps * 32, 0, cs>>>(logits, vocab, rows, blocks, cand);
+    sampler_slots_merge_kernel<<<n, 32, 0, cs>>>(cand, blocks, vocab, rows, gumbel_env(), picked);
+    publish_draws<<<1, 32, 0, cs>>>(step, picked, out);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+#endif
 
 bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream) {
 #if defined(__HIPCC__)

@@ -44,6 +44,10 @@
 
 #include "strata/core/dispatch_stats.hpp"
 
+#ifdef STRATA_RTX30_CUDA
+#include "strata/kernels/batch_indirect.hpp"
+#endif
+
 namespace strata::kernels {
 #if !defined(__HIPCC__)
 bool qsa_block_scores_e12_slot_groups(const QsaScoreGroups& groups, const float* q_idx, const int32_t* steps,
@@ -11875,6 +11879,20 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_paged_kern
     block_scores_rows_paged_body<NQ>(page_shift, pooled, dead, page_table, q_idx, steps, nq, max_blocks, out);
 }
 
+#ifdef STRATA_RTX30_CUDA
+__global__ void __launch_bounds__(SCORE_WARPS * 32) scores_runs(const BatchStepDesc* step, int layer,
+    int shift, const float* pooled, const float* query, const int32_t* steps, int64_t blocks, float* out) {
+    const unsigned t = blockIdx.y;
+    if (t >= step->num_rows || *step->dev_err) return;
+    const int b = step->runs[step->rows[t].run_idx].slot_id;
+    const auto& kv = step->kv_layers[layer];
+    const auto& side = step->sidecar_pool;
+    const auto* dead = side.idx_dead_base + b * side.idx_dead_slot_stride + layer * side.idx_dead_layer_stride;
+    block_scores_rows_paged_body<1>(shift, pooled, dead, kv.page_tables + size_t(b) * kv.page_table_stride,
+        query + t * IDX_HEADS * IDX_DIM, steps + t * kStepCount, 1, blocks, out + t * blocks);
+}
+#endif
+
 template <int MAX_NQ>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slot_groups_rows_paged_kernel(int page_shift,
     QsaScoreGroups groups, QsaScorePageTables pts, const float* __restrict__ q_idx,
@@ -11965,6 +11983,17 @@ void qsa_block_scores_paged(const ::strata::operations::SelectorOp& dispatch_pol
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_paged: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
+
+#ifdef STRATA_RTX30_CUDA
+void qsa_scores_indirect(const BatchStepDesc* step, int rows, int layer, const float* pooled,
+                         const float* query, const int32_t* steps, int64_t max_blocks,
+                         const QsaShapes& s, float* out, void* stream) {
+    const int shift = memory::PagedKvLayout::for_cells(s.page_size).shift();
+    const unsigned bx = unsigned(std::min<int64_t>(256, (max_blocks + SCORE_WARPS - 1) / SCORE_WARPS));
+    scores_runs<<<dim3(bx, rows), SCORE_WARPS * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        step, layer, shift, pooled, query, steps, max_blocks, out);
+}
+#endif
 
 bool qsa_block_scores_slot_groups_paged(const ::strata::operations::SelectorOp& dispatch_policy, const QsaScoreGroups& groups, const QsaScorePageTables& pts,
                                         const float* q_idx, const int32_t* steps, int64_t max_blocks,

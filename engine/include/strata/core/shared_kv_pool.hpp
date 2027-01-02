@@ -110,7 +110,11 @@ struct SharedKvArena {
     float* layer_idx_pooled_ptr(int64_t local_layer) const;
 };
 
+struct BatchPool;
+
 struct SharedKvBinding {
+    BatchPool* batch = nullptr;
+    int batch_slot = -1;
     std::shared_ptr<SharedKvArena> arena;
     int32_t* host_page_table = nullptr;  // pinned if possible, else heap
     bool host_pinned = false;
@@ -132,6 +136,8 @@ struct SharedKvSessionConfig {
     const QsaState* share_rope_from = nullptr;
     bool borrow_scratch = false;
     const SessionState* scratch_owner = nullptr;
+    float* external_gdn = nullptr;
+    uint64_t external_gdn_floats = 0;
 };
 
 bool shared_kv_paged_index(const ModelGeometry& g);
