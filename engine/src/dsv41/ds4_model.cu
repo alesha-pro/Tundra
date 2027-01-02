@@ -33,6 +33,7 @@
 #include "tundra/gpu_plugins/lora_gpu.hpp"
 #endif
 #include "ds4_kernels.cuh"
+#include "ds4_hand_pipe.cuh"
 #include "ds4_kv_ops.cuh"
 #include "ds4_os.hpp"
 #include "ds4_pcie.cuh"
@@ -145,11 +146,12 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // host sees the flag up, so the kernel finds it up and never spins.  A wait kernel spinning on a device while its
 // thread goes on queueing the layer stalled that thread's first cuBLAS call behind it, and with it the other
 // devices' (two H100s, the IQ2_XS pack on a layer split: both threads stopped in cublasSgemm, hc_mix_chunk).
-void host_wait_at_least(const unsigned* flag, unsigned seq) {
-    for (int spin = 0; (int) (*(volatile const unsigned*) flag - seq) < 0; ++spin) {
-        if (spin < 1000) std::this_thread::yield();
-        else std::this_thread::sleep_for(std::chrono::microseconds(20));
-    }
+bool hand_pipe_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_HAND_PIPE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
 }
 
 // part p of np of `whole` (a multiple of 128) in 128-blocks, as even as they go (whole / 128 % np parts a block more:
@@ -1383,6 +1385,9 @@ struct Model::Impl {
     // at a chunk there, never mid-chunk (halt_now), unless a Stop follows (Project Maya #587)
     std::function<bool()> yield_to;
     std::atomic<bool> yielding{false};
+    std::atomic<bool> chunk_fail{false};
+    std::atomic<int> chunk_pipe_rx{0}, chunk_whole_rx{0}, chunk_pipe_tx{0}, chunk_whole_tx{0};
+    std::atomic<int> chunk_yoco_skip{0}, chunk_yoco_live{0};
     // a run a yield may end: no device starts chunk k before chunk k - (the stages + kYieldSlack) is through every
     // layer - the stages all still busy, and the chunks a yield waits for no more than that (a device's host otherwise
     // runs chunks ahead of its GPU, and its stage ahead of the next: a yield's cut came 5 chunks past the done ones)
@@ -5126,7 +5131,7 @@ struct Model::Impl {
             // (the hand-offs between groups: none where one group holds every layer - a chunk's h alone is 80 KB a row)
             const bool hands = d.mi == 0 && groups.size() > 1;
             for (int sl = 0; sl < 2; ++sl) {
-                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 32, err))) return false;
+                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 128, err))) return false;
                 if (has_first && !halloc(c.emb_host[sl], C * D, err)) return false;
                 if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (eg_rb + ehd / 32), err)) return false;
                 CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
@@ -13400,7 +13405,10 @@ struct Model::Impl {
                     const int slot = wp.k % 2;  // they took the chunk before last's)
                     if (wp.k >= 2)
                         for (int r : sr.readers) {
-                            host_wait_at_least(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, wp.win - 2);
+                            if (!ds4_host_wait_at_least(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, wp.win - 2, &chunk_fail)) {
+                                err = kPeerFailed;
+                                return false;
+                            }
                             wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);
                         }
                     Xfer x;
@@ -13914,8 +13922,12 @@ struct Model::Impl {
             for (int t : run.T) run_n += t;
             c.buffered = run_n <= buf_max;
             if (!c.fl_layers.empty()) {
-                flow_spec(c, 0, c.fl_layers[0], run.T[0]);
-                if (!flow_pump(c, err)) return false;
+                const int il0 = c.fl_layers[0];
+                const int k0 = (c.fl_yoco >= 0 && il0 >= c.fl_yoco) ? c.fl_cut_k : 0;
+                if (k0 < (int) run.T.size()) {
+                    flow_spec(c, k0, il0, fl_rows(c, k0, il0));
+                    if (!flow_pump(c, err)) return false;
+                }
             }
             if (c.lm) return run_dev_layers(di, run, err);
         }
@@ -13991,14 +14003,14 @@ struct Model::Impl {
             run.snaps(p0, T, wp);
             bool started = false;
             std::vector<char> got(srcs.size(), 0);
-            for (int il = 0; il < g.nl && run.runs(k, il); ++il) {
+            for (int il = 0; il < g.nl; ++il) {
                 if (halt_now()) return halt_end(di, err);   // (one GPU: after the layer it is on)
                 Layer& L0 = L[(size_t) il];
                 int mi = -1;
                 for (int m = 0; m < L0.nm; ++m)
                     if (member(L0, m).dev == di) mi = m;
                 if (mi < 0) continue;
-                if (!started) {   // the chunk's input: its embedding rows, or the previous group's hand-off
+                if (!started && run.runs(k, il)) {   // the chunk's input: its embedding rows, or the previous group's hand-off
                     started = true;
                     if (il == 0) {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
@@ -14018,8 +14030,20 @@ struct Model::Impl {
                         init_pre(c.pre, T, s);
                     } else {
                         Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
-                        host_wait_at_least(a.hand_flag[slot], wp.win);
-                        xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
+                        if (hand_pipe_enabled() && L0.nm == 1 && L[(size_t) il - 1].nm == 1 && T >= 256) {
+                            chunk_pipe_rx.fetch_add(1, std::memory_order_relaxed);
+                            HandPipeBufs hb{c.h, c.pre, c.topk, c.cand, (size_t) g.hc * g.dim * 4, 8 * 4,
+                                            (size_t) topk_stride() * 4, (size_t) cand_stride() * 4};
+                            if (!ds4_hand_pipe_rx(a.hand[slot], a.hand_flag[slot], wp.win, hb, T, s, &chunk_fail, err))
+                                return false;
+                        } else {
+                            chunk_whole_rx.fetch_add(1, std::memory_order_relaxed);
+                            if (!ds4_host_wait_at_least(a.hand_flag[slot], wp.win, &chunk_fail)) {
+                                err = kPeerFailed;
+                                return false;
+                            }
+                            xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
+                        }
                         set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
                     }
                 }
@@ -14042,7 +14066,10 @@ struct Model::Impl {
                         x.bytes[x.n++] = (size_t) ng * ik_rb();
                     }
                     if (x.n > 0) {
-                        host_wait_at_least(sr.flag(slot), wp.win);
+                        if (!ds4_host_wait_at_least(sr.flag(slot), wp.win, &chunk_fail)) {
+                            err = kPeerFailed;
+                            return false;
+                        }
                         xfer_get(x, sr.flag(slot), wp.win, s);
                     }
                     set_flag(sr.x_ack + ((size_t) slot * devs.size() + di) * 32, wp.win, s);   // (taken, or none)
@@ -14058,17 +14085,35 @@ struct Model::Impl {
                                              (size_t) nr, cudaMemcpyDeviceToHost, s));
                     }
                 }
+                if (!run.runs(k, il)) {   // (skipped early chunk past yoco: sources already received above)
+                    if (mi == 0) chunk_yoco_skip.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (run.yoco >= 0 && il >= run.yoco && mi == 0)
+                    chunk_yoco_live.fetch_add(1, std::memory_order_relaxed);
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
-                if (last && mi == 0 && il + 1 < g.nl) {   // the hand-off, once the next group took the chunk before last
+                if (last && mi == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {   // hand-off only when next group runs chunk k
                     const int nnext = L[(size_t) il + 1].nm;
-                    if (k >= 2) {
+                    if (k >= 2 && run.runs(k - 2, il + 1)) {
                         for (int m = 0; m < nnext; ++m)
-                            host_wait_at_least(c.hand_ack + ((size_t) slot * 8 + m) * 32, wp.win - 2);
+                            if (!ds4_host_wait_at_least(c.hand_ack + ((size_t) slot * 8 + m) * 32, wp.win - 2, &chunk_fail)) {
+                                err = kPeerFailed;
+                                return false;
+                            }
                         wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
                     }
-                    xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
+                    if (hand_pipe_enabled() && L0.nm == 1 && L[(size_t) il + 1].nm == 1 && T >= 256) {
+                        chunk_pipe_tx.fetch_add(1, std::memory_order_relaxed);
+                        HandPipeBufs hb{c.h, c.pre, c.topk, c.cand, (size_t) g.hc * g.dim * 4, 8 * 4,
+                                        (size_t) topk_stride() * 4, (size_t) cand_stride() * 4};
+                        if (!ds4_hand_pipe_tx(c.hand[slot], c.hand_flag[slot], wp.win, hb, T, s, err))
+                            return false;
+                    } else {
+                        chunk_whole_tx.fetch_add(1, std::memory_order_relaxed);
+                        xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
+                    }
                 }
             }
             if (di == head_dev && (size_t) k < chunk_done.size()) {
@@ -14779,9 +14824,12 @@ struct Model::Impl {
         for (int il = 0; il < g.nl && yl < 0; ++il)
             if (g.ratios[(size_t) il] == 1) yl = il;
         if (yl <= 0 || !L[(size_t) yl].kv_src) return -1;
+        static const bool multi = std::getenv("DS4_YOCO_MULTI") != nullptr && std::atoi(std::getenv("DS4_YOCO_MULTI")) != 0;
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
-            if (l.nm != 1 || l.dev != L[0].dev) return -1;
+            if (l.nm != 1) return -1;
+            if (!multi && l.dev != L[0].dev) return -1;
+            if (multi && il >= yl && l.eg >= 0) return -1;
             if (il > yl && (g.ratios[(size_t) il] != 1 || l.kv_src)) return -1;
         }
         return yl;
@@ -14828,19 +14876,33 @@ struct Model::Impl {
         int skip = std::min(n - 1, n + after - keep);   // (at least the last row through every layer)
         if (inner != nullptr && !inner->empty()) skip = std::min(skip, (int) (inner->front().first - pos) - keep);
         const int a = yl > 0 && skip >= kYocoMin ? skip : 0;
-        const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
-        if (std::getenv("DS4_CHUNK_LOG") != nullptr) std::fprintf(stderr, "forward_chunks n %d nc %d per %d yoco %d keep %d skip_rows %d (after %d, first point at row %d)\n", n, nc, per, yl, keep, a,
-                                                       after, inner != nullptr && !inner->empty() ? (int) (inner->front().first - pos) : -1);
+        static const bool ramp_on = [] {
+            const char* e = std::getenv("DS4_CHUNK_RAMP");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        const ChunkPlan plan = ds4_plan_chunks(n, chunk, (int) devs.size(), yl, a, ramp_on);
         Run run;
-        for (int x = 0; x < n; x += per) {
-            run.p0.push_back(pos + x);
-            run.T.push_back(std::min(per, n - x));
+        run.yoco = plan.yoco;
+        run.cut_k = plan.cut_k;
+        run.cut_r = plan.cut_r;
+        for (size_t i = 0; i < plan.T.size(); ++i) {
+            run.p0.push_back(pos + plan.x0[i]);
+            run.T.push_back(plan.T[i]);
             run.seq.push_back(++win_seq);
         }
-        if (a > 0) {
-            run.yoco = yl;
-            run.cut_k = a / per;
-            run.cut_r = a - run.cut_k * per;
+        const int per = plan.per;
+        const int nc = (int) run.T.size();
+        const bool chunk_log = std::getenv("DS4_CHUNK_LOG") != nullptr;
+        if (chunk_log) {
+            std::string ts;
+            for (size_t i = 0; i < run.T.size(); ++i) {
+                if (i) ts += '/';
+                ts += std::to_string(run.T[i]);
+            }
+            std::fprintf(stderr,
+                         "forward_chunks n %d nc %d per %d yoco %d cut_k %d cut_r %d keep %d skip_rows %d run.T=[%s] (after %d, first point at row %d)\n",
+                         n, nc, per, run.yoco, run.cut_k, run.cut_r, keep, a, ts.c_str(),
+                         after, inner != nullptr && !inner->empty() ? (int) (inner->front().first - pos) : -1);
         }
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
@@ -14898,6 +14960,13 @@ struct Model::Impl {
         halted = false;
         halt.store(false);
         yielding.store(false);
+        chunk_fail.store(false, std::memory_order_release);
+        chunk_pipe_rx.store(0, std::memory_order_relaxed);
+        chunk_whole_rx.store(0, std::memory_order_relaxed);
+        chunk_pipe_tx.store(0, std::memory_order_relaxed);
+        chunk_whole_tx.store(0, std::memory_order_relaxed);
+        chunk_yoco_skip.store(0, std::memory_order_relaxed);
+        chunk_yoco_live.store(0, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(halt_mu);
             halt_k = INT_MAX;
@@ -14908,7 +14977,10 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
-                if (!run_dev_chunks((int) di, run, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!run_dev_chunks((int) di, run, e)) {
+                    if (e != kHalted) chunk_fail.store(true, std::memory_order_release);
+                    errs[di] = e.empty() ? "a device's thread failed" : e;
+                }
             });
         size_t reported = 0;
         for (;;) {
@@ -14939,7 +15011,17 @@ struct Model::Impl {
             if (all) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        for (const std::string& e : errs)   // (a device's failure first: a Stop's early end is not one)
+        if (chunk_log)
+            std::fprintf(stderr, "forward_chunks_hits pipe_tx %d whole_tx %d pipe_rx %d whole_rx %d yoco_skip %d yoco_live %d\n",
+                         chunk_pipe_tx.load(std::memory_order_relaxed), chunk_whole_tx.load(std::memory_order_relaxed),
+                         chunk_pipe_rx.load(std::memory_order_relaxed), chunk_whole_rx.load(std::memory_order_relaxed),
+                         chunk_yoco_skip.load(std::memory_order_relaxed), chunk_yoco_live.load(std::memory_order_relaxed));
+        for (const std::string& e : errs)   // (root-cause device failure first, before peer aborts or Stop)
+            if (!e.empty() && e != kHalted && e != kPeerFailed) {
+                err = e;
+                return false;
+            }
+        for (const std::string& e : errs)
             if (!e.empty() && e != kHalted) {
                 err = e;
                 return false;
