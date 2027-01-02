@@ -14,6 +14,7 @@
 //   are adapted from bpx03/QEngine (MIT License); see notices/QENGINE-BPX03-MIT.txt.
 #pragma once
 
+#include "ink_attn.cuh"
 #include "ink_cuda.cuh"
 #include "ink_iq_grids.cuh"
 
