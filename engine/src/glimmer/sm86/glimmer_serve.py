@@ -891,7 +891,10 @@ def main():
         if args.command == "chat":
             chat(runner, args.prompt)
         else:
-            server_cls = ThreadingHTTPServer if runner.multi_slot else HTTPServer
+            # Keep /health, /props, and /v1/models responsive while a single
+            # in-flight completion runs. The runner itself still serializes
+            # chat requests through Runner.stdin_lock.
+            server_cls = ThreadingHTTPServer
             with server_cls((args.host, args.port), Handler) as server:
                 server.runner = runner
                 print(f"Serving on {server.server_address}", file=sys.stderr, flush=True)
