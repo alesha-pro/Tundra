@@ -237,6 +237,42 @@ inline int nc_prefix_split_pos(const int* ids, int prompt_len, int reused, int i
     return reused == 0 ? prompt_len - 1 : 0;
 }
 
+// The tokens behind the current KV rows and the points where the recurrent state was copied out.
+// Rows are only appended inside one conversation, so a saved point stays good until a request
+// diverges below it. No CUDA here: the unit test drives it with plain token vectors.
+template <class Checkpoint>
+struct NcPrefixHistory {
+    // The first point stays, for edits of old messages. The others follow the conversation.
+    static constexpr size_t kMax = 4;
+    std::vector<int> tokens;
+    std::vector<Checkpoint> saved;
+    bool capture = false;
+
+    void clear() { tokens.clear(); saved.clear(); capture = false; }
+
+    // Deepest saved point the request continues from, or nullptr. At least one token is left to
+    // read. Deeper points are dropped, because the request will overwrite their rows. So are the
+    // points of another control vector or of other LoRA scales.
+    const Checkpoint* resume(const int* ids, int n, uint64_t cvec_key, uint64_t lora_key) {
+        int same = 0;
+        while (ids && same < n-1 && same < int(tokens.size()) && tokens[size_t(same)] == ids[same]) ++same;
+        while (!saved.empty() && (saved.back().pos > same || saved.back().cvec_key != cvec_key ||
+                                  saved.back().lora_key != lora_key)) saved.pop_back();
+        if (saved.empty()) return nullptr;
+        tokens.resize(size_t(saved.back().pos));
+        capture = true;
+        return &saved.back();
+    }
+    // Pictures and accepted drafts fill rows that `tokens` does not know, so those are not saved.
+    bool can_save(int pos) const {
+        return capture && pos > 0 && int(tokens.size()) == pos && (saved.empty() || saved.back().pos < pos);
+    }
+    void save(Checkpoint cp) {
+        if (saved.size() == kMax) saved.erase(saved.begin()+1);
+        saved.push_back(std::move(cp));
+    }
+};
+
 class NcEngine {
 public:
     NcEngine();

@@ -730,10 +730,6 @@ struct NcEngine::Impl {
     std::unique_ptr<NcxVision> vision;
     std::vector<uint16_t> image_break;
     const uint16_t* image_rows = nullptr;
-    // Only the first turn boundary per physical KV history is retained.
-    // Later appends never overwrite those slots. A mismatch resets both.
-    std::vector<int> prompt;
-    bool capture_prompt = false;
     struct GdpLayerSnap {
         std::vector<uint8_t> q_conv;
         std::vector<uint8_t> k_conv;
@@ -745,11 +741,10 @@ struct NcEngine::Impl {
         int mtp_pos = 0;
         uint64_t cvec_key = 0;
         uint64_t lora_key = 0;
-        std::vector<int> tokens;
         std::vector<GdpLayerSnap> gdp;
         std::vector<uint16_t> saved_last_h;
     };
-    PrefixCheckpoint prefix;
+    NcPrefixHistory<PrefixCheckpoint> history;
     uint64_t active_cvec_key = 0;
     uint64_t active_lora_key = 0;
 #if defined(TUNDRA_WITH_LORA)
@@ -3674,7 +3669,7 @@ void NcEngine::unload() {
         impl_->vision.reset();
         impl_->image_break.clear();
         impl_->image_rows=nullptr;
-        impl_->prefix={};
+        impl_->history.clear();
         impl_->active_cvec_key=0;
         impl_->active_lora_key=0;
 #if defined(TUNDRA_WITH_LORA)
@@ -3685,8 +3680,6 @@ void NcEngine::unload() {
         impl_->cvec_host_scales.clear();
         impl_->cvec_scale_is_uniform=true;
         impl_->cvec_last_uniform=0.0f;
-        impl_->capture_prompt=false;
-        impl_->prompt.clear();
         impl_->mmproj.unload();
     }
     tp_.reset();
@@ -5037,9 +5030,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
 }
 
 void NcEngine::reset_state() {
-    impl_->prefix = {};
-    impl_->prompt.clear();
-    impl_->capture_prompt = false;
+    impl_->history.clear();
     cur_pos_ = 0;
     if(tp_){for(int r=0;r<tp_->tp_size;++r)tp_->ranks[r].reset_state();return;}
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
@@ -5073,8 +5064,8 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         return false;
     }
 
-    if (impl_->capture_prompt && !impl_->image_rows)
-        impl_->prompt.insert(impl_->prompt.end(), token_ids, token_ids+T);
+    if (impl_->history.capture && !impl_->image_rows)
+        impl_->history.tokens.insert(impl_->history.tokens.end(), token_ids, token_ids+T);
     if(tp_)return tp_->forward(*this,token_ids,T,0,nullptr,need_full_logits?out_last_logits:nullptr,out_greedy_id,err);
     if(!impl_->phase(T,stats_,err))return false;
     impl_->prefill=T>4;
@@ -5457,29 +5448,27 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
 bool NcEngine::save_prefix_checkpoint() {
     std::string err;
-    if (!impl_->capture_prompt || cur_pos_<=0 || int(impl_->prompt.size())!=cur_pos_) return false;
-    impl_->capture_prompt=false;
+    if (!impl_->history.can_save(cur_pos_)) return false;
     Impl::PrefixCheckpoint cp;
     cp.pos = cur_pos_;
     cp.mtp_pos = impl_->mtp.loaded ? impl_->mtp.pos : 0;
     cp.cvec_key = impl_->active_cvec_key;
     cp.lora_key = impl_->active_lora_key;
-    cp.tokens = std::move(impl_->prompt);
     if (tp_) {
         // Each rank owns one shard of GDP and its own final hidden row.
         // Publish the root checkpoint only after every rank has a snapshot.
         for (int r = 0; r < tp_->tp_size; ++r) {
             auto& e = tp_->ranks[r];
             e.cur_pos_=cur_pos_;
-            e.impl_->prompt=cp.tokens;
-            e.impl_->capture_prompt=true;
+            e.impl_->history.tokens=impl_->history.tokens;
+            e.impl_->history.capture=true;
             if (!e.save_prefix_checkpoint()) {
-                impl_->prefix={};
-                for (int j = 0; j < tp_->tp_size; ++j) tp_->ranks[j].impl_->prefix={};
+                impl_->history.clear();
+                for (int j = 0; j < tp_->tp_size; ++j) tp_->ranks[j].impl_->history.clear();
                 return false;
             }
         }
-        impl_->prefix=std::move(cp);
+        impl_->history.save(std::move(cp));
         return true;
     }
     const size_t q_bytes = (size_t)cfg_.gdp_q_dim() * 3 * 2;
@@ -5516,18 +5505,15 @@ bool NcEngine::save_prefix_checkpoint() {
         NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
     }
 
-    impl_->prefix=std::move(cp);
+    impl_->history.save(std::move(cp));
     return true;
 }
 
 int NcEngine::reuse_prefix(const int* ids,int n,std::string& err) {
-    const auto* best=&impl_->prefix;
-    if (!ids || !best->pos || best->pos>=n ||
-        best->cvec_key != impl_->active_cvec_key ||
-        best->lora_key != impl_->active_lora_key ||
-        !std::equal(best->tokens.begin(),best->tokens.end(),ids)) {
+    const auto* best=impl_->history.resume(ids,n,impl_->active_cvec_key,impl_->active_lora_key);
+    if (!best) {
         reset_state();
-        impl_->capture_prompt=true;
+        impl_->history.capture=true;
         return 0;
     }
     if (tp_) {
@@ -5537,7 +5523,7 @@ int NcEngine::reuse_prefix(const int* ids,int n,std::string& err) {
             const int got=e.reuse_prefix(ids,n,err);
             if (got!=pos) {
                 reset_state();
-                impl_->capture_prompt=true;
+                impl_->history.capture=true;
                 return got<0 ? -1 : 0;
             }
         }
