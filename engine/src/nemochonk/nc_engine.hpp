@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <random>
 #include <string>
 #include <vector>
@@ -31,6 +32,7 @@ struct NcEngineOpts {
     int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware mapped-flag handoff
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 262144;               // max KV context length
+    bool teacher_forcing = false;       // reserve batched output head scratch
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
@@ -49,7 +51,8 @@ struct NcEngineOpts {
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
-    NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
+    NcKvType kv_type = NcKvType::BF16;
+    NcKvExtConfig kv_ext;
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // --cvec PATH: tundra.controlvector.add GGUF
@@ -312,6 +315,10 @@ public:
                         std::vector<float>* out_last_logits,
                         int* out_greedy_id,
                         std::string& err);
+
+    // Reuse the prompt logits as row zero and the host buffer for subsequent rows.
+    bool stream_teacher_logits(const std::vector<int>& follow, std::vector<float>& row,
+                               std::ostream& output, std::string& err);
 
     // GPU-side sampling path (eliminates 1 MiB/token D2H logits copy when temp > 0).
     bool forward_and_sample(const int* token_ids, int T,

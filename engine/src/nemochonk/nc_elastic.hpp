@@ -3,6 +3,13 @@
 // dynamically borrowing 2 MiB physical chunks from tail MoE expert slots as context grows
 // and returning them on reset_state().
 #pragma once
+#include "nc_kv.hpp"
+
+namespace strata::nemochonk {
+inline int64_t nc_kv_chunks(size_t bytes, uint64_t gran) {
+    return gran ? int64_t((bytes + gran - 1) / gran) : 0;
+}
+}
 
 #if defined(STRATA_USE_HIP)
 #include <cstdint>

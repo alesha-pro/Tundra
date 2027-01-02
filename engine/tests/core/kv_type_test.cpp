@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Host only. No driver, model, or process environment required.
 #include "strata/core/kv_type.hpp"
+#include "strata/core/kv_kvarn_pairs.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -18,6 +19,58 @@ using namespace std::literals::string_view_literals;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #x); return 1; } } while (false)
 
 int main() {
+    using namespace strata::core;
+    CHECK(kv::is_tail_option("--kv-tail") && !kv::is_tail_option("--kv-pt"));
+    CHECK(kv::is_k_option("--k") && kv::is_k_option("--k-type") && !kv::is_k_option("-k"));
+    CHECK(kv::is_v_option("--v") && kv::is_v_option("--v-type") && !kv::is_v_option("-v"));
+    CHECK(!kv::is_tail_option("--kv") && !kv::is_tail_option("--kv-tail="));
+    CHECK(kv::tail_environment("128", "0") == "128"sv);
+    CHECK(kv::tail_environment("", "32") == "32"sv);
+    CHECK(kv::tail_environment(nullptr, nullptr) == "0"sv);
+    CHECK(kv::side_environment("kvarn6", "kvarn4") == "kvarn6"sv);
+    CHECK(kv::side_environment("", "kvarn4") == "kvarn4"sv);
+    CHECK(kv::side_environment(nullptr, nullptr) == ""sv);
+    int64_t tail = -1;
+    CHECK(kv::parse_tail("0", tail) && tail == 0);
+    CHECK(kv::parse_tail("00128", tail) && tail == 128);
+    CHECK(kv::parse_tail("9223372036854775807", tail) && tail == INT64_MAX);
+    for (auto bad : {"", "-1", "+1", " 1", "1x", "1.0", "9223372036854775808"})
+        CHECK(!kv::parse_tail(bad, tail) && tail == INT64_MAX);
+    CHECK(kv::snapshot_flags(true, true, true, true) == (448 | 512));
+    CHECK(!kv::is_kvarn("k8v4"));
+    for (auto bad : {"kvarn1", "kvarn9", "kvarn_k2v9", "kvarn_k6v4", "k6v4", "k4v4", "k8v1", "k2V22", "kvarn_2v2"})
+        CHECK(!kv::parse(bad));
+    int counts[3]{}, compiled = 0;
+    for (int a = 2; a <= 8; ++a) {
+        const std::string sym = "kvarn" + std::to_string(a);
+        const char* name = kv::parse("KVARN" + std::to_string(a));
+        int w = 0;
+        CHECK(name && name == sym && kv::is_kvarn(name) && kv::parse_kvarn_width(name, w) && w == a);
+        for (int b = 2; b <= 8; ++b) {
+            const std::string ks = "kvarn" + std::to_string(a);
+            const std::string vs = "kvarn" + std::to_string(b);
+            const auto pair = kv::resolve_pair("auto", ks, vs);
+            CHECK(pair.ok && std::string_view(pair.format) == "kvarn" && pair.k_bits == a && pair.v_bits == b);
+            for (int set = 0; set < 3; ++set) counts[set] += kv_ext_kvarn_pair_in_set(set, a, b);
+            const bool built = kv_ext_kvarn_pair_compiled(a, b);
+            compiled += built;
+        }
+    }
+    {
+        const auto h = kv::resolve_pair("auto", "int8", "q4_0");
+        CHECK(h.ok && std::string_view(h.format) == "k8v4" && h.k_bits == 0 && h.v_bits == 0);
+        const auto ov = kv::resolve_pair("kvarn6", "", "kvarn4");
+        CHECK(ov.ok && std::string_view(ov.format) == "kvarn" && ov.k_bits == 6 && ov.v_bits == 4);
+        CHECK(!kv::resolve_pair("auto", "kvarn6", "").ok);
+        CHECK(!kv::resolve_pair("auto", "", "kvarn4").ok);
+        CHECK(!kv::resolve_pair("auto", "kvarn6", "q4_0").ok);
+        CHECK(!kv::resolve_pair("auto", "fp8", "q4_0").ok);
+        CHECK(!kv::resolve_pair("auto", "k8v4", "q4_0").ok);
+    }
+    CHECK(counts[0] == 17 && counts[1] == 28 && counts[2] == 49);
+    CHECK(compiled == counts[STRATA_KVARN_PAIR_SET_ID]);
+    CHECK(!kv_ext_kvarn_pair_compiled(9, 8) && !kv_ext_kvarn_pair_compiled(2, 1));
+    CHECK(kv_ext_kvarn_pair_in_set(0, 8, 6) && !kv_ext_kvarn_pair_in_set(0, 8, 7));
     CHECK(kv::is_option("--kv") && kv::is_option("--kv-type"));
     CHECK(!kv::is_option("--kv-resident") && !kv::is_option("--kv-grow"));
     CHECK(kv::environment("i8", "i4") == "i8"sv);

@@ -114,6 +114,16 @@ else()
 endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
+if(NOT NEMOCHONK_HIP)
+  # Keep the deterministic encoder out of both fast-math targets.
+  add_library(nc_kv_encoder STATIC nc_kv_kvarn_enc.cu)
+  target_include_directories(nc_kv_encoder PRIVATE ${_engine_root}/include)
+  target_compile_options(nc_kv_encoder PRIVATE --fmad=false --expt-relaxed-constexpr)
+  if(_nc_target_cuda_archs)
+    set_target_properties(nc_kv_encoder PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+  endif()
+endif()
+
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -132,7 +142,7 @@ if(NEMOCHONK_HIP)
     "$<$<COMPILE_LANGUAGE:CXX,HIP>:SHELL:-include ${_nc_hip_compat}/cuda_runtime.h>")
   target_link_libraries(nemochonk_core PUBLIC hip::host roc::hipblas Threads::Threads)
 else()
-  target_link_libraries(nemochonk_core PUBLIC
+  target_link_libraries(nemochonk_core PUBLIC nc_kv_encoder
     CUDA::cudart
     CUDA::cublas
     Threads::Threads
@@ -207,6 +217,12 @@ if(COMMAND brand_startup)
     COMPILE_DEFINITIONS STRATA_BRAND_PREFIX="${_prefix}")
 endif()
 if(_nc_standalone OR STRATA_BUILD_TESTS OR BUILD_TESTING)
+  if(NOT NEMOCHONK_HIP)
+    add_executable(nc_kv_kvarn_test nc_kv_kvarn_test.cu)
+    target_link_libraries(nc_kv_kvarn_test PRIVATE nemochonk_core)
+    target_compile_options(nc_kv_kvarn_test PRIVATE --expt-relaxed-constexpr)
+    add_test(NAME nc_kv_kvarn_test COMMAND nc_kv_kvarn_test)
+  endif()
   add_executable(nc_kv_test nc_kv_test.cpp)
   add_test(NAME nc_kv_test COMMAND nc_kv_test q4)
   set_tests_properties(nc_kv_test PROPERTIES ENVIRONMENT "TUNDRA_KV_TYPE=q4;STRATA_KV_TYPE=invalid")

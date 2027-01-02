@@ -8,6 +8,8 @@
 namespace strata::nemochonk::sm86 {
 namespace mqa {
 using B = __nv_bfloat16;
+// Extended packed attention shares all 16 heads per CTA.
+using nc_kv::attention;
 using F = __nv_fp8_e4m3;
 template <class D> __device__ __forceinline__ void load8(const D *p, float (&a)[8]) {
     using Pack = typename std::conditional<sizeof(D) == 2, uint4, uint2>::type;

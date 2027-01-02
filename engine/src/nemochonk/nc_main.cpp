@@ -46,6 +46,21 @@ bool parse_i32_safe(const std::string& s, int& out) {
     return true;
 }
 
+bool read_tf_ids(std::istream& input, std::vector<int>& ids) {
+    std::string line;
+    while (std::getline(input, line)) {
+        std::replace(line.begin(), line.end(), ',', ' ');
+        std::istringstream fields(line);
+        std::string field;
+        while (fields >> field) {
+            int id;
+            if (field.find('\0') != std::string::npos || !parse_i32_safe(field, id) || id < 0) return false;
+            ids.push_back(id);
+        }
+    }
+    return input.eof() && !input.bad() && !ids.empty();
+}
+
 bool parse_u64_safe(const std::string& s, uint64_t& out) {
     if (s.empty() || s[0] == '-') return false;
     errno = 0;
@@ -111,7 +126,9 @@ void print_usage() {
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
-        "  --ids CSV              Comma-separated token IDs\n"
+        "  --ids FILE|CSV         Prompt token IDs from a file or inline CSV\n"
+        "  --tf-follow FILE|CSV   Score continuation IDs after --ids (comma or whitespace separated)\n"
+        "  --tf-logits-out PATH   Write one raw FP32 vocabulary row per target, starting at prompt end\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
@@ -126,8 +143,10 @@ void print_usage() {
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          CUDA VMM KV borrowing (automatic above 32768 tokens on CUDA)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
-        "  --kv-type F, --kv F    K/V: auto (q8_0 above 32768, else bf16), bf16/fp16, fp8, q8/int8, q4/int4\n"
-        "                         Index stays BF16 for every format; --kv-type=F also accepted\n"
+        "  --kv-tail N            Exact recent rows for packed trunk KV (default 0)\n"
+        "  --kv-type F, --kv F    K/V: auto (q8_0 above 32768, else bf16), bf16 (also fp16/f16), fp8, q8/int8, q4/int4, kvarn2..8\n"
+        "  --k-type F, --k F      Per-side K format override (e.g. --k kvarn6 --v kvarn4); BF16 index and draft\n"
+        "  --v-type F, --v F      Per-side V format override; --kv-type=F, --k-type=F, --v-type=F also accepted\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload: auto (writable cache) | off | PATH (read-only)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -927,12 +946,14 @@ int main(int argc, char** argv) {
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
+    std::optional<std::string> tf_follow, tf_output;
+    std::vector<int> tf_prompt, follow;
     int gen_n = 128;
     int bench_tg = 128;
     int bench_repeats = 1;
     bool explicit_gpu_ids = false, prompt_cache = true;
     bool elastic_given = false;
-    std::optional<std::string> kv;
+    std::optional<std::string> kv, k_type, v_type, tail;
     bool peer_auto = false;
     int num_gpus_flag = -1;
     float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
@@ -965,6 +986,8 @@ int main(int argc, char** argv) {
         else if (a == "--reasoning") reasoning_effort = nx();
         else if (a == "--prompt") prompt_txt = nx();
         else if (a == "--ids") ids_csv = nx();
+        else if (a == "--tf-follow") tf_follow = nx();
+        else if (a == "--tf-logits-out") tf_output = nx();
         else if (a == "--gen") gen_n = std::atoi(nx().c_str());
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
@@ -983,6 +1006,12 @@ int main(int argc, char** argv) {
         }
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
         else if (a == "--kv" || a == "--kv-type") kv = nx();
+        else if (strata::core::kv_type::is_k_option(a)) k_type = nx();
+        else if (a.rfind("--k-type=", 0) == 0 || a.rfind("--k=", 0) == 0) k_type = a.substr(a.find('=') + 1);
+        else if (strata::core::kv_type::is_v_option(a)) v_type = nx();
+        else if (a.rfind("--v-type=", 0) == 0 || a.rfind("--v=", 0) == 0) v_type = a.substr(a.find('=') + 1);
+        else if (strata::core::kv_type::is_tail_option(a)) tail = nx();
+        else if (a.rfind("--kv-tail=", 0) == 0) tail = a.substr(a.find('=') + 1);
         else if (a.rfind("--kv-type=", 0) == 0 || a.rfind("--kv=", 0) == 0) kv = a.substr(a.find('=') + 1);
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
@@ -1059,8 +1088,35 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
     }
 
-    if (!strata::nemochonk::nc_parse_kv(strata::nemochonk::nc_kv_env(kv, do_info), opts.kv_type, opts.max_ctx > 32768))
+    if (tf_follow || tf_output) {
+        if (!tf_follow || tf_follow->empty() || !tf_output || tf_output->empty() ||
+            ids_csv.empty() || do_info || do_bench || do_serve || http_port > 0 ||
+            !chat_msg.empty() || !prompt_txt.empty() || !image_path.empty()) {
+            std::fprintf(stderr, "ERROR: teacher forcing requires --ids, --tf-follow and --tf-logits-out alone in generation mode\n");
+            return 2;
+        }
+        std::ifstream prompt_file(ids_csv), file(*tf_follow);
+        std::istringstream prompt_csv(ids_csv), csv(*tf_follow);
+        std::istream& prompt = prompt_file.is_open() ? static_cast<std::istream&>(prompt_file) : prompt_csv;
+        std::istream& input = file.is_open() ? static_cast<std::istream&>(file) : csv;
+        if (!read_tf_ids(prompt, tf_prompt) || !read_tf_ids(input, follow)) {
+            std::fprintf(stderr, "ERROR: invalid prompt or continuation IDs, or unreadable ID file\n");
+            return 2;
+        }
+        opts.teacher_forcing = true;
+        gen_n = 0;
+    }
+
+    if (!strata::nemochonk::nc_parse_kv_ext(strata::nemochonk::nc_kv_env(kv, do_info),
+            strata::nemochonk::nc_tail_env(tail, do_info), opts.kv_type, opts.kv_ext,
+            opts.max_ctx > 32768, true,
+            strata::nemochonk::nc_side_env(k_type, do_info, "TUNDRA_K_TYPE", "STRATA_K_TYPE"),
+            strata::nemochonk::nc_side_env(v_type, do_info, "TUNDRA_V_TYPE", "STRATA_V_TYPE"))) {
+        std::fprintf(stderr, "Unsupported --kv-type/--k-type/--v-type, --kv-tail or mode. KVarN pair set '%s'. "
+                     "Use a nonnegative tail with packed trunk KV.\n",
+                     strata::core::kv_ext_kvarn_pair_set_name());
         return 2;
+    }
     if (opts.model_dir.empty()) {
         std::fprintf(stderr, "ERROR: --model DIR is required\n");
         print_usage();
@@ -1132,7 +1188,7 @@ int main(int argc, char** argv) {
     NcEngine eng;
     if (!eng.load(opts, err)) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
-        if (err.rfind("cvec:", 0) == 0) return 2;
+        if (err.rfind("cvec:", 0) == 0 || err == "Unsupported extended KV mode or Nano geometry") return 2;
         return 1;
     }
 
@@ -1263,8 +1319,29 @@ int main(int argc, char** argv) {
 
     // Build prompt token IDs
     std::vector<int> prompt_ids;
-    if (!ids_csv.empty()) {
-        prompt_ids = parse_csv_ints(ids_csv);
+    std::ofstream tf_stream;
+    if (opts.teacher_forcing) {
+        prompt_ids = std::move(tf_prompt);
+        const auto invalid = [&](int id) { return id >= eng.config().vocab_size; };
+        if (std::any_of(prompt_ids.begin(), prompt_ids.end(), invalid) ||
+            std::any_of(follow.begin(), follow.end(), invalid) ||
+            prompt_ids.size() + follow.size() - 1 > size_t(eng.max_ctx())) {
+            std::fprintf(stderr, "ERROR: teacher forcing exceeds vocabulary or context\n");
+            return 2;
+        }
+        tf_stream.open(*tf_output, std::ios::binary);
+        if (!tf_stream) {
+            std::fprintf(stderr, "ERROR: cannot open --tf-logits-out\n");
+            return 1;
+        }
+    } else if (!ids_csv.empty()) {
+        std::ifstream file(ids_csv);
+        if (!file.is_open()) {
+            prompt_ids = parse_csv_ints(ids_csv);
+        } else if (!read_tf_ids(file, prompt_ids)) {
+            std::fprintf(stderr, "ERROR: invalid --ids file\n");
+            return 2;
+        }
     } else if (!chat_msg.empty()) {
         prompt_ids = tok.encode_chat_v15(chat_msg, system_msg, reasoning_effort);
     } else if (!prompt_txt.empty()) {
@@ -1284,7 +1361,7 @@ int main(int argc, char** argv) {
     std::mt19937_64 rng(seed);
     std::vector<float> logits;
     int next_id = 0;
-    bool need_logits = (temp > 0.0f) || !opts.dump_taps_dir.empty();
+    bool need_logits = opts.teacher_forcing || (temp > 0.0f) || !opts.dump_taps_dir.empty();
 
     tundra::core::ReasoningGate cvec_gate;
     if (const auto* cv = eng.additive_cvec_data()) {
@@ -1369,6 +1446,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Dumped parity taps + top-32 logits to %s\n", opts.dump_taps_dir.c_str());
     }
 
+    if (opts.teacher_forcing) {
+        if (!eng.stream_teacher_logits(follow, logits, tf_stream, err)) {
+            std::fprintf(stderr, "ERROR in teacher forcing: %s\n", err.c_str());
+            return 1;
+        }
+        tf_stream.close();
+        if (!tf_stream) {
+            std::fprintf(stderr, "ERROR closing --tf-logits-out\n");
+            return 1;
+        }
+        std::fprintf(stderr, "[nc] Wrote %zu x %zu FP32 logits\n", follow.size(), logits.size());
+        return 0;
+    }
     if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
     if (gen_n > 0 && cvec_gate.enabled()) {
         int32_t forced_tok = -1;

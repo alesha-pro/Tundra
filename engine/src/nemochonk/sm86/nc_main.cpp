@@ -115,7 +115,11 @@ void print_usage() {
         "  --peer-direct 0|1      Direct PCIe mapped-flag signal for --peer-device (default: env STRATA_PEER_DIRECT_SIGNAL)\n"
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context (default: 262144; 32768 for a tight single-GPU BF16 trunk)\n"
-        "  --kv-type F, --kv F    auto (bf16), bf16/fp16, fp8, q8/int8, q4/int4 for DSA and MTP; --kv-type=F also accepted\n"
+        "  Extended KV on sm86 requires split placement, CUDA graphs off and VRAM storage (overrides --kv-place ram).\n"
+        "  --kv-tail N            Exact recent rows for packed trunk KV (default 0)\n"
+        "  --kv-type F, --kv F    auto (bf16), bf16 (also fp16/f16), fp8, q8/int8, q4/int4, kvarn2..8; BF16 index and MTP\n"
+        "  --k-type F, --k F      Per-side K format override (e.g. --k kvarn6 --v kvarn4)\n"
+        "  --v-type F, --v F      Per-side V format override; --kv-type=F, --k-type=F, --v-type=F also accepted\n"
         "  --chunk N              Prefill chunk size (default: 256)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
 #ifdef _WIN32
@@ -228,7 +232,7 @@ int main(int argc, char** argv) {
     NcHttpServerConfig http; http.port = 0;
     bool do_info = false, do_bench = false, do_serve = false, prompt_cache = true;
     bool route_requested = false;
-    std::optional<std::string> kv;
+    std::optional<std::string> kv, k_type, v_type, tail;
     bool context_given = false;
     std::vector<tundra::core::LoraArgSpec> cli_lora_specs;
 
@@ -330,6 +334,12 @@ int main(int argc, char** argv) {
         else if (a == "--graphs") opts.graphs = opts.stable = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--kv-type" || a == "--kv") kv = nx();
+        else if (strata::core::kv_type::is_k_option(a)) k_type = nx();
+        else if (a.rfind("--k-type=", 0) == 0 || a.rfind("--k=", 0) == 0) k_type = a.substr(a.find('=') + 1);
+        else if (strata::core::kv_type::is_v_option(a)) v_type = nx();
+        else if (a.rfind("--v-type=", 0) == 0 || a.rfind("--v=", 0) == 0) v_type = a.substr(a.find('=') + 1);
+        else if (strata::core::kv_type::is_tail_option(a)) tail = nx();
+        else if (a.rfind("--kv-tail=", 0) == 0) tail = a.substr(a.find('=') + 1);
         else if (a.rfind("--kv-type=", 0) == 0 || a.rfind("--kv=", 0) == 0) kv = a.substr(a.find('=') + 1);
         else if (a == "--port") {
             http.port=std::atoi(nx().c_str());
@@ -471,7 +481,18 @@ int main(int argc, char** argv) {
     if (opts.weights_mode == "fast" && !opts.mtp_sample_explicit) {
         opts.mtp_sample = true;
     }
-    if (!nc_parse_kv(nc_kv_env(kv, do_info), opts.kv_type)) return 2;
+    if (!strata::nemochonk::nc_parse_kv_ext(strata::nemochonk::nc_kv_env(kv, do_info),
+            strata::nemochonk::nc_tail_env(tail, do_info), opts.kv_type, opts.kv_ext,
+            false, !opts.graphs && opts.max_chunk > 0 && (opts.placement == "split" ||
+            (opts.placement == "auto" && (num_gpus_flag > 0 ? num_gpus_flag : int(opts.gpu_ids.size())) < 4)),
+            strata::nemochonk::nc_side_env(k_type, do_info, "TUNDRA_K_TYPE", "STRATA_K_TYPE"),
+            strata::nemochonk::nc_side_env(v_type, do_info, "TUNDRA_V_TYPE", "STRATA_V_TYPE"))) {
+        std::fprintf(stderr, "Unsupported --kv-type/--k-type/--v-type, --kv-tail or mode. KVarN pair set '%s'. "
+                     "Use a nonnegative tail with packed trunk KV. Extended KV on sm86 requires split placement, "
+                     "CUDA graphs off and VRAM storage (overrides --kv-place ram).\n",
+                     strata::core::kv_ext_kvarn_pair_set_name());
+        return 2;
+    }
     {
         std::string dev_err;
         if (!nc_resolve_cli_devices(opts.tp_size, opts.placement, opts.weights_mode,
@@ -533,7 +554,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Cannot query free memory on GPU %d\n", opts.gpu_ids.front());
             return 1;
         }
-        if (nc_sm86_tight_context(free_bytes, opts.kv_type, opts.load_mtp, opts.effective_reserve_gib())) {
+        if (nc_sm86_tight_context(free_bytes, opts.kv_type, opts.load_mtp, opts.effective_reserve_gib(), opts.kv_ext, opts.max_chunk)) {
             opts.max_ctx = 32768;
             std::fprintf(stderr, "[nc] BF16: %zu MiB free, reducing default context to %d (KV=%s); use --placement split --split-fast --dense-quant q6all for 256K\n",
                          free_bytes >> 20, opts.max_ctx, nc_kv_type_name(opts.kv_type));
@@ -583,7 +604,7 @@ int main(int argc, char** argv) {
     NcEngine eng;
     if (!eng.load(opts, err)) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
-        if (err.rfind("cvec:", 0) == 0) return 2;
+        if (err.rfind("cvec:", 0) == 0 || err == "Unsupported extended KV mode or Nano geometry") return 2;
         return 1;
     }
 

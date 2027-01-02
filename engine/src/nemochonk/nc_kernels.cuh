@@ -237,6 +237,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false, bool scores_only = false);  // nc-fastmtp: scores_only leaves the selection to the caller
 
+namespace nc_kv { struct State; }
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -246,7 +247,7 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
                       NcKvType kv_type = NcKvType::BF16,
-                      bool use_tc = false);
+                      bool use_tc = false, const nc_kv::State* ext = nullptr);
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,

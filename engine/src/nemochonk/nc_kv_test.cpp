@@ -41,5 +41,37 @@ int main(int argc, char** argv) {
     check(nc_sm86_tight_context(11010 * mib - 1, F::Q4_0, true, 1.25));
     check(!nc_sm86_tight_context(11010 * mib, F::Q4_0, true, 1.25));
     check(!nc_sm86_tight_context(10920 * mib, F::Q4_0, false, 1.25));
+    NcKvExtConfig ext;
+    for (int k=2;k<=8;++k) for (int v=2;v<=8;++v) {
+        const auto ks = "kvarn"+std::to_string(k);
+        const auto vs = "kvarn"+std::to_string(v);
+        check(nc_parse_kv_ext("auto","0",kv,ext,false,true,ks,vs)==strata::core::kv_ext_kvarn_pair_compiled(k,v));
+        check(ext.k==k && ext.v==v && kv==F::KVarN);
+        check(ext.is_kvarn_codec() && !ext.has_precision_tail() && ext.is_extended_kv());
+        check(nc_sidecar_type(kv)==F::BF16);
+        check(ext.tile(k)==2*(768+2048*k));
+    }
+    check(!nc_parse_kv_ext("kvarn_k6v4","0",kv,ext));
+    check(!nc_parse_kv_ext("k6v4","128",kv,ext));
+    check(nc_parse_kv_ext("KVarN4","0",kv,ext));
+    check(ext.ring_rows(4096,512)==640 && ext.ring_rows(129,512)==129);
+    check(nc_parse_kv_ext("auto","128",kv,ext,false,true,"kvarn6","kvarn4"));
+    check(ext.groups(255)==0 && ext.groups(256)==1 && ext.ring_rows(4096,512)==768);
+    check(nc_parse_kv_ext("kvarn6","128",kv,ext,false,true,"","kvarn4") && ext.k==6 && ext.v==4);
+    check(!ext.supports(kv,false) && !ext.supports(F::Q4_0));
+    check(!nc_parse_kv_ext("auto","0",kv,ext,false,true,"kvarn6",""));
+    check(!nc_parse_kv_ext("auto","0",kv,ext,false,true,"int8","q4_0"));
+    check(!nc_parse_kv_ext("kvarn9","0",kv,ext));
+    check(!nc_parse_kv_ext("fp16","1",kv,ext));
+    check(!nc_parse_kv_ext("bf16","1",kv,ext));
+    check(!nc_parse_kv_ext("k8v4","0",kv,ext));
+    for (auto bad : {"-1","","1.5","2147483648"}) check(!nc_parse_kv_ext("q8",bad,kv,ext));
+    check(nc_parse_kv_ext("q8","128",kv,ext));
+    check(nc_sidecar_type(kv,ext)==F::BF16);
+    check(ext.has_precision_tail() && !ext.is_kvarn_codec() && ext.ring_rows(8192,512)==640);
+    check(ext.ring_rows(8192,1,512)==640 && !ext.supports(F::KVarN));
+    check(nc_parse_kv_ext("auto","0",kv,ext) && !ext.is_extended_kv() && !ext.ring_rows(8192,512));
+    check(!ext.supports(static_cast<F>(99)));
+    std::puts("PASS KVarN pair matrix, PT, chunk capacity, isolation and capability gates");
     std::puts("Nano KV: CLI priority, portable BF16 index, DSA+MTP budgets and SM86 fallback PASS");
 }

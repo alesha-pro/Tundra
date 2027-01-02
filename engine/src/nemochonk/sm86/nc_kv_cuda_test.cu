@@ -24,6 +24,38 @@ template<class T> struct Buffer {
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
 };
+void extended() {
+    constexpr int n=257, d=256;
+    const NcKvExtConfig cfg{6,4,128};
+    nc_kv::State a;
+    a.cfg=cfg;
+    a.ring=n;
+    Buffer<B> k(n*d),v(n*d),ek(n*d),ev(n*d),idx(n*128),q(16*d),out(16*d);
+    Buffer<uint8_t> pk(cfg.tile(6)),pv(cfg.tile(4)),kc(cfg.tile(6)),vc(cfg.tile(4));
+    Buffer<float> partial(16*32*d),stats(16*32*2);
+    Buffer<int> sel(2);
+    Buffer<B> iq(4*128),weights(4);
+    Buffer<float> scores(n);
+    std::fill_n(iq.p,4*128,B(1.f));
+    std::fill_n(weights.p,4,B(1.f));
+    std::fill_n(v.p,n*d,B(1.f));
+    std::fill_n(v.p+256*d,d,B(3.f));
+    std::fill_n(idx.p,128,B(5.f));
+    std::fill_n(idx.p+256*128,128,B(7.f));
+    a.ek=ek.p; a.ev=ev.p; a.pk=pk.p; a.pv=pv.p;
+    cuda_check(nc_kv::init_encoder());
+    nc_kv::prepare(a,k.p,v.p,0,n);
+    cuda_check(nc_kv::retain(a,kc.p,vc.p,n));
+    nc_dsa_indexer_topk(iq.p,weights.p,idx.p,scores.p,sel.p,256,1,4,128,2,nullptr,
+                        nullptr,n,false,nc_sidecar_type(NcKvType::KVarN,cfg));
+    sm86::mqa::attention(NcKvType::KVarN,a,q.p,kc.p,vc.p,sel.p,2,256,1,out.p,partial.p,stats.p);
+    cuda_check(cudaDeviceSynchronize());
+    check(nc_sidecar_type(NcKvType::KVarN)==NcKvType::BF16,"index format");
+    check(std::min(sel.p[0],sel.p[1])==0 && std::max(sel.p[0],sel.p[1])==256,"BF16 index top-2");
+    for (int i=0;i<16*d;++i) check(std::fabs(float(out.p[i])-2.f)<.02f,"KVarN with PT");
+    std::puts("PASS SM86 K6V4 + PT128 split attention and BF16 index isolation");
+}
+
 void native() {
     constexpr int d = 128, n = 11, pos = 7, cap = pos + n + 1;
     Buffer<B> raw(n * d), temp(n * d), w(d), bias(d), direct(cap * d), legacy(cap * d);
@@ -157,6 +189,7 @@ int main() {
     if (rc == cudaErrorNoDevice || rc == cudaErrorInsufficientDriver || (rc == cudaSuccess && !n)) return 77;
     cuda_check(rc);
     native();
+    extended();
     packed<NcKvType::FP8>();
     packed<NcKvType::Q8_0>();
     packed<NcKvType::Q4_0>();

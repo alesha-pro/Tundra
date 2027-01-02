@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "nc_kv_codec.cuh"
 #include "nc_eprof.hpp"
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
@@ -238,6 +239,7 @@ struct GdpState {
 };
 
 struct DsaCache {
+    nc_kv::State ext;
     NcKvType kv_type = NcKvType::BF16;
     void* k_cache = nullptr;
     void* v_cache = nullptr;
@@ -731,6 +733,7 @@ struct NcEngine::Impl {
         std::vector<uint8_t> ssm;
     };
     struct PrefixCheckpoint {
+        std::vector<nc_kv::Snapshot> exact;
         int pos = 0;
         int mtp_pos = 0;
         std::vector<int> tokens;
@@ -744,12 +747,6 @@ struct NcEngine::Impl {
     bool cvec_scale_is_uniform = true;
     float cvec_last_uniform = 0.0f;
     // ---- Elastic VRAM helpers (per-GPU VMM KV <-> MoE expert borrowing) ----
-    static int64_t kv_chunks_for_bytes(int tokens, size_t row_bytes, uint64_t gran) {
-        if (tokens <= 0 || gran == 0) return 0;
-        const uint64_t bytes = (uint64_t)tokens * (uint64_t)row_bytes;
-        return (int64_t)((bytes + gran - 1) / gran);
-    }
-
     static void sync_elastic_moe_slots(GpuCtx& g) {
         const uint64_t mapped_b = g.elastic_exp_vmm.mapped_bytes();
         for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
@@ -788,10 +785,10 @@ struct NcEngine::Impl {
     static bool map_dsa_to_tokens(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int tokens,
                                   NcStats* stats, size_t reserve_bytes, std::string& err) {
         const uint64_t gran = dc.k_vmm.granularity();
-        const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
-        const int64_t ck = kv_chunks_for_bytes(tokens, kv_row_b, gran);
-        const int64_t cv = kv_chunks_for_bytes(tokens, kv_row_b, gran);
-        const int64_t ci = kv_chunks_for_bytes(tokens, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16), gran);
+        const auto cfg_kv = dc.ext.cfg;
+        const auto ck = nc_kv_chunks(cfg_kv.bytes(tokens,cfg.head_dim,dc.kv_type,cfg_kv.k),gran);
+        const auto cv = nc_kv_chunks(cfg_kv.bytes(tokens,cfg.head_dim,dc.kv_type,cfg_kv.v),gran);
+        const auto ci = nc_kv_chunks(size_t(tokens)*cfg.dsa_head_dim*2,gran);
         auto take_fn = [&]() -> uint64_t {
             // During runtime elastic KV growth (stats != nullptr), preserve --vram-reserve-gb headroom
             // for cuBLAS / CUDA runtime by borrowing from elastic_exp_vmm BEFORE draining free VRAM to zero (#10711).
@@ -816,12 +813,16 @@ struct NcEngine::Impl {
         return true;
     }
 
-    bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
-        dc.kv_type = opts.kv_type;
-        const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
+    bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err,
+                         bool draft = false) {
+        dc.kv_type = draft ? nc_sidecar_type(opts.kv_type,opts.kv_ext) : opts.kv_type;
+        if (!draft && !nc_kv::allocate(dc.ext,g,opts.kv_ext,opts.max_ctx,opts.max_chunk,err)) return false;
+        const auto ext = dc.ext.cfg;
+        const size_t kb = std::max<size_t>(2,ext.bytes(opts.max_ctx,cfg.head_dim,dc.kv_type,ext.k));
+        const size_t vb = std::max<size_t>(2,ext.bytes(opts.max_ctx,cfg.head_dim,dc.kv_type,ext.v));
         if (!opts.elastic) {
-            if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
-            if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
+            if (!(dc.k_cache     = g.dev_alloc<uint8_t>(kb, err))) return false;
+            if (!(dc.v_cache     = g.dev_alloc<uint8_t>(vb, err))) return false;
             if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.dsa_head_dim, err))) return false;
             return true;
         }
@@ -829,8 +830,8 @@ struct NcEngine::Impl {
             err = "CUDA VMM (--elastic) is not supported on GPU " + std::to_string(g.dev_id);
             return false;
         }
-        if (!dc.k_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * kv_row_b) ||
-            !dc.v_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * kv_row_b) ||
+        if (!dc.k_vmm.reserve(g.dev_id, kb) ||
+            !dc.v_vmm.reserve(g.dev_id, vb) ||
             !dc.idx_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * cfg.dsa_head_dim * 2)) {
             err = "CUDA VMM reserve failed for DSA KV cache on GPU " + std::to_string(g.dev_id);
             return false;
@@ -893,17 +894,17 @@ struct NcEngine::Impl {
             std::vector<uint64_t> freed;
             for (DsaCache* dc : g.elastic_dsas) {
                 const uint64_t gran = dc->k_vmm.granularity();
-                const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc->kv_type);
-                auto shrink_one = [&](NcVmmRange& r, size_t row_bytes) {
-                    const int64_t keep = kv_chunks_for_bytes(init_tok, row_bytes, gran);
+                const auto ext = dc->ext.cfg;
+                auto shrink_one = [&](NcVmmRange& r, size_t bytes) {
+                    const int64_t keep = nc_kv_chunks(bytes, gran);
                     for (int64_t c = r.chunks() - 1; c >= keep; --c) {
                         uint64_t h = r.unmap(c);
                         if (h != 0) freed.push_back(h);
                     }
                 };
-                shrink_one(dc->k_vmm, kv_row_b);
-                shrink_one(dc->v_vmm, kv_row_b);
-                shrink_one(dc->idx_vmm, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16));
+                shrink_one(dc->k_vmm, ext.bytes(init_tok,cfg.head_dim,dc->kv_type,ext.k));
+                shrink_one(dc->v_vmm, ext.bytes(init_tok,cfg.head_dim,dc->kv_type,ext.v));
+                shrink_one(dc->idx_vmm, size_t(init_tok)*cfg.dsa_head_dim * sizeof(__nv_bfloat16));
             }
             g.kv_mapped_tokens = init_tok;
             if (!freed.empty() && g.elastic_exp_vmm.chunks() > 0) {
@@ -2088,7 +2089,9 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
 
-        nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
+        if (c.ext.ring) nc_kv::prepare(c.ext,p_k,p_v,pos_start,T);
+        if (!c.ext.cfg.is_kvarn_codec())
+            nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
         nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
 
@@ -2116,11 +2119,11 @@ struct NcEngine::Impl {
 
         const int mqa_max_kv = sparse_ptr ? cfg.dsa_topk : (pos_start + T);
         const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 512);
-        uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
+        uint8_t* wo_q8 = (T == 1 && (c.ext.ring || mqa_uses_merge) && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
         nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
                          g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
                          pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
-                         nc_tc_ok(g.sm_version));
+                         nc_tc_ok(g.sm_version), &c.ext);
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -3196,6 +3199,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
         if (!impl_->st.open(opts.model_dir, err)) return false;
     }
+    if (!opts.kv_ext.supports(opts.kv_type) ||
+        (opts.kv_ext.is_extended_kv() && (cfg_.num_blocks()!=40 || cfg_.num_dsa_layers!=8 ||
+         cfg_.n_heads!=16 || cfg_.n_kv_heads!=1 || cfg_.head_dim!=256 ||
+         cfg_.dsa_n_heads!=4 || cfg_.dsa_head_dim!=128 || cfg_.dsa_topk!=2048))) {
+        err = "Unsupported extended KV mode or Nano geometry";
+        return false;
+    }
     if (opts.kv_type != NcKvType::BF16 && (cfg_.head_dim % 32) != 0) {
         err = "Quantized KV cache requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
         return false;
@@ -3441,9 +3451,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         } else {
             for (const auto& kv : impl_->st.tensors) model_bytes += kv.second.nbytes;
         }
-        const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts.kv_type);
-        const size_t kv_est = (size_t)opts.max_ctx * (size_t)cfg_.num_dsa_layers *
-                              (2u * kv_row_b + (size_t)cfg_.dsa_head_dim * 2u);
+        const size_t kv_est = cfg_.num_dsa_layers * opts.kv_ext.layer(opts.max_ctx,4096,
+            cfg_.head_dim,cfg_.dsa_head_dim,opts.kv_type,NcKvType::BF16);
         const size_t need_b = model_bytes + kv_est;
         const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
         const bool allow_1024 = (opts.peer_device >= 0 || n_gpus > 1 || sum_free_b >= (20ULL << 30));
@@ -3665,7 +3674,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             } else {
                 if (!impl_->gguf_load_dsa(g, bpref, cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
-                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
+                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts_, err)) return false;
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -3728,7 +3737,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             } else {
                 if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
                 auto& dc = impl_->dsa_caches[(size_t)spec.dsa_idx];
-                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts, err)) return false;
+                if (!impl_->alloc_dsa_cache(g, dc, cfg_, opts_, err)) return false;
             }
 
             if (spec.ffn == FfnKind::DENSE) {
@@ -3761,15 +3770,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (impl_->is_gguf) {
             if (!impl_->gguf_upload_f32(gl, "hc_head_read.weight", (size_t)R, gl.d_readout_logit, err)) return false;
             if (!impl_->gguf_upload_bf16(gl, "output_norm.weight", (size_t)H, gl.d_final_norm_w, err)) return false;
-            if (!impl_->gguf_upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, false)) return false;
+            if (!impl_->gguf_upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, opts.teacher_forcing)) return false;
         } else {
             if (!impl_->upload_f32(gl, "wide_residual_readout.read_logit", 3, gl.d_readout_logit, err)) return false;
             if (!impl_->upload_bf16(gl, "norm.weight", H, gl.d_final_norm_w, err)) return false;
-            if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, false)) return false;
+            if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size, H, gl.output_w, err, opts.teacher_forcing)) return false;
         }
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
-        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * cfg_.vocab_size, err))) return false;
+        const int logit_rows = opts.teacher_forcing ? std::max(6, std::min(Tmax, 512)) : 6;
+        if (!(gl.d_logits = gl.dev_alloc<float>((size_t)logit_rows * cfg_.vocab_size, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
@@ -3804,7 +3814,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 if (!impl_->upload_bf16(gl, "mtp_layers.0.ffn_norm.weight", H, m.ffn_norm, err)) return false;
                 if (!impl_->load_moe_dense_only(gl, "mtp_layers.0", cfg_, false, m.moe, err)) return false;
             }
-            if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts, err)) return false;
+            if (!impl_->alloc_dsa_cache(gl, m.cache, cfg_, opts_, err, true)) return false;
             if (!(gl.d_mtp_concat     = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * 2 * H, err))) return false;
             if (!(gl.d_mtp_x          = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
             if (!(gl.d_mtp_res        = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
@@ -4062,9 +4072,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.eprof_loaded = read_eprof_file(prior, cfg_.num_moe_layers, cfg_.num_experts, impl_->eprof_counts);
     impl_->eprof_path = opts.expert_profile.empty() || opts.expert_profile == "auto" ? prior : std::string{};
 
-    const size_t layer_kv = nc_dsa_bytes(opts.max_ctx, cfg_.head_dim, cfg_.dsa_head_dim, opts.kv_type, NcKvType::BF16);
     const auto mapped_kv = [&](const DsaCache& dc) -> size_t {
-        return opts.elastic ? dc.k_vmm.mapped_bytes() + dc.v_vmm.mapped_bytes() + dc.idx_vmm.mapped_bytes() : layer_kv;
+        const auto ext = dc.ext.cfg;
+        return opts.elastic ? dc.k_vmm.mapped_bytes() + dc.v_vmm.mapped_bytes() +
+            dc.idx_vmm.mapped_bytes() + ext.extra(opts.max_ctx,Tmax) :
+            ext.layer(opts.max_ctx,Tmax,cfg_.head_dim,cfg_.dsa_head_dim,dc.kv_type,NcKvType::BF16);
     };
     size_t kv_bytes = 0;
     const size_t draft_kv_bytes = impl_->mtp.loaded ? mapped_kv(impl_->mtp.cache) : 0;
@@ -4249,7 +4261,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      (int)placement_.eprof_loaded, nc_kv_type_name(opts.kv_type), opts_.max_chunk);
         std::fprintf(stderr, "[nc] KV=%s index=bf16 kv_bytes=%zu draft_kv_bytes=%zu mapped=%.3f MiB capacity=%.3f MiB\n",
                      nc_kv_type_name(opts.kv_type), kv_bytes, draft_kv_bytes,
-                     (kv_bytes + draft_kv_bytes) / 1048576., layer_kv * (cfg_.num_dsa_layers + int(impl_->mtp.loaded)) / 1048576.);
+                     (kv_bytes + draft_kv_bytes) / 1048576., (opts.kv_ext.layer(opts.max_ctx,Tmax,cfg_.head_dim,cfg_.dsa_head_dim,
+                         opts.kv_type,NcKvType::BF16)*cfg_.num_dsa_layers + int(impl_->mtp.loaded)*
+                         nc_dsa_bytes(opts.max_ctx,cfg_.head_dim,cfg_.dsa_head_dim,nc_sidecar_type(opts.kv_type,opts.kv_ext),NcKvType::BF16)) / 1048576.);
         for (int gi = 0; gi < n_gpus; ++gi) {
             const auto& g = impl_->gpus[(size_t)gi];
             const char* pf_tag = nc_use_fp32_prefill(g.dev_id) ? "FP32-SIMT"
@@ -4278,6 +4292,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 }
 
 void NcEngine::reset_state() {
+    for (auto& dc : impl_->dsa_caches) dc.ext.rewind(0);
     cur_pos_ = 0;
     active_tokens_.clear();
     if (impl_->suffix_drafter) {
@@ -4332,6 +4347,14 @@ bool NcEngine::save_prefix_checkpoint() {
     const size_t k_bytes = (size_t)cfg_.gdp_k_dim() * 3 * 2;
     const size_t v_bytes = (size_t)cfg_.gdp_v_dim() * 3 * 2;
     const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
+    if (opts_.kv_ext.is_extended_kv()) {
+        cp.exact.resize(impl_->dsa_caches.size());
+        for (size_t i=0;i<cp.exact.size();++i) {
+            auto& a=impl_->dsa_caches[i].ext;
+            NC_CUDA_CHECK(cudaSetDevice(a.device));
+            NC_CUDA_CHECK(cp.exact[i].transfer(a,cp.pos,true));
+        }
+    }
     cp.gdp.resize((size_t)cfg_.num_gdp_layers);
 
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
@@ -4403,7 +4426,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     // Search saved checkpoints for longest matching prefix <= max_match whose physical DSA & MTP KV is intact
     const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
         token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
-    const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
+    Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
 
     if (!best) {
         reset_state();
@@ -4422,6 +4445,11 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         return false;
     };
 
+    for (size_t i=0;i<best->exact.size();++i) {
+        auto& a=impl_->dsa_caches[i].ext;
+        if (!cuda_chk(cudaSetDevice(a.device)) ||
+            !cuda_chk(best->exact[i].transfer(a,best->pos,false))) return -1;
+    }
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
         if (bw.spec.mixer != MixerKind::GDP) continue;
@@ -4456,6 +4484,46 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
     return best->pos;
+}
+
+bool NcEngine::stream_teacher_logits(const std::vector<int>& follow, std::vector<float>& row,
+                                     std::ostream& output, std::string& err) {
+    if (!opts_.teacher_forcing || follow.empty() || row.size() != size_t(cfg_.vocab_size)) {
+        err = "teacher forcing requires prompt logits and continuation IDs";
+        return false;
+    }
+    const size_t bytes = row.size() * sizeof(float);
+    auto write_row = [&](size_t pos) {
+        for (float value : row) {
+            if (!std::isfinite(value)) {
+                err = "non-finite logit at row " + std::to_string(pos);
+                return false;
+            }
+        }
+        if (!output.write(reinterpret_cast<const char*>(row.data()), bytes)) {
+            err = "logit write failed at row " + std::to_string(pos);
+            return false;
+        }
+        return true;
+    };
+    if (!write_row(0)) return false;
+    auto& gl = impl_->gpus.back();
+    // The last target needs a prediction only. Each forward leaves one chunk
+    // of normalized hidden states on the final GPU, in token order.
+    for (size_t i = 0; i < follow.size() - 1;) {
+        const int count = int(std::min<size_t>(std::min(opts_.max_chunk, 512), follow.size() - 1 - i));
+        if (!forward_tokens(follow.data() + i, count, false, nullptr, nullptr, err)) return false;
+        NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, count,
+                      gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+        for (int j = 0; j < count; ++j) {
+            NC_CUDA_CHECK(cudaMemcpyAsync(row.data(), gl.d_logits + size_t(j) * row.size(),
+                                          bytes, cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            if (!write_row(++i)) return false;
+        }
+    }
+    return true;
 }
 
 bool NcEngine::forward_tokens(const int* token_ids, int T,
@@ -4749,6 +4817,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         }
 
         const bool had_prev = (cur_pos_ > 0);
+        if (opts_.kv_ext.is_extended_kv() && !impl_->record_gdp_hist)
+            NC_CUDA_CHECK(nc_kv::commit(impl_->dsa_caches,cur_pos_+chunk));
         cur_pos_ += chunk;
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
@@ -5166,6 +5236,9 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
         }
     }
+    // No speculative row reaches the tile pool until acceptance is known.
+    if (opts_.kv_ext.is_extended_kv())
+        NC_CUDA_CHECK(nc_kv::commit(impl_->dsa_caches,cur_pos_));
     return true;
 }
 
