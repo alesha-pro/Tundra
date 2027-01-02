@@ -721,6 +721,45 @@ __global__ void __launch_bounds__(256) kv_append_q8_validate_kernel(
         if (s_phase1_err != kBatchErrOk) return;
     }
 
+    // A mixed device batch normally uses four disjoint planes from one arena.
+    // Once the entire planes are proved disjoint, a physical cell is a unique
+    // writer key for all heads and all planes. Keep the general range checks
+    // for mirrors, skipped cells, heterogeneous bases and overlapping planes.
+    if (num_descs > 0) {
+        const auto& first = d_descs[0];
+        bool uniform = true;
+        for (int i = tid; i < num_descs; i += 256) {
+            const auto& d = d_descs[i];
+            uniform = uniform && s_q[0][i] && !s_q[2][i] && d.num_phys_pages == first.num_phys_pages &&
+                      d.k_q == first.k_q && d.v_q == first.v_q &&
+                      d.k_scale == first.k_scale && d.v_scale == first.v_scale;
+        }
+        if (__syncthreads_and(uniform)) {
+            // Phase 1 bounded both products for every active device page.
+            const uint64_t rows = uint64_t(first.num_phys_pages) * H * uint64_t(page_size);
+            const uint64_t q_bytes = rows * lq, s_bytes = rows * ls;
+            const uint64_t k = reinterpret_cast<uintptr_t>(first.k_q);
+            const uint64_t v = reinterpret_cast<uintptr_t>(first.v_q);
+            const uint64_t ks = reinterpret_cast<uintptr_t>(first.k_scale);
+            const uint64_t vs = reinterpret_cast<uintptr_t>(first.v_scale);
+            const auto separate = [](uint64_t a, uint64_t na, uint64_t b, uint64_t nb) {
+                return a < b ? b - a >= na : a - b >= nb;
+            };
+            if (separate(k, q_bytes, v, q_bytes) && separate(ks, s_bytes, vs, s_bytes) &&
+                separate(k, q_bytes, ks, s_bytes) && separate(k, q_bytes, vs, s_bytes) &&
+                separate(v, q_bytes, ks, s_bytes) && separate(v, q_bytes, vs, s_bytes)) {
+                bool duplicate = false;
+                for (int i = tid; i < num_descs; i += 256) {
+                    const uint64_t key = s_q[0][i];
+                    for (int j = 0; j < i; ++j) duplicate |= key == s_q[0][j];
+                }
+                if (__syncthreads_or(duplicate) && tid == 0)
+                    batch_publish_err(dev_err, host_err, kBatchErrInvalidArg);
+                return;
+            }
+        }
+    }
+
     // Phase 2a: intra-descriptor cross-role exclusivity across all heads.
     for (int i = tid; i < num_descs; i += 256) {
         if (s_cur_row[i] < 0) continue;
