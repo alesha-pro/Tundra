@@ -86,6 +86,16 @@ inline constexpr Books defaults = {
 // The native runner uses one model per process. Do not replace a book
 // under an already captured graph or a CPU worker.
 inline const Books &books(const Books *requested = nullptr) {
+  if (requested) {
+    for (int8_t v : requested->three) {
+      if (v < -127)
+        throw std::runtime_error("FROST: invalid level in codebook3");
+    }
+    for (int8_t v : requested->four) {
+      if (v < 0)
+        throw std::runtime_error("FROST: invalid level in codebook4");
+    }
+  }
   static const Books active = requested ? *requested : defaults;
   if (requested &&
       (active.three != requested->three || active.four != requested->four))

@@ -114,7 +114,7 @@ struct FrostWorklistCaps {
 
 STRATA_RPW_HD inline constexpr FrostWorklistCaps frost_worklist_caps_from_entries(int32_t cap_entries) noexcept {
     const int32_t e = cap_entries > 0 ? cap_entries : 0;
-    const int32_t tok = (e + kRoutePlanWideTopK - 1) / kRoutePlanWideTopK;
+    const int32_t tok = e == 0 ? 0 : ((e - 1) / kRoutePlanWideTopK + 1);
     const int32_t s1 = e < kRoutePlanWideExperts ? e : kRoutePlanWideExperts;
     // Allow both cardinality-binned (<= 256 J1 tiles) and FlatJ1Only ablation
     // (<= e/8 + min(256, e) tiles) inside the exact same upper-bound layout.
@@ -127,8 +127,10 @@ STRATA_RPW_HD inline constexpr FrostWorklistCaps frost_worklist_caps_from_entrie
 }
 
 STRATA_RPW_HD inline constexpr FrostWorklistCaps frost_worklist_caps(int32_t cap_tok) noexcept {
-    const int32_t t = cap_tok > 0 ? cap_tok : 0;
-    return frost_worklist_caps_from_entries(t * kRoutePlanWideTopK);
+    if (cap_tok <= 0) return FrostWorklistCaps{0, 0, 0, 0, 0, 0};
+    const int64_t entries = static_cast<int64_t>(cap_tok) * static_cast<int64_t>(kRoutePlanWideTopK);
+    if (entries > static_cast<int64_t>(INT32_MAX)) return FrostWorklistCaps{0, 0, 0, 0, 0, 0};
+    return frost_worklist_caps_from_entries(static_cast<int32_t>(entries));
 }
 
 STRATA_RPW_HD inline constexpr size_t frost_align16(size_t n) noexcept {
@@ -161,7 +163,9 @@ STRATA_RPW_HD inline constexpr size_t frost_worklist_bytes_for_entries(int32_t c
 
 STRATA_RPW_HD inline constexpr size_t frost_worklist_bytes(int32_t cap_tok) noexcept {
     if (cap_tok <= 0) return 0u;
-    return frost_worklist_bytes_for_entries(cap_tok * kRoutePlanWideTopK);
+    const int64_t entries = static_cast<int64_t>(cap_tok) * static_cast<int64_t>(kRoutePlanWideTopK);
+    if (entries > static_cast<int64_t>(INT32_MAX)) return 0u;
+    return frost_worklist_bytes_for_entries(static_cast<int32_t>(entries));
 }
 
 STRATA_RPW_HD inline FrostWorklistView frost_worklist_view_for_entries(void* base, int32_t cap_entries) noexcept {
@@ -192,7 +196,11 @@ STRATA_RPW_HD inline FrostWorklistView frost_worklist_view(void* base, int32_t c
     if (base == nullptr || cap_tok <= 0) {
         return frost_worklist_view_for_entries(nullptr, 0);
     }
-    return frost_worklist_view_for_entries(base, cap_tok * kRoutePlanWideTopK);
+    const int64_t entries = static_cast<int64_t>(cap_tok) * static_cast<int64_t>(kRoutePlanWideTopK);
+    if (entries > static_cast<int64_t>(INT32_MAX)) {
+        return frost_worklist_view_for_entries(nullptr, 0);
+    }
+    return frost_worklist_view_for_entries(base, static_cast<int32_t>(entries));
 }
 
 #undef STRATA_RPW_HD
