@@ -123,6 +123,10 @@
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#ifdef STRATA_RTX30_CUDA
+#include "strata/core/batch_pool.hpp"
+#include "strata/kernels/batch_indirect.hpp"
+#endif
 #include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -12233,6 +12237,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
     // A mixed call has exactly one batch. Keep its async destination alive
     // through the final stream fence without synchronizing between layers.
     uint32_t host_error = 0;
+    const uint32_t* mapped_error = nullptr;
 #endif
     for (const SuffixSuperBatch& sb : batches) {
         if (!mixed && should_stop && should_stop()) { err = "cancelled"; return false; }
@@ -12392,6 +12397,67 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
         }
 
 #ifdef STRATA_RTX30_CUDA
+        core::BatchPool* pool = nullptr;
+        int writers = 0;
+        if (step_error && !frost->exact && sb.slices.size() > 1 && sb.slices.size() <= 33 &&
+            sb.slices.size() - 1 <= size_t(m.sel_batch) && T_tot <= 512) {
+            const int count = int(sb.slices.size()) - 1;
+            int slots[32];
+            int64_t positions[32];
+            for (int i = 0; i < count; ++i) {
+                const auto& sl = sb.slices[i];
+                const auto* binding = ss_of(sl.seg_idx)->shared_kv.get();
+                if (!binding || !binding->batch || (i && pool != binding->batch) ||
+                    sl.off != i || sl.n != 1) {
+                    pool = nullptr;
+                    break;
+                }
+                pool = binding->batch;
+                slots[i] = binding->batch_slot;
+                positions[i] = sl.pos0;
+            }
+            // The prompt belongs to the main session. Its storage is shared
+            // with the writers, but it has no recurrent slot in this pool.
+            const auto* reader = ss_of(sb.slices.back().seg_idx);
+            if (pool && (sb.slices.back().off != count || !reader->shared_kv ||
+                         reader->shared_kv->arena != ss_of(sb.slices.front().seg_idx)->shared_kv->arena ||
+                         !reader->qsa_states[0].idx_pooled_shared || reader->qsa_states[0].kv_mode ||
+                         reader->qsa_states[0].host.present())) pool = nullptr;
+            if (pool) {
+                writers = count;
+                if (!pool->begin(slots, positions, writers, sk::batch_bucket_for_rows(writers), s, true, err) ||
+                    !pool->upload(cs, err)) return false;
+                // Eager attention only touches the dense prefix of writer rows.
+                // The reader owns the remaining rows in the shared projection.
+                step_error = pool->error;
+                std::vector<sk::KvAppendDesc> descriptors(T_tot * pool->layers.size());
+                for (size_t j = 0; j < pool->layers.size(); ++j) {
+                    const auto& kv = pool->layers[j];
+                    for (const auto& sl : sb.slices) {
+                        const auto& q = ss_of(sl.seg_idx)->qsa_states[j];
+                        for (int64_t x = 0; x < sl.n; ++x) {
+                            auto& d = descriptors[j * T_tot + sl.off + x];
+                            d.k_q = q.k_q;
+                            d.v_q = q.v_q;
+                            d.k_scale = q.k_scale;
+                            d.v_scale = q.v_scale;
+                            d.page_table = q.page_table;
+                            d.pos = int(sl.pos0 + x);
+                            d.cur_row = int(sl.off + x);
+                            d.page_table_len = kv.page_table_stride;
+                            d.num_phys_pages = kv.num_phys_pages;
+                            d.flags = sk::kKvAppendFlagValid | sk::kKvAppendFlagRequireDevice;
+                        }
+                    }
+                }
+                const size_t bytes = descriptors.size() * sizeof(sk::KvAppendDesc);
+                if (bytes > pool->frost.scratch_bytes(32 * 8) ||
+                    cudaMemcpyAsync(pool->scratch, descriptors.data(), bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                    err = "mixed batch: KV descriptor upload failed";
+                    return false;
+                }
+            }
+        }
         // The ID upload has already been consumed. Use its first word as
         // the common one-row commit count on this same stream.
         const int32_t single = 1;
@@ -12490,7 +12556,12 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                     strata::kernels::GdnGroups decode_groups{};
 #endif
                     auto prompt_begin = begin;
-                    for (auto it = begin; it != end; ++it) {
+#ifdef STRATA_RTX30_CUDA
+                    prompt_begin += writers;
+                    for (auto it = begin; it != prompt_begin; ++it)
+                        ss_of(it->seg_idx)->flush_gdn_deferred_layer(gdn_index, cs);
+#endif
+                    for (auto it = prompt_begin; it != end; ++it) {
                         auto& session = *ss_of(it->seg_idx);
                         session.flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = session.gdn_state + (gdn_index - session.gdn_ord0) * gdn_floats;
@@ -12519,6 +12590,19 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                             gdn_conv(conv, m.qkv + off * C, (const float*) wc->data, m.hbuf + off * C, it->n, EPS, cs);
                     }
 #ifdef STRATA_RTX30_CUDA
+                    if (pool) {
+                        auto* runs = pool->device->step.runs;
+                        auto* epochs = pool->device->epochs;
+                        if (!sk::gdn_conv_l2_wide(pool->gdn, gdn_index, runs, writers, writers, m.qkv,
+                                (const float*)wc->data, m.hbuf, 2 * g.ssm_k_heads, EPS, cs, step_error,
+                                epochs, pool->mapped_error) ||
+                            !sk::gdn_step_norm_wide(pool->gdn, gdn_index, runs, writers, writers, m.hbuf, m.gate,
+                                m.beta, m.z, (const float*)wnm->data, EPS, m.y, cs, step_error, epochs, pool->mapped_error)) {
+                            err = "mixed batch: writer recurrence failed";
+                            return false;
+                        }
+                        to_f16(m.y, m.y_h, writers * ZV, cs);
+                    } else
                     if (decode_groups.n) {
                         strata::kernels::gdn_conv_l2_groups(conv_groups, m.qkv, (const float*)wc->data, m.hbuf,
                                                             (int)C, (int)(2 * g.ssm_k_heads), EPS, true, cs);
@@ -12586,6 +12670,16 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                         }
                         const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                         const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
+#ifdef STRATA_RTX30_CUDA
+                        if (pool) {
+                            if (it + 1 == end && !sk::kv_append_q8_wide(
+                                    static_cast<sk::KvAppendDesc*>(pool->scratch) + qsa_index * T_tot,
+                                    T_tot, m.Kc, m.Vc, kKvW, T_tot, s, cs, step_error, pool->mapped_error)) {
+                                err = "mixed batch: KV append failed";
+                                return false;
+                            }
+                        } else
+#endif
                         if (st.kv_hybrid) {
                             strata::kernels::fwht256_inplace_cuda(Vc, sl.n * 2, cs);
                             const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
@@ -12628,6 +12722,19 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                             rope(q_idx, sl.n, kIdxQHeads, kIdxK, kIdxQW, sl.pos0, strata::kernels::rope_scaling(), cs);
                         }
                         if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(q, sl.n * kNHead, cs);
+#ifdef STRATA_RTX30_CUDA
+                        if (pool && it != end - 1) continue;
+                        if (pool) {
+                            const auto* desc = &pool->device->step;
+                            sk::qsa_indexer_indirect(desc, writers, qsa_index, m.idx_raw, m.steps_dev + sk::kStepPos,
+                                sk::kStepCount, (const float*)wikn->data, EPS, st.idx_pooled, nullptr,
+                                st.max_cells, s, sk::rope_scaling(), false, cs);
+                            sk::qsa_scores_indirect(desc, writers, qsa_index, st.idx_pooled, m.q_idx, m.steps_dev,
+                                                    m.max_blocks, s, m.sel_scores, cs);
+                            sk::qsa_block_topk(m.selector_op, m.sel_scores, m.steps_dev, writers,
+                                               m.max_blocks, m.cap, s, m.sel_ids, cs);
+                        }
+#endif
                         const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
                             st.idx_pooled_shared ? st.page_table : nullptr,
                             st.idx_pooled_shared && st.shared_kv && st.shared_kv->arena ? st.shared_kv->arena->total_pages : 0};
@@ -12669,7 +12776,21 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
                             strata::kernels::qsa_block_topk(m.selector_op, m.sel_scores, steps0, nb, m.max_blocks, m.cap, s, sel_ids + t0 * m.cap, cs, active);
                         }
                     }
-                    for (auto it = begin; it != end; ++it) {
+                    auto reader = begin;
+#ifdef STRATA_RTX30_CUDA
+                    if (pool) {
+                        const int bucket = pool->current->step.t_bucket;
+                        if (!sk::qsa_decode_attn_wide(m.q, pool->layers[qsa_index], &pool->device->step,
+                                bucket, m.sel_ids, m.cap, m.steps_dev, m.cap, s, m.attn_scratch, m.attn,
+                                cs, 0, sk::QsaAttnWideMode::kQsaSparse)) {
+                            err = "mixed batch: writer attention failed";
+                            return false;
+                        }
+                        gate_attn(m.attn, m.Qf, m.attn_h, writers, cs, ld_a);
+                        reader += writers;
+                    }
+#endif
+                    for (auto it = reader; it != end; ++it) {
                         const auto& sl = *it;
                         const auto off = sl.off - group.off;
                         const auto& st = ss_of(sl.seg_idx)->qsa_states[qsa_index];
@@ -12880,6 +13001,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
         }
 
 #ifdef STRATA_RTX30_CUDA
+        if (pool) mapped_error = pool->host_error;
         if (step_error) {
             if (cudaMemcpyAsync(&host_error, step_error, sizeof(host_error), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
                 err = "mixed FROST status transfer failed";
@@ -12919,6 +13041,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err, c
         return false;
     }
 #ifdef STRATA_RTX30_CUDA
+    if (!host_error && mapped_error) host_error = *mapped_error;
     if (host_error != 0) {
         err = "mixed FROST plan error " + std::to_string(host_error);
         return false;
