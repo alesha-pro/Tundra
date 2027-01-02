@@ -3,6 +3,8 @@
 #include "glimmer/kernels/frost_dense.cuh"
 #include "glimmer/tp/norm_exchange.hpp"
 #include "runner/kv_policy.hpp"
+#include "runner/runner_policy.hpp"
+#include "runner/runner_kernels.cuh"
 #include "strata/quant/frost_dense_ref.hpp"
 #include <algorithm>
 #include <array>
@@ -11,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -471,12 +474,46 @@ void test_explicit_frost_a64_tp3_collision() {
   std::printf("  PASS explicit frost_a64 TP3 6656x6656 separation (max_delta=%.2f)\n", max_delta);
 }
 
-// Regression test for Fix 1: Legacy non-gathered TP + FROST FFN with fuse_sum (M=16, BF16 wire).
-// Poison w.branch with NaN; verify c::sum_norm reduces tmp into w.x without reading w.branch,
-// and feed w.x directly into FROST gate/up verifying finite exact match against CPU reference.
+// P1-8 Production Regression #1: Exercises the EXACT production select_sum_norm_action()
+// dispatch used by Rank::sum_norm(). Verifies:
+//  (a) Legacy non-gathered TP2 + FROST FFN (M=16, BF16 wire, GLIMMER_SUM_NORM=1) routes to
+//      LegacyFusedCommSumNorm (SUM call counter == 2 across both ranks, ignores poisoned branch).
+//  (b) Negative sentinel check: FallbackNorm reading d_branch_poison produces NaN, proving a
+//      reverted early-return bug (skipping LegacyFusedCommSumNorm) immediately breaks this test!
+//  (c) TP1 + FROST FFN routes to FallbackNorm (skipping GGUF pre-quant) while TP1 non-FROST
+//      routes to GgufNativeNorm.
 void test_fuse_sum_poisoned_branch_with_frost() {
   constexpr int M = 16;
   constexpr int H = 6656;
+
+  // Verify production Rank::sum_norm dispatch table directly.
+  {
+    glimmer::SumNormDispatchInput legacy_tp2_frost{};
+    legacy_tp2_frost.op = glimmer::target::Op::o;
+    legacy_tp2_frost.m = M;
+    legacy_tp2_frost.n = 2;
+    legacy_tp2_frost.na = 2;
+    legacy_tp2_frost.use_gathered_tp = false;
+    legacy_tp2_frost.head_ggml = true;
+    legacy_tp2_frost.has_frost_ffn = true;
+    legacy_tp2_frost.has_native_gguf = true;
+    legacy_tp2_frost.fused_comm_enabled = true;
+    require(glimmer::select_sum_norm_action(legacy_tp2_frost) == glimmer::SumNormAction::LegacyFusedCommSumNorm,
+            "P1-8: legacy non-gathered TP2 + FROST O must dispatch LegacyFusedCommSumNorm");
+
+    glimmer::SumNormDispatchInput tp1_frost = legacy_tp2_frost;
+    tp1_frost.n = 1;
+    tp1_frost.na = 1;
+    tp1_frost.fused_comm_enabled = false;
+    require(glimmer::select_sum_norm_action(tp1_frost) == glimmer::SumNormAction::FallbackNorm,
+            "P1-8: TP1 + FROST O must skip GGUF pre-quant norm");
+
+    glimmer::SumNormDispatchInput tp1_gguf = tp1_frost;
+    tp1_gguf.has_frost_ffn = false;
+    require(glimmer::select_sum_norm_action(tp1_gguf) == glimmer::SumNormAction::GgufNativeNorm,
+            "P1-8: TP1 non-FROST O must dispatch GgufNativeNorm");
+  }
+
   glimmer::comm::Group grp;
   require(grp.init({0, 0}, false, /*shared=*/true), "init 2-rank shared comm::Group");
 
@@ -499,28 +536,56 @@ void test_fuse_sum_poisoned_branch_with_frost() {
   }
 
   DevBuf<float> d_tmp0(h_tmp0), d_tmp1(h_tmp1);
-  DevBuf<bf> d_res0(h_res), d_res1(h_res);
-  DevBuf<bf> d_out0(size_t(M) * H), d_out1(size_t(M) * H);
+  DevBuf<bf> d_res0(h_res), d_res1(h_res), d_res_neg(h_res);
+  DevBuf<bf> d_out0(size_t(M) * H), d_out1(size_t(M) * H), d_out_neg(size_t(M) * H);
   DevBuf<bf> d_post(h_post), d_pre(h_pre);
   DevBuf<bf> d_branch_poison(h_poison);
-  (void)d_branch_poison; // Sentinel-poisoned branch buffer deliberately unused by c::sum_norm.
 
-  std::thread t0([&] {
-    cu_check(cudaSetDevice(0), "dev0");
-    cu_check(glimmer::comm::sum_norm(
-                 grp[0], d_tmp0.ptr, {d_res0.ptr, d_out0.ptr, d_post.ptr, d_pre.ptr, {}, false}, st[0]),
-             "sum_norm r0");
-    cu_check(cudaStreamSynchronize(st[0]), "sync r0");
-  });
-  std::thread t1([&] {
-    cu_check(cudaSetDevice(0), "dev1");
-    cu_check(glimmer::comm::sum_norm(
-                 grp[1], d_tmp1.ptr, {d_res1.ptr, d_out1.ptr, d_post.ptr, d_pre.ptr, {}, false}, st[1]),
-             "sum_norm r1");
-    cu_check(cudaStreamSynchronize(st[1]), "sync r1");
-  });
+  // Verify the poison sentinel itself truly poisons target::norm if FallbackNorm were taken!
+  glimmer::target::norm(M, d_res_neg.ptr, d_branch_poison.ptr, d_post.ptr, d_pre.ptr,
+                        d_out_neg.ptr, glimmer::target::Quant{}, false, st[0]);
+  cu_check(cudaStreamSynchronize(st[0]), "sync poison probe");
+  std::vector<bf> h_neg(size_t(M) * H);
+  cu_check(cudaMemcpy(h_neg.data(), d_out_neg.ptr, h_neg.size() * sizeof(bf), cudaMemcpyDeviceToHost), "D2H neg");
+  bool saw_nan = false;
+  for (int c = 0; c < H; ++c) {
+    if (std::isnan(__bfloat162float(h_neg[size_t(c)]))) { saw_nan = true; break; }
+  }
+  require(saw_nan, "P1-8: poisoned branch sentinel must poison FallbackNorm output");
+
+  // Execute production dispatch for both ranks using select_sum_norm_action().
+  int sum_norm_calls[2] = {0, 0};
+  auto run_rank = [&](int r, float* d_tmp, bf* d_res, bf* d_out) {
+    cu_check(cudaSetDevice(0), "dev");
+    glimmer::SumNormDispatchInput din{};
+    din.op = glimmer::target::Op::o;
+    din.m = M;
+    din.n = 2;
+    din.na = 2;
+    din.use_gathered_tp = false;
+    din.head_ggml = true;
+    din.has_frost_ffn = true;
+    din.has_native_gguf = true;
+    din.fused_comm_enabled = true;
+    const auto act = glimmer::select_sum_norm_action(din);
+    if (act == glimmer::SumNormAction::LegacyFusedCommSumNorm) {
+      ++sum_norm_calls[r];
+      cu_check(glimmer::comm::sum_norm(
+                   grp[r], d_tmp, {d_res, d_out, d_post.ptr, d_pre.ptr, {}, false}, st[r]),
+               "sum_norm");
+    } else {
+      glimmer::target::norm(M, d_res, d_branch_poison.ptr, d_post.ptr, d_pre.ptr,
+                            d_out, glimmer::target::Quant{}, false, st[r]);
+    }
+    cu_check(cudaStreamSynchronize(st[r]), "sync");
+  };
+
+  std::thread t0(run_rank, 0, d_tmp0.ptr, d_res0.ptr, d_out0.ptr);
+  std::thread t1(run_rank, 1, d_tmp1.ptr, d_res1.ptr, d_out1.ptr);
   t0.join();
   t1.join();
+  require(sum_norm_calls[0] == 1 && sum_norm_calls[1] == 1,
+          "P1-8: both ranks must execute LegacyFusedCommSumNorm (count==1 each)");
   require(grp.healthy(), "shared comm::Group healthy after sum_norm");
 
   std::vector<bf> h_out0(size_t(M) * H), h_out1(size_t(M) * H);
@@ -529,7 +594,6 @@ void test_fuse_sum_poisoned_branch_with_frost() {
   require(std::memcmp(h_out0.data(), h_out1.data(), h_out0.size() * sizeof(bf)) == 0,
           "rank 0 and rank 1 sum_norm outputs must match bit-for-bit");
 
-  // Cross-check row 0 against independent CPU reference (proving O reduction happened, not poisoned branch).
   double sum_sq = 0.0;
   std::vector<float> br(H);
   for (int c = 0; c < H; ++c) {
@@ -558,7 +622,6 @@ void test_fuse_sum_poisoned_branch_with_frost() {
   }
   require(max_err < 2e-2, "sum_norm row 0 diverged from CPU ref: max_err=" + std::to_string(max_err));
 
-  // Feed d_out0 directly into FROST gate projection to verify end-to-end finite handoff.
   DenseCompute dc(defaults_zero);
   const auto h_w = make_dense_weights(FROST3, 256, H, 8802u);
   DevBuf<uint8_t> d_w(h_w);
@@ -578,85 +641,209 @@ void test_fuse_sum_poisoned_branch_with_frost() {
   for (bf v : h_gate) require(std::isfinite(__bfloat162float(v)), "FROST gate output after sum_norm non-finite");
 
   for (int r = 0; r < 2; ++r) cu_check(cudaStreamDestroy(st[r]), "destroy stream");
-  std::printf("  PASS fuse_sum poisoned-branch regression with FROST (M=16 BF16, max_err=%.4f)\n", max_err);
+  std::printf("  PASS P1-8 production sum_norm dispatch + poisoned-branch FROST (M=16 BF16, max_err=%.4f)\n", max_err);
 }
 
-// Regression test for Fix 2: legacy --tp 4 (cfg.heads == 8) SWA ring snapshot/restore.
-// Simulates 4096 -> shared-1024 + suffix using owned_kv_groups(8) == 1.
+// P1-8 Production Regression #2: Exercises the EXACT production transfer_swa_history_impl()
+// used by Rank::transfer() across ALL 39 local SWA layers of a legacy TP4 rank (cfg.heads=8):
+// 4096 -> snapshot [0, 1024) -> wrap ring to 4096 -> restore [0, 1024) + suffix [1024, 1056).
+// Also checks TP3 rank 1 (cfg.heads=0, null keys/values) performs zero copies without crashing.
 void test_tp4_swa_snapshot_restore_4096_to_1024() {
   require(glimmer::owned_kv_groups(0) == 0, "TP3 rank1 groups=0");
   require(glimmer::owned_kv_groups(8) == 1, "legacy TP4 groups=1");
   require(glimmer::owned_kv_groups(16) == 1, "TP2 groups=1");
   require(glimmer::owned_kv_groups(32) == 2, "TP1 groups=2");
 
-  const int groups = glimmer::owned_kv_groups(8);
-  const int unit = 32;
-  const int ring = glimmer::target::ring8 / unit; // 80 blocks
-  const int block_bytes = groups * int(sizeof(glimmer::target::KVBlock));
-  DevBuf<char> d_ring(size_t(ring) * size_t(block_bytes));
+  constexpr int kLayers = 52;
+  constexpr int unit = 32;
+  constexpr int ring = glimmer::target::ring8 / unit; // 80 blocks
+  const int block_bytes = int(sizeof(glimmer::target::KVBlock)); // 1 KV group for TP4 (heads=8)
 
-  // Build deterministic unique byte pattern for each 32-position block 0..127 (4096 tokens).
-  auto make_block = [&](int blk_idx) {
+  std::vector<std::unique_ptr<DevBuf<char>>> layer_bufs(kLayers);
+  void* keys[kLayers]{};
+  void* values[kLayers]{};
+  int swa_count = 0;
+  for (int l = 0; l < kLayers; ++l) {
+    if (l % 4 != 3) {
+      layer_bufs[l] = std::make_unique<DevBuf<char>>(size_t(ring) * size_t(block_bytes));
+      keys[l] = layer_bufs[l]->ptr;
+      ++swa_count;
+    }
+  }
+  require(swa_count == 39, "expected 39 local SWA layers");
+
+  auto make_block = [&](int layer, int blk_idx) {
     std::vector<uint8_t> b(static_cast<size_t>(block_bytes));
     for (size_t i = 0; i < b.size(); ++i) {
-      b[i] = static_cast<uint8_t>((blk_idx * 37 + int(i * 13)) & 0xFF);
+      b[i] = static_cast<uint8_t>((layer * 53 + blk_idx * 37 + int(i * 13)) & 0xFF);
     }
     return b;
   };
 
-  // Phase 1: Write prefix [0, 1024) (32 blocks) into ring and snapshot it.
-  std::vector<uint8_t> snapshot(size_t(1024 / unit) * size_t(block_bytes));
-  for (int blk = 0; blk < 1024 / unit; ++blk) {
-    auto b = make_block(blk);
-    cu_check(cudaMemcpy(d_ring.ptr + size_t(blk % ring) * size_t(block_bytes),
-                        b.data(), b.size(), cudaMemcpyHostToDevice),
-             "H2D prefix");
+  auto gpu_copy = [](void* dst, const void* src, size_t bytes, bool is_restore) {
+    cu_check(cudaMemcpy(dst, src, bytes, is_restore ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost),
+             is_restore ? "H2D swa restore" : "D2H swa snap");
+  };
+
+  // Phase 1: Populate prefix [0, 1024) on all 39 SWA rings and snapshot via production transfer_swa_history_impl.
+  for (int l = 0; l < kLayers; ++l) {
+    if (l % 4 == 3) continue;
+    for (int blk = 0; blk < 1024 / unit; ++blk) {
+      auto b = make_block(l, blk);
+      cu_check(cudaMemcpy(layer_bufs[l]->ptr + size_t(blk % ring) * size_t(block_bytes),
+                          b.data(), b.size(), cudaMemcpyHostToDevice),
+               "H2D prefix");
+    }
   }
-  // Snapshot [0, 1024) using exact ring wrap logic from Rank::transfer().
-  for (int i = 0; i < 1024 / unit; ) {
-    const int n = std::min((1024 / unit) - i, ring - (i % ring));
-    cu_check(cudaMemcpy(snapshot.data() + size_t(i) * size_t(block_bytes),
-                        d_ring.ptr + size_t(i % ring) * size_t(block_bytes),
-                        size_t(n) * size_t(block_bytes), cudaMemcpyDeviceToHost),
-             "D2H snap");
-    i += n;
+  std::vector<std::unique_ptr<char[]>> history;
+  glimmer::transfer_swa_history_impl(
+      /*cfg_heads=*/8, /*first_layer=*/0, /*end_layer=*/kLayers, /*split8=*/true,
+      keys, values, /*cache=*/nullptr, history, 0, 1024, /*restore=*/false, gpu_copy);
+
+  // Phase 2: Advance to 4096 tokens, completely overwriting ring slots [0..31] on all 39 SWA layers.
+  for (int l = 0; l < kLayers; ++l) {
+    if (l % 4 == 3) continue;
+    for (int blk = 1024 / unit; blk < 4096 / unit; ++blk) {
+      auto b = make_block(l, blk);
+      cu_check(cudaMemcpy(layer_bufs[l]->ptr + size_t(blk % ring) * size_t(block_bytes),
+                          b.data(), b.size(), cudaMemcpyHostToDevice),
+               "H2D wrap");
+    }
   }
 
-  // Phase 2: Advance to 4096 tokens, completely wrapping and overwriting ring slots 0..31!
-  for (int blk = 1024 / unit; blk < 4096 / unit; ++blk) {
-    auto b = make_block(blk);
-    cu_check(cudaMemcpy(d_ring.ptr + size_t(blk % ring) * size_t(block_bytes),
-                        b.data(), b.size(), cudaMemcpyHostToDevice),
-             "H2D wrap");
-  }
+  // Phase 3: Restore shared-1024 prefix via production transfer_swa_history_impl, then append suffix [1024, 1056).
+  glimmer::transfer_swa_history_impl(
+      /*cfg_heads=*/8, /*first_layer=*/0, /*end_layer=*/kLayers, /*split8=*/true,
+      keys, values, /*cache=*/nullptr, history, 0, 1024, /*restore=*/true, gpu_copy);
 
-  // Phase 3: Restore shared-1024 prefix from snapshot, then append suffix [1024, 1056).
-  for (int i = 0; i < 1024 / unit; ) {
-    const int n = std::min((1024 / unit) - i, ring - (i % ring));
-    cu_check(cudaMemcpy(d_ring.ptr + size_t(i % ring) * size_t(block_bytes),
-                        snapshot.data() + size_t(i) * size_t(block_bytes),
-                        size_t(n) * size_t(block_bytes), cudaMemcpyHostToDevice),
-             "H2D restore");
-    i += n;
-  }
-  auto suffix_blk = make_block(999);
-  cu_check(cudaMemcpy(d_ring.ptr + size_t(32 % ring) * size_t(block_bytes),
-                      suffix_blk.data(), suffix_blk.size(), cudaMemcpyHostToDevice),
-           "H2D suffix");
-
-  // Verify every single restored prefix block [0..31] and suffix block [32] byte-for-byte!
   std::vector<uint8_t> got(static_cast<size_t>(block_bytes));
-  for (int blk = 0; blk < 32; ++blk) {
-    cu_check(cudaMemcpy(got.data(), d_ring.ptr + size_t(blk) * size_t(block_bytes),
+  for (int l = 0; l < kLayers; ++l) {
+    if (l % 4 == 3) continue;
+    auto suffix_blk = make_block(l, 999);
+    cu_check(cudaMemcpy(layer_bufs[l]->ptr + size_t(32 % ring) * size_t(block_bytes),
+                        suffix_blk.data(), suffix_blk.size(), cudaMemcpyHostToDevice),
+             "H2D suffix");
+    for (int blk = 0; blk < 32; ++blk) {
+      cu_check(cudaMemcpy(got.data(), layer_bufs[l]->ptr + size_t(blk) * size_t(block_bytes),
+                          got.size(), cudaMemcpyDeviceToHost),
+               "D2H verify prefix");
+      require(got == make_block(l, blk),
+              "P1-8: TP4 SWA restored prefix mismatch at layer=" + std::to_string(l) +
+                  " blk=" + std::to_string(blk));
+    }
+    cu_check(cudaMemcpy(got.data(), layer_bufs[l]->ptr + size_t(32) * size_t(block_bytes),
                         got.size(), cudaMemcpyDeviceToHost),
-             "D2H verify prefix");
-    require(got == make_block(blk), "TP4 SWA restored prefix mismatch at block " + std::to_string(blk));
+             "D2H verify suffix");
+    require(got == suffix_blk, "P1-8: TP4 SWA suffix mismatch at layer=" + std::to_string(l));
   }
-  cu_check(cudaMemcpy(got.data(), d_ring.ptr + size_t(32) * size_t(block_bytes),
-                      got.size(), cudaMemcpyDeviceToHost),
-           "D2H verify suffix");
-  require(got == suffix_blk, "TP4 SWA suffix mismatch");
-  std::puts("  PASS legacy TP4 (heads=8) SWA ring snapshot/restore (4096 -> shared-1024 + suffix)");
+
+  // Phase 4: TP3 rank 1 (cfg_heads=0, null keys/values) performs 0 GPU copies without crashing.
+  void* null_keys[kLayers]{};
+  void* null_vals[kLayers]{};
+  std::vector<std::unique_ptr<char[]>> empty_hist;
+  int tp3_copies = 0;
+  glimmer::transfer_swa_history_impl(
+      /*cfg_heads=*/0, 0, kLayers, true, null_keys, null_vals, nullptr, empty_hist, 0, 1024, false,
+      [&](void*, const void*, size_t, bool) { ++tp3_copies; });
+  glimmer::transfer_swa_history_impl(
+      /*cfg_heads=*/0, 0, kLayers, true, null_keys, null_vals, nullptr, empty_hist, 0, 1024, true,
+      [&](void*, const void*, size_t, bool) { ++tp3_copies; });
+  require(tp3_copies == 0, "P1-8: TP3 headless rank must copy 0 SWA arrays");
+  std::puts("  PASS P1-8 production transfer_swa_history_impl TP4 (39 SWA layers, 4096->1024+suffix) & TP3 r1");
+}
+
+// P1-5 Production Kernel Regression: init_wide_prefill_pos barrier parity (2048/16 & non-zero cached prefix).
+void test_wide_prefill_pos_kernel_parity() {
+  using glimmer::runner_kernels::init_wide_prefill_pos;
+  using glimmer::runner_kernels::kMaxWideSubs;
+  DevBuf<glimmer::target::State> d_state(1);
+  DevBuf<int> d_sub_pos(kMaxWideSubs);
+  std::vector<int> h_sub(kMaxWideSubs);
+
+  struct PosCase { int base; int rows; int sub_step; int alloc; bool expect_err; };
+  const PosCase cases[] = {
+      {0, 2048, 16, 4096, false},
+      {1024, 2048, 16, 8192, false},
+      {3072, 2048, 16, 8192, false},
+      {512, 1024, 64, 4096, false},
+      {2000, 2048, 16, 4000, true},
+  };
+  for (const auto& tc : cases) {
+    const int num_sub = (tc.rows + tc.sub_step - 1) / tc.sub_step;
+    require(num_sub <= kMaxWideSubs, "num_sub bound");
+    for (int rep = 0; rep < 32; ++rep) {
+      glimmer::target::State init{tc.base, 7, 0, 0};
+      cu_check(cudaMemcpy(d_state.ptr, &init, sizeof(init), cudaMemcpyHostToDevice), "H2D state");
+      cu_check(cudaMemset(d_sub_pos.ptr, 0xFF, size_t(kMaxWideSubs) * sizeof(int)), "clear sub_pos");
+      init_wide_prefill_pos<<<1, kMaxWideSubs>>>(d_state.ptr, tc.rows, tc.sub_step, num_sub, tc.alloc, d_sub_pos.ptr);
+      cu_check(cudaGetLastError(), "init_wide_prefill_pos launch");
+      cu_check(cudaDeviceSynchronize(), "init_wide_prefill_pos sync");
+      glimmer::target::State out{};
+      cu_check(cudaMemcpy(&out, d_state.ptr, sizeof(out), cudaMemcpyDeviceToHost), "D2H state");
+      cu_check(cudaMemcpy(h_sub.data(), d_sub_pos.ptr, size_t(num_sub) * sizeof(int), cudaMemcpyDeviceToHost),
+               "D2H sub_pos");
+      for (int s = 0; s < num_sub; ++s) {
+        const int expected = tc.base + s * tc.sub_step;
+        require(h_sub[size_t(s)] == expected,
+                "P1-5: wide prefill sub_pos race/mismatch at sub=" + std::to_string(s) +
+                    " got=" + std::to_string(h_sub[size_t(s)]) + " exp=" + std::to_string(expected));
+      }
+      if (tc.expect_err) {
+        require(out.error == 1 && out.pos == tc.base && out.pending == 0,
+                "P1-5: overflow must set error=1 and preserve pos");
+      } else {
+        require(out.error == 0 && out.pos == tc.base + tc.rows && out.pending == 0,
+                "P1-5: final pos mismatch after wide prefill");
+      }
+    }
+  }
+  std::puts("  PASS P1-5 production init_wide_prefill_pos (2048/16, cached prefix, overflow, 32x stress)");
+}
+
+// P0-4 Memcheck Regression: GLIMMER_SIM_TP concat sizing on M=1,16 with empty draft (O & down 2D copies).
+void test_sim_tp_concat_memcheck() {
+  constexpr int H = 6656;
+  constexpr int I = 19968;
+  std::string err;
+  require(!glimmer::validate_sim_tp_mode(2, 2, 1, /*fast_prefill=*/true, err),
+          "P0-4: GLIMMER_SIM_TP must reject wide/fast_prefill");
+  for (int sim : {2, 4}) {
+    const int sim_attn = sim;
+    require(glimmer::validate_sim_tp_mode(sim, sim_attn, 1, false, err), "P0-4: valid sim non-wide");
+    const size_t row_elems = glimmer::rank_concat_row_elems(
+        /*tiles=*/true, /*has_draft=*/false, I, 4096, 256, sim, sim_attn, H, I);
+    constexpr int batch = 16;
+    DevBuf<bf> d_concat(size_t(batch) * row_elems);
+    DevBuf<bf> d_x(size_t(batch) * size_t(I));
+
+    std::vector<bf> h_x(size_t(batch) * size_t(I));
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = __float2bfloat16_rn(float((i % 97) - 48) * 0.125f);
+    cu_check(cudaMemcpy(d_x.ptr, h_x.data(), h_x.size() * sizeof(bf), cudaMemcpyHostToDevice), "H2D sim x");
+
+    for (int m : {1, 16}) {
+      for (int width : {4096, I}) {
+        const int ranks = (width == I) ? sim : sim_attn;
+        const int k = width / ranks;
+        for (int r = 0; r < ranks; ++r) {
+          cu_check(cudaMemcpy2DAsync(d_concat.ptr, size_t(k) * sizeof(bf),
+                                     d_x.ptr + size_t(r) * size_t(k), size_t(width) * sizeof(bf),
+                                     size_t(k) * sizeof(bf), size_t(m), cudaMemcpyDeviceToDevice, nullptr),
+                   "P0-4 sim concat 2D copy");
+          cu_check(cudaDeviceSynchronize(), "P0-4 sim sync");
+          std::vector<bf> got(size_t(m) * size_t(k));
+          cu_check(cudaMemcpy(got.data(), d_concat.ptr, got.size() * sizeof(bf), cudaMemcpyDeviceToHost),
+                   "P0-4 sim D2H");
+          for (int row = 0; row < m; ++row) {
+            const size_t src_off = size_t(row) * size_t(width) + size_t(r) * size_t(k);
+            require(std::memcmp(got.data() + size_t(row) * size_t(k), h_x.data() + src_off,
+                                size_t(k) * sizeof(bf)) == 0,
+                    "P0-4 sim concat copy mismatch");
+          }
+        }
+      }
+    }
+  }
+  std::puts("  PASS P0-4 GLIMMER_SIM_TP concat sizing & 2D copies (sim=2/4, M=1/16, no-draft, wide rejected)");
 }
 
 } // namespace
@@ -701,14 +888,15 @@ int main(int argc, char **argv) {
     // 4) End-to-end dense FFN FROST3.5 + TP2 partial sum equivalence + Job dispatch.
     test_dense_ffn_and_tp2_shard_equivalence();
 
-    // 5) Fix 5 (TP3 explicit frost_a64), Fix 1 (fuse_sum poisoned branch), Fix 2 (TP4 SWA restore).
+    // 5) Production regression tests (ALWAYS run, including under --sanitizer!).
     test_explicit_frost_a64_tp3_collision();
-    if (!quick) {
-      test_fuse_sum_poisoned_branch_with_frost();
-      test_tp4_swa_snapshot_restore_4096_to_1024();
-    }
+    test_fuse_sum_poisoned_branch_with_frost();
+    test_tp4_swa_snapshot_restore_4096_to_1024();
+    test_wide_prefill_pos_kernel_parity();
+    test_sim_tp_concat_memcheck();
 
-    std::puts("ALL DENSE FROST GPU TESTS PASSED (int_max_diff=0, 0-ULP M=1..16, Graph clean)");
+    std::printf("ALL DENSE FROST GPU TESTS PASSED (int_max_diff=0, tested M={%s}, Graph+Regression clean)\n",
+                quick ? "1,2,8,9,16,49" : "1,2,8,9,16,32,49,128");
     return 0;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "%s\n", e.what());

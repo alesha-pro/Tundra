@@ -550,11 +550,17 @@ __global__ void merge_gumbel_kernel(RankLink l, const GumbelItem* src,
         GumbelItem best{-INFINITY, INT_MAX, 0};
         for (int p = 0; p < ng; ++p) {
             const auto a = reinterpret_cast<const GumbelItem*>(lists[p])[t];
-            if (a.score > best.score || (a.score == best.score && a.id < best.id)) {
+            const bool a_ok = (a.id != INT_MAX) && !isnan(a.score);
+            const bool b_ok = (best.id != INT_MAX) && !isnan(best.score);
+            if (a_ok && (!b_ok || a.score > best.score || (a.score == best.score && a.id < best.id))) {
                 best = a;
             }
         }
-        dst[t] = {static_cast<float>(best.score), best.id};
+        if (best.id == INT_MAX || isnan(best.score)) {
+            dst[t] = {-INFINITY, 0};
+        } else {
+            dst[t] = {static_cast<float>(best.score), best.id};
+        }
     }
 }
 

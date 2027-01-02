@@ -1,7 +1,14 @@
 #include "runner/request.hpp"
 #include "runner/control.hpp"
+#include "runner/runner_policy.hpp"
+#include "glimmer/weights/weights.hpp"
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/quant/frost.hpp"
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 int main() try {
     std::vector<int> ids;
@@ -162,6 +169,174 @@ int main() try {
             post_kv_lora.total_used() + w4_lora > budget_12g) {
             throw std::runtime_error("LoRA bytes omitted from FastPrefill W4 cache budget");
         }
+    }
+
+    // P0-2: Pure-CPU PLAN device resolution (both orders {2,4} & {4,2}, primary != 0, explicit --gpu-ids).
+    {
+        std::vector<std::vector<int>> resolved;
+        std::string err;
+        // Order {2, 4} with primary=0, 4 visible GPUs, native --mgpu auto deferred.
+        if (!glimmer::resolve_plan_case_devices({2, 4}, true, true, false, 2, {}, false, 0, 4, resolved, err) ||
+            resolved.size() != 2 || resolved[0] != std::vector<int>{0, 1} ||
+            resolved[1] != std::vector<int>{0, 1, 2, 3}) {
+            throw std::runtime_error("P0-2: auto PLAN {2,4} primary=0 failed: " + err);
+        }
+        // Order {4, 2} with primary=0, 4 visible GPUs, native --mgpu auto deferred.
+        if (!glimmer::resolve_plan_case_devices({4, 2}, true, true, false, 2, {}, false, 0, 4, resolved, err) ||
+            resolved.size() != 2 || resolved[0] != std::vector<int>{0, 1, 2, 3} ||
+            resolved[1] != std::vector<int>{0, 1}) {
+            throw std::runtime_error("P0-2: auto PLAN {4,2} primary=0 failed: " + err);
+        }
+        // Order {2, 4} and {4, 2} with primary=2 (non-zero primary!).
+        if (!glimmer::resolve_plan_case_devices({2, 4}, true, true, false, 2, {}, true, 2, 4, resolved, err) ||
+            resolved[0] != std::vector<int>{2, 3} || resolved[1] != std::vector<int>{2, 3, 0, 1}) {
+            throw std::runtime_error("P0-2: auto PLAN {2,4} primary=2 failed: " + err);
+        }
+        if (!glimmer::resolve_plan_case_devices({4, 2}, true, true, false, 2, {}, true, 2, 4, resolved, err) ||
+            resolved[0] != std::vector<int>{2, 3, 0, 1} || resolved[1] != std::vector<int>{2, 3}) {
+            throw std::runtime_error("P0-2: auto PLAN {4,2} primary=2 failed: " + err);
+        }
+        // Explicit 4-GPU pool with deferred auto PLAN takes slices from explicit order only.
+        if (!glimmer::resolve_plan_case_devices({2, 4}, true, true, false, 2, {3, 1, 2, 0}, true, 3, 4, resolved, err) ||
+            resolved[0] != std::vector<int>{3, 1} || resolved[1] != std::vector<int>{3, 1, 2, 0}) {
+            throw std::runtime_error("P0-2: explicit pool auto PLAN failed: " + err);
+        }
+        // Non-deferred explicit --gpu-ids {0,1} must reject topology 4.
+        if (glimmer::resolve_plan_case_devices({4}, true, false, false, 2, {0, 1}, true, 0, 4, resolved, err)) {
+            throw std::runtime_error("P0-2: non-deferred {0,1} must reject topology 4");
+        }
+        // SPMD rejects invalid topology 1 or 3.
+        if (glimmer::resolve_plan_case_devices({3}, true, true, false, 2, {}, false, 0, 4, resolved, err)) {
+            throw std::runtime_error("P0-2: SPMD must reject topology 3");
+        }
+    }
+
+    // P0-3: Packed INT4 TP2xPP2 explicitly rejected; GGUF TP2xPP2 and packed TP2 allowed.
+    {
+        std::string err;
+        if (glimmer::validate_spmd_weight_compatibility(true, 4, false, err)) {
+            throw std::runtime_error("P0-3: packed INT4 TP2xPP2 must be rejected");
+        }
+        if (!glimmer::validate_spmd_weight_compatibility(true, 4, true, err)) {
+            throw std::runtime_error("P0-3: GGUF TP2xPP2 should be allowed: " + err);
+        }
+        if (!glimmer::validate_spmd_weight_compatibility(true, 2, false, err)) {
+            throw std::runtime_error("P0-3: packed INT4 TP2 should be allowed: " + err);
+        }
+    }
+
+    // P0-4: GLIMMER_SIM_TP concat sizing and wide rejection.
+    {
+        if (glimmer::rank_concat_row_elems(true, false, 19968, 4096, 256, 2, 2) != 9984u) {
+            throw std::runtime_error("P0-4: sim=2 GGUF no-draft concat row elems must be 9984");
+        }
+        if (glimmer::rank_concat_row_elems(true, false, 19968, 4096, 256, 4, 2) != 4992u) {
+            throw std::runtime_error("P0-4: sim=4 sim_attn=2 GGUF no-draft concat row elems must be 4992");
+        }
+        std::string err;
+        if (glimmer::validate_sim_tp_mode(2, 2, 1, true, err)) {
+            throw std::runtime_error("P0-4: GLIMMER_SIM_TP with --fast-prefill wide must be rejected");
+        }
+        if (!glimmer::validate_sim_tp_mode(2, 2, 1, false, err)) {
+            throw std::runtime_error("P0-4: GLIMMER_SIM_TP without wide should be allowed: " + err);
+        }
+    }
+
+    // P2-1 & P2-4: --mgpu-wire conflicts/applicability and strict 0/1 env parsing.
+    {
+        std::string out_wire, err;
+        if (glimmer::resolve_effective_mgpu_wire(false, true, "bf16", nullptr, out_wire, err)) {
+            throw std::runtime_error("P2-1: --mgpu-wire without --mgpu must fail");
+        }
+        if (glimmer::resolve_effective_mgpu_wire(true, true, "bf16", "1", out_wire, err)) {
+            throw std::runtime_error("P2-1: --mgpu-wire bf16 with TUNDRA_MGPU_FP32=1 must fail");
+        }
+        if (!glimmer::resolve_effective_mgpu_wire(true, false, "fp32", "1", out_wire, err) || out_wire != "fp32") {
+            throw std::runtime_error("P2-1: default wire with TUNDRA_MGPU_FP32=1 must be fp32");
+        }
+        if (!glimmer::resolve_effective_mgpu_wire(true, true, "bf16", "0", out_wire, err) || out_wire != "bf16") {
+            throw std::runtime_error("P2-1: --mgpu-wire bf16 with TUNDRA_MGPU_FP32=0 must be bf16");
+        }
+        if (glimmer::resolve_plan_case_wire(true, "bf16", "1", out_wire, err)) {
+            throw std::runtime_error("P2-1: PLAN bf16 with TUNDRA_MGPU_FP32=1 must fail");
+        }
+        bool flag = true;
+        if (!glimmer::parse_strict_bool_env_value("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING", nullptr, true, flag, err) || !flag) {
+            throw std::runtime_error("P2-4: unset env default failed");
+        }
+        if (!glimmer::parse_strict_bool_env_value("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING", "0", true, flag, err) || flag) {
+            throw std::runtime_error("P2-4: env=0 failed");
+        }
+        if (!glimmer::parse_strict_bool_env_value("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING", "1", false, flag, err) || !flag) {
+            throw std::runtime_error("P2-4: env=1 failed");
+        }
+        for (const char* bad_v : {"", "false", "true", "2", "-1", "yes"}) {
+            if (glimmer::parse_strict_bool_env_value("TUNDRA_GLIMMER_GPU_FILTERED_SAMPLING", bad_v, true, flag, err)) {
+                throw std::runtime_error(std::string("P2-4: invalid env accepted: ") + bad_v);
+            }
+        }
+    }
+
+    // P1-1 (C++): Glimmer dense FROST requires explicit codebook3 & codebook4 in GGUF
+    // while keeping shared strata::GgufFile::frost_books() compatible with MoE v1 defaults.
+    {
+        auto write_min_frost_gguf = [](const std::filesystem::path& p, bool write_books) {
+            using strata::MetaType;
+            std::ofstream out(p, std::ios::binary);
+            auto put = [&](auto v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+            auto text = [&](const std::string& s) {
+                put(uint64_t(s.size()));
+                out.write(s.data(), static_cast<std::streamsize>(s.size()));
+            };
+            put(uint32_t(0x46554747u));
+            put(uint32_t(3u));
+            put(uint64_t(0u));
+            put(uint64_t(write_books ? 6u : 4u));
+            text("general.architecture"); put(MetaType::STRING); text("muse-glimmer");
+            text("tundra.frost.version"); put(MetaType::U32); put(uint32_t(1u));
+            text("tundra.frost.profile"); put(MetaType::STRING); text("frost3.5");
+            text("tundra.frost.method");  put(MetaType::STRING); text("full_k_cd_gptaq");
+            if (write_books) {
+                text("tundra.frost.codebook3"); put(MetaType::ARRAY); put(MetaType::I8);
+                put(uint64_t(tundra::frost::defaults_zero.three.size()));
+                out.write(reinterpret_cast<const char*>(tundra::frost::defaults_zero.three.data()),
+                          static_cast<std::streamsize>(tundra::frost::defaults_zero.three.size()));
+                text("tundra.frost.codebook4"); put(MetaType::ARRAY); put(MetaType::I8);
+                put(uint64_t(tundra::frost::defaults.four.size()));
+                out.write(reinterpret_cast<const char*>(tundra::frost::defaults.four.data()),
+                          static_cast<std::streamsize>(tundra::frost::defaults.four.size()));
+            }
+            // Pad to 32B alignment.
+            while ((out.tellp() % 32) != 0) out.put(0);
+        };
+        const auto tmp = std::filesystem::temp_directory_path();
+        const auto p_no = tmp / "glimmer_test_frost_no_books.gguf";
+        const auto p_yes = tmp / "glimmer_test_frost_explicit_books.gguf";
+        write_min_frost_gguf(p_no, false);
+        write_min_frost_gguf(p_yes, true);
+        {
+            strata::GgufFile f_no(p_no.string());
+            // MoE compatibility: generic GgufFile still provides fallback defaults.
+            if (f_no.frost_books() == nullptr) {
+                throw std::runtime_error("P1-1: GgufFile fallback books should stay available for MoE");
+            }
+            if (glimmer::has_explicit_dense_frost_codebooks(f_no)) {
+                throw std::runtime_error("P1-1: missing codebooks falsely reported as explicit");
+            }
+            bool threw = false;
+            try { glimmer::require_dense_frost_codebooks(f_no, "blk.0.ffn_gate"); }
+            catch (const std::runtime_error&) { threw = true; }
+            if (!threw) throw std::runtime_error("P1-1: Glimmer dense FROST must reject v1 without explicit codebooks");
+
+            strata::GgufFile f_yes(p_yes.string());
+            if (!glimmer::has_explicit_dense_frost_codebooks(f_yes)) {
+                throw std::runtime_error("P1-1: explicit codebooks not detected");
+            }
+            glimmer::require_dense_frost_codebooks(f_yes, "blk.0.ffn_gate");
+        }
+        std::error_code ec;
+        std::filesystem::remove(p_no, ec);
+        std::filesystem::remove(p_yes, ec);
     }
 
     std::cout<<"request tests passed\n";

@@ -87,6 +87,9 @@ public:
           int stage_cut = kDefaultStageCut);
     ~Group();
     int cut() const noexcept { return cut_; }
+    int ranks() const noexcept { return count; }
+    tundra::mgpu::Algorithm algorithm_for(int stage_idx, int rows, bool prefill) const;
+    tundra::mgpu::Probe links_for(int stage_idx) const;
     void bind(int rank, cudaStream_t stream, float* partial);
     void reduce(int rank, int rows, bool prefill);
     void exchange(int rank, void* send, void* recv, size_t bytes);

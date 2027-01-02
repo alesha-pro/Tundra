@@ -225,6 +225,8 @@ class Runner:
             cmd.extend(["--gpus", str(gpus_arg)])
         elif not gpu_ids_arg and not getattr(args, "mgpu", None):
             cmd.extend(["--gpus", "1"])
+        if getattr(args, "mgpu_wire", None) and not getattr(args, "mgpu", None):
+            raise ValueError("--mgpu-wire requires --mgpu (auto, tp2, or tp2pp2)")
         if getattr(args, "mgpu", None):
             cmd.extend(["--mgpu", args.mgpu])
         if getattr(args, "mgpu_wire", None):
@@ -878,6 +880,8 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18000)
     args = parser.parse_args()
+    if args.mgpu_wire is not None and not args.mgpu:
+        parser.error("--mgpu-wire requires --mgpu (auto, tp2, or tp2pp2)")
     if not 1 <= args.parallel <= 64:
         parser.error("--parallel must be in 1..64")
     if args.parallel > 1 and args.draft_gguf is not None:

@@ -10,6 +10,7 @@
 #include "glimmer/draft/dflash_engine.hpp"
 #include "glimmer/kernels/dist_filtered_gumbel.cuh"
 #include "glimmer/target/target_engine.hpp"
+#include "runner/runner_kernels.cuh"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -103,45 +104,6 @@ __global__ void slice_logits_kernel(const float* full, float* shard, int m, int 
     if (row >= m || idx >= shard_n) return;
     shard[size_t(row) * size_t(shard_n) + size_t(idx)] =
         full[size_t(row) * size_t(vocab) + size_t(offset + idx)];
-}
-
-// Unfiltered GPU Gumbel-Max (for testing unfiltered -> filtered -> unfiltered transitions).
-__global__ void unfiltered_gumbel_ref_kernel(const float* x, int m, int n,
-                                             const t::State* st, int head_base_offset,
-                                             const d::TreePlan* tree,
-                                             const FilteredParams* params,
-                                             d::Candidate* hits) {
-    const int row = int(blockIdx.x);
-    const int tid = int(threadIdx.x);
-    const uint64_t abs_pos = static_cast<uint64_t>(
-        st->pos + (tree ? int(tree->depth[row]) : (head_base_offset + row)));
-    GumbelHit best{-INFINITY, INT_MAX, 0};
-    for (int i = tid; i < n; i += int(blockDim.x)) {
-        const float z = load_softcap_f32(x, size_t(row) * size_t(n) + size_t(i));
-        if (!isfinite(z)) continue;
-        const double g = philox_gumbel_f64(params->seed, abs_pos, static_cast<uint32_t>(i));
-        const double sc = __dadd_rn(double(z), __dmul_rn(params->temp, g));
-        best = gumbel_win_fg(best, {sc, i, 0});
-    }
-    #pragma unroll
-    for (int d = 16; d > 0; d >>= 1) {
-        const GumbelHit other{shfl_xor_f64_fg(best.score, d),
-                              __shfl_xor_sync(0xffffffffu, best.id, d), 0};
-        best = gumbel_win_fg(best, other);
-    }
-    __shared__ GumbelHit smem[8];
-    if ((tid & 31) == 0) smem[tid >> 5] = best;
-    __syncthreads();
-    if (tid < 8) {
-        best = smem[tid];
-        #pragma unroll
-        for (int d = 4; d > 0; d >>= 1) {
-            const GumbelHit other{shfl_xor_f64_fg(best.score, d, 0x000000ffu),
-                                  __shfl_xor_sync(0x000000ffu, best.id, d), 0};
-            best = gumbel_win_fg(best, other);
-        }
-        if (tid == 0) hits[row] = {static_cast<float>(best.score), best.id == INT_MAX ? 0 : best.id};
-    }
 }
 
 struct ShardLayout {
@@ -417,10 +379,17 @@ void test_cuda_graph_and_mode_transitions(TestResources& res, const std::vector<
     FilteredParams flt{5555ULL, 0.7, 0.8, 0.05, 20, 0};
     std::vector<d::Candidate> h_unf1(M), h_flt_ref(M), h_flt_dist(M), h_unf2(M);
 
-    // 1) Unfiltered
-    CU(cudaMemcpyAsync(res.d_params, &unf, sizeof(unf), cudaMemcpyHostToDevice, res.st));
-    unfiltered_gumbel_ref_kernel<<<M, 256, 0, res.st>>>(
-        res.d_full, M, kVocab, res.d_tstate, 0, nullptr, res.d_params, res.d_ref_hits);
+    // 1) Unfiltered via EXACT production gumbel_sample_stage1 + gumbel_sample_merge
+    glimmer::runner_kernels::GumbelParams* d_unf_params = nullptr;
+    glimmer::runner_kernels::GumbelHit* d_unf_parts = nullptr;
+    CU(cudaMalloc(&d_unf_params, sizeof(glimmer::runner_kernels::GumbelParams)));
+    CU(cudaMalloc(&d_unf_parts, size_t(M) * 16u * sizeof(glimmer::runner_kernels::GumbelHit)));
+    glimmer::runner_kernels::GumbelParams h_gp{unf.seed, unf.temp};
+    CU(cudaMemcpyAsync(d_unf_params, &h_gp, sizeof(h_gp), cudaMemcpyHostToDevice, res.st));
+    glimmer::runner_kernels::gumbel_sample_stage1<<<dim3(M, 16), 256, 0, res.st>>>(
+        res.d_full, d_unf_parts, kVocab, 0, res.d_tstate, 0, nullptr, d_unf_params);
+    glimmer::runner_kernels::gumbel_sample_merge<<<M, 32, 0, res.st>>>(
+        d_unf_parts, res.d_ref_hits, nullptr);
     CU(cudaStreamSynchronize(res.st));
     CU(cudaMemcpy(h_unf1.data(), res.d_ref_hits, M * sizeof(d::Candidate), cudaMemcpyDeviceToHost));
 
@@ -439,16 +408,140 @@ void test_cuda_graph_and_mode_transitions(TestResources& res, const std::vector<
     }
 
     // 3) Back to Unfiltered -> must reproduce exact h_unf1 IDs bit-for-bit!
-    CU(cudaMemcpyAsync(res.d_params, &unf, sizeof(unf), cudaMemcpyHostToDevice, res.st));
-    unfiltered_gumbel_ref_kernel<<<M, 256, 0, res.st>>>(
-        res.d_full, M, kVocab, res.d_tstate, 0, nullptr, res.d_params, res.d_ref_hits);
+    CU(cudaMemcpyAsync(d_unf_params, &h_gp, sizeof(h_gp), cudaMemcpyHostToDevice, res.st));
+    glimmer::runner_kernels::gumbel_sample_stage1<<<dim3(M, 16), 256, 0, res.st>>>(
+        res.d_full, d_unf_parts, kVocab, 0, res.d_tstate, 0, nullptr, d_unf_params);
+    glimmer::runner_kernels::gumbel_sample_merge<<<M, 32, 0, res.st>>>(
+        d_unf_parts, res.d_ref_hits, nullptr);
     CU(cudaStreamSynchronize(res.st));
     CU(cudaMemcpy(h_unf2.data(), res.d_ref_hits, M * sizeof(d::Candidate), cudaMemcpyDeviceToHost));
+    CU(cudaFree(d_unf_params));
+    CU(cudaFree(d_unf_parts));
     for (int r = 0; r < M; ++r) {
         require(h_unf2[r].id == h_unf1[r].id, "transition back to unfiltered drifted");
     }
 
-    std::puts("  PASS CUDA Graph capture/replay (m=1, m=16, all layouts) + unfiltered->filtered->unfiltered");
+    std::puts("  PASS CUDA Graph capture/replay (m=1, m=16, all layouts) + production unfiltered->filtered->unfiltered");
+}
+
+// P1-6: Production unfiltered gpu_gumbel kernels:
+//   (1) All-NaN shard 0 + finite shard 1 (and reversed order) -> identical finite winner vs 1x.
+//   (2) All-NaN full row (empty row) -> deterministic ID 0 on 1x, pair merge, and gathered merge (never INT_MAX!).
+//   (3) Near-equal FP64 scores collapsing to the exact same FP32 float -> higher FP64 wins, not FP32 tie-break.
+void test_production_unfiltered_gumbel_nan_and_fp64(TestResources& res) {
+    namespace rk = glimmer::runner_kernels;
+    namespace tg = glimmer::tp_gathered;
+    constexpr int M = 4;
+    constexpr int half = kVocab / 2;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    std::vector<float> h_logits(size_t(M) * size_t(kVocab), qnan);
+    for (int i = half; i < kVocab; ++i) h_logits[0 * size_t(kVocab) + size_t(i)] = (i == half + 77) ? 15.0f : -5.0f;
+    for (int i = 0; i < half; ++i) h_logits[1 * size_t(kVocab) + size_t(i)] = (i == 1234) ? 15.0f : -5.0f;
+    h_logits[3 * size_t(kVocab) + 5] = -0.0f;
+    h_logits[3 * size_t(kVocab) + half + 9] = +0.0f;
+    h_logits[3 * size_t(kVocab) + half + 11] = std::numeric_limits<float>::infinity();
+    h_logits[3 * size_t(kVocab) + 17] = -std::numeric_limits<float>::infinity();
+
+    CU(cudaMemcpy(res.d_full, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    t::State h_ts{128, 0, 0, 0};
+    CU(cudaMemcpy(res.d_tstate, &h_ts, sizeof(h_ts), cudaMemcpyHostToDevice));
+
+    rk::GumbelParams* d_gp = nullptr;
+    rk::GumbelHit* d_parts = nullptr;
+    tg::GumbelItem* d_s0 = nullptr;
+    tg::GumbelItem* d_s1 = nullptr;
+    tg::GumbelItem* d_all = nullptr;
+    d::Candidate* d_pair_out = nullptr;
+    d::Candidate* d_pair_rev = nullptr;
+    d::Candidate* d_gath_out = nullptr;
+    CU(cudaMalloc(&d_gp, sizeof(rk::GumbelParams)));
+    CU(cudaMalloc(&d_parts, size_t(M) * 16u * sizeof(rk::GumbelHit)));
+    CU(cudaMalloc(&d_s0, size_t(M) * sizeof(tg::GumbelItem)));
+    CU(cudaMalloc(&d_s1, size_t(M) * sizeof(tg::GumbelItem)));
+    CU(cudaMalloc(&d_all, 2u * size_t(M) * sizeof(tg::GumbelItem)));
+    CU(cudaMalloc(&d_pair_out, size_t(M) * sizeof(d::Candidate)));
+    CU(cudaMalloc(&d_pair_rev, size_t(M) * sizeof(d::Candidate)));
+    CU(cudaMalloc(&d_gath_out, size_t(M) * sizeof(d::Candidate)));
+
+    rk::GumbelParams h_gp{424242ULL, 0.7};
+    CU(cudaMemcpy(d_gp, &h_gp, sizeof(h_gp), cudaMemcpyHostToDevice));
+
+    rk::gumbel_sample_stage1<<<dim3(M, 16), 256, 0, res.st>>>(
+        res.d_full, d_parts, kVocab, 0, res.d_tstate, 0, nullptr, d_gp);
+    rk::gumbel_sample_merge<<<M, 32, 0, res.st>>>(d_parts, res.d_ref_hits, nullptr);
+
+    float* d_sh0 = nullptr;
+    float* d_sh1 = nullptr;
+    CU(cudaMalloc(&d_sh0, size_t(M) * size_t(half) * sizeof(float)));
+    CU(cudaMalloc(&d_sh1, size_t(M) * size_t(half) * sizeof(float)));
+    CU(cudaMemcpy2DAsync(d_sh0, size_t(half) * sizeof(float), res.d_full, size_t(kVocab) * sizeof(float),
+                         size_t(half) * sizeof(float), M, cudaMemcpyDeviceToDevice, res.st));
+    CU(cudaMemcpy2DAsync(d_sh1, size_t(half) * sizeof(float), res.d_full + half, size_t(kVocab) * sizeof(float),
+                         size_t(half) * sizeof(float), M, cudaMemcpyDeviceToDevice, res.st));
+
+    rk::gumbel_sample_stage1<<<dim3(M, 16), 256, 0, res.st>>>(
+        d_sh0, d_parts, half, 0, res.d_tstate, 0, nullptr, d_gp);
+    rk::gumbel_sample_merge<<<M, 32, 0, res.st>>>(d_parts, res.d_dist_hits, d_s0);
+
+    rk::gumbel_sample_stage1<<<dim3(M, 16), 256, 0, res.st>>>(
+        d_sh1, d_parts, half, half, res.d_tstate, 0, nullptr, d_gp);
+    rk::gumbel_sample_merge<<<M, 32, 0, res.st>>>(d_parts, res.d_dist_hits, d_s1);
+
+    rk::merge_gumbel_pair<<<1, 32, 0, res.st>>>(d_s0, d_s1, d_pair_out, M);
+    rk::merge_gumbel_pair<<<1, 32, 0, res.st>>>(d_s1, d_s0, d_pair_rev, M);
+    CU(cudaMemcpyAsync(d_all, d_s0, size_t(M) * sizeof(tg::GumbelItem), cudaMemcpyDeviceToDevice, res.st));
+    CU(cudaMemcpyAsync(d_all + M, d_s1, size_t(M) * sizeof(tg::GumbelItem), cudaMemcpyDeviceToDevice, res.st));
+    rk::merge_gumbel_gathered<<<1, 32, 0, res.st>>>(d_all, 2, d_gath_out, M);
+    CU(cudaStreamSynchronize(res.st));
+
+    std::vector<d::Candidate> h_ref(M), h_p0(M), h_p1(M), h_ga(M);
+    CU(cudaMemcpy(h_ref.data(), res.d_ref_hits, M * sizeof(d::Candidate), cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(h_p0.data(), d_pair_out, M * sizeof(d::Candidate), cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(h_p1.data(), d_pair_rev, M * sizeof(d::Candidate), cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(h_ga.data(), d_gath_out, M * sizeof(d::Candidate), cudaMemcpyDeviceToHost));
+
+    for (int r = 0; r < M; ++r) {
+        require(h_p0[r].id == h_ref[r].id && h_p1[r].id == h_ref[r].id && h_ga[r].id == h_ref[r].id,
+                "P1-6: unfiltered Gumbel shard/order mismatch at row=" + std::to_string(r));
+    }
+    require(h_ref[0].id >= half && h_ref[0].id < kVocab, "P1-6: row 0 must pick finite shard 1");
+    require(h_ref[1].id >= 0 && h_ref[1].id < half, "P1-6: row 1 must pick finite shard 0");
+    require(h_ref[2].id == 0 && h_p0[2].id == 0 && h_p1[2].id == 0 && h_ga[2].id == 0,
+            "P1-6: all-NaN empty row must finalize to ID 0 across 1x/pair/gathered (never INT_MAX)");
+
+    const double hi = 10.0 + 1e-11;
+    const double lo = 10.0;
+    require(static_cast<float>(hi) == static_cast<float>(lo), "FP32 collapse precondition");
+    tg::GumbelItem h_fp64_a[2] = {{lo, 100, 0}, {std::numeric_limits<double>::quiet_NaN(), 5, 0}};
+    tg::GumbelItem h_fp64_b[2] = {{hi, 150000, 0}, {lo, 777, 0}};
+    CU(cudaMemcpy(d_s0, h_fp64_a, 2 * sizeof(tg::GumbelItem), cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(d_s1, h_fp64_b, 2 * sizeof(tg::GumbelItem), cudaMemcpyHostToDevice));
+    rk::merge_gumbel_pair<<<1, 32, 0, res.st>>>(d_s0, d_s1, d_pair_out, 2);
+    rk::merge_gumbel_pair<<<1, 32, 0, res.st>>>(d_s1, d_s0, d_pair_rev, 2);
+    CU(cudaMemcpy(d_all, h_fp64_a, 2 * sizeof(tg::GumbelItem), cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(d_all + 2, h_fp64_b, 2 * sizeof(tg::GumbelItem), cudaMemcpyHostToDevice));
+    rk::merge_gumbel_gathered<<<1, 32, 0, res.st>>>(d_all, 2, d_gath_out, 2);
+    CU(cudaStreamSynchronize(res.st));
+    CU(cudaMemcpy(h_p0.data(), d_pair_out, 2 * sizeof(d::Candidate), cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(h_p1.data(), d_pair_rev, 2 * sizeof(d::Candidate), cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(h_ga.data(), d_gath_out, 2 * sizeof(d::Candidate), cudaMemcpyDeviceToHost));
+    require(h_p0[0].id == 150000 && h_p1[0].id == 150000 && h_ga[0].id == 150000,
+            "P1-6: near-equal doubles collapsing to same float must preserve FP64 winner 150000");
+    require(h_p0[1].id == 777 && h_p1[1].id == 777 && h_ga[1].id == 777,
+            "P1-6: direct (NaN, finite) vs (finite, NaN) must pick finite 777 in both orders");
+
+    CU(cudaFree(d_sh0));
+    CU(cudaFree(d_sh1));
+    CU(cudaFree(d_gp));
+    CU(cudaFree(d_parts));
+    CU(cudaFree(d_s0));
+    CU(cudaFree(d_s1));
+    CU(cudaFree(d_all));
+    CU(cudaFree(d_pair_out));
+    CU(cudaFree(d_pair_rev));
+    CU(cudaFree(d_gath_out));
+    std::puts("  PASS P1-6 production unfiltered gpu_gumbel (all-NaN shard, empty row->0, FP64 collapse, 0xff mask)");
 }
 
 void test_10k_row_full_vocab_parity(TestResources& res, const std::vector<ShardLayout>& layouts,
@@ -548,6 +641,7 @@ int main(int argc, char** argv) {
         if (!sanitizer_mode) {
             test_adversarial_edge_cases_and_cpu_ref(res, layouts);
         }
+        test_production_unfiltered_gumbel_nan_and_fp64(res);
         test_cuda_graph_and_mode_transitions(res, layouts);
         test_10k_row_full_vocab_parity(res, layouts, sanitizer_mode);
         std::puts("ALL DISTRIBUTED FILTERED GUMBEL GPU TESTS PASSED (100.00% bit-exact)");

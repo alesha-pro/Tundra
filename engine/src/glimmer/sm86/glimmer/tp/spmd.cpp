@@ -1,30 +1,64 @@
 // SPDX-License-Identifier: MIT
 #include "spmd.hpp"
 #include "strata/tp/comm.hpp"
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 namespace glimmer::spmd {
 using strata::tp::check;
 using strata::tp::Restore;
 using namespace tundra::mgpu;
 
+namespace {
+const char* algo_name(Algorithm a) noexcept {
+    switch (a) {
+        case Algorithm::Posted:    return "Posted";
+        case Algorithm::Mapped:    return "Mapped";
+        case Algorithm::UvaD2D:    return "UvaD2D";
+        case Algorithm::Xor4:      return "Xor4";
+        case Algorithm::PinnedDma: return "PinnedDma";
+    }
+    return "Unknown";
+}
+} // namespace
+
 Group::Group(const std::vector<int>& ids, int rows, TransportConfig config, int stage_cut)
     : devices(ids), count(int(ids.size())), cut_(stage_cut) {
     Partition::for_rank(count, 0, cut_);
     if (rows < 16 || rows > 512) throw std::invalid_argument("invalid Glimmer transport capacity");
+    if (const char* v = std::getenv("TUNDRA_MGPU_FP32"); v && std::atoi(v)) {
+        config.wire = WireFormat::FP32_Strict;
+    }
     const char* wire_name = (config.wire == WireFormat::FP32_Strict) ? "fp32" : "bf16";
     for (int i = 0; i < count / 2; ++i) {
         pair[i] = std::make_unique<Transport>(2, ids.data()+2*i, rows*hidden, config);
-        auto p = pair[i]->links();
-        std::fprintf(stderr, "Glimmer TP2 stage=%d devices=%d,%d peer=%d verified=%d spin=%d wire=%s cut=%d decode=%s prefill=%s\n",
+        const auto p = pair[i]->links();
+        const auto a1 = pair[i]->select(1 * hidden, SizeClass::SmallDecode);
+        const auto a16 = pair[i]->select(std::min(rows, 16) * hidden, SizeClass::SmallDecode);
+        const auto apf = pair[i]->select(rows * hidden, SizeClass::LargePrefill);
+        std::fprintf(stderr,
+            "Glimmer TP2 stage=%d devices=%d,%d peer=%d verified=%d spin=%d wire=%s cut=%d "
+            "algo_m1=%s algo_m16=%s algo_prefill=%s\n",
             i, ids[2*i], ids[2*i+1], int(p.peer), p.verified, int(p.spin), wire_name, cut_,
-            p.spin ? (p.peer ? "Posted" : "MappedHostSpin") : (p.peer ? "UvaD2D" : "PinnedDma"),
-            p.peer ? "UvaD2D" : "PinnedDma");
+            algo_name(a1), algo_name(a16), algo_name(apf));
         if (count == 4) {
             const int column_ids[]{ids[i], ids[i+2]};
             link[i] = std::make_unique<Transport>(2, column_ids, rows*hidden, config);
         }
     }
+}
+Algorithm Group::algorithm_for(int stage_idx, int rows, bool prefill) const {
+    if (stage_idx < 0 || stage_idx >= count / 2 || !pair[stage_idx]) {
+        throw std::out_of_range("invalid Glimmer stage index");
+    }
+    return pair[stage_idx]->select(rows * hidden, prefill ? SizeClass::LargePrefill : SizeClass::SmallDecode);
+}
+Probe Group::links_for(int stage_idx) const {
+    if (stage_idx < 0 || stage_idx >= count / 2 || !pair[stage_idx]) {
+        throw std::out_of_range("invalid Glimmer stage index");
+    }
+    return pair[stage_idx]->links();
 }
 Group::~Group() {
     int original=-1;
