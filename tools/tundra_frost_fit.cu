@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <cuda_fp16.h>
+#include <math.h>
 
 using U = unsigned;
 using C = unsigned char;
@@ -65,8 +66,9 @@ template <int P, int G, int S> __global__ void solve(X x) {
     a[i] = x.wt[e * x.K + col + i];
     m = fmaxf(m, fabsf(v[i]) / 127.f);
   }
-  float base = fmaxf(mx<D>(m), 0x1p-24f);
-  float best = 1.e35f, bs = base;
+  float m_max = mx<D>(m);
+  float base = fminf(65504.f, fmaxf(isfinite(m_max) ? m_max : 0x1p-24f, 0x1p-24f));
+  float best = INFINITY, bs = base;
   int bt = 0;
   // Each half warp chooses one bank and scale for 128 weights.
   const int trials = x.margin ? 5 : 6;
@@ -92,7 +94,9 @@ template <int P, int G, int S> __global__ void solve(X x) {
       s = sum<D>(cross) / fmaxf(x.margin ? 1.e-24f : 1.e-30f, sum<D>(sq));
     } else
       s = base * (x.margin ? .64f + .115f * (q % 5) : starts[q % 6]);
-    s = float(__float2half_rn(fmaxf(0x1p-24f, s)));
+    if (!isfinite(s))
+      s = base;
+    s = float(__float2half_rn(fminf(65504.f, fmaxf(0x1p-24f, s))));
     float vs[G];
 #pragma unroll
     for (int i = 0; i < G; i++) {
@@ -101,7 +105,7 @@ template <int P, int G, int S> __global__ void solve(X x) {
     int from = bank * x.levels, end = from + x.levels;
 
     int pick = from;
-    float cost = 1.e35f;
+    float cost = INFINITY;
 #pragma unroll 1
     for (int id = from; id < end; id++) {
       Lut b = lut[id];
@@ -113,13 +117,13 @@ template <int P, int G, int S> __global__ void solve(X x) {
         float d = vs[i] - qi;
         err += a[i] * d * d;
       }
-      if (err < cost) {
+      if (isfinite(err) && err < cost) {
         cost = err;
         pick = id;
       }
     }
     cost = sum<D>(cost) * s * s;
-    if (cost < best) {
+    if (isfinite(cost) && cost < best) {
       best = cost;
       bs = s;
       bt = pick;
@@ -206,10 +210,13 @@ template <> struct Tile<4> {
 static_assert(sizeof(Tile<3>) == 960 && sizeof(Tile<4>) == 1184);
 template <int P>
 __global__ void packw(const C *codes, const C *index,
-                      const unsigned short *scales, Tile<P> *dest, int K) {
+                      const unsigned short *scales, Tile<P> *dest, int K,
+                      int dest_tiles) {
   constexpr int D = 2;
   int wt = blockIdx.x * 4 + threadIdx.x / 32, l = threadIdx.x & 31,
       G = K / (64 * D);
+  if (wt >= dest_tiles)
+    return;
   int n = (wt / G) * 16 + l / 4, h = wt % G;
   auto &w = dest[wt];
   U high = 0;
@@ -272,19 +279,28 @@ extern "C" int quantize(int bits, int rows, int k, int groups, int rounds,
          bits == 3 ? 32 : 16,
          rounds,
          margin != 0};
+  if ((bits != 3 && bits != 4) || rows <= 0 || (rows % 16) != 0 ||
+      k <= 0 || (k % 128) != 0 || groups <= 0 || (groups % 256) != 0 ||
+      ((long long)groups * 8) % ((long long)rows * k) != 0)
+    return cudaErrorInvalidValue;
+  const int solve_blocks = (groups - 1) / 128 + 1;
+  const int dest_tiles = groups / 256;
+  const int pack_blocks = (dest_tiles - 1) / 4 + 1;
   if (bits == 3)
-    solve<0, 8, 128><<<groups / 128, 128, 0, stream>>>(x);
+    solve<0, 8, 128><<<solve_blocks, 128, 0, stream>>>(x);
   else
-    solve<1, 8, 128><<<groups / 128, 128, 0, stream>>>(x);
+    solve<1, 8, 128><<<solve_blocks, 128, 0, stream>>>(x);
   int error = cudaGetLastError();
   if (error)
     return error;
   auto scales = reinterpret_cast<const unsigned short *>(sc);
   if (bits == 3)
-    packw<3><<<groups / 1024, 128, 0, stream>>>(codes, ids, scales,
-                                                static_cast<Tile<3> *>(dst), k);
+    packw<3><<<pack_blocks, 128, 0, stream>>>(codes, ids, scales,
+                                              static_cast<Tile<3> *>(dst), k,
+                                              dest_tiles);
   else
-    packw<4><<<groups / 1024, 128, 0, stream>>>(codes, ids, scales,
-                                                static_cast<Tile<4> *>(dst), k);
+    packw<4><<<pack_blocks, 128, 0, stream>>>(codes, ids, scales,
+                                              static_cast<Tile<4> *>(dst), k,
+                                              dest_tiles);
   return cudaGetLastError();
 }
