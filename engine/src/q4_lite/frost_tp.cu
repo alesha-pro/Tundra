@@ -62,8 +62,13 @@ template<class T> struct Buffer {
     T* ptr{};
     Buffer() = default;
     Buffer(const Buffer&)=delete;
-    ~Buffer() { if(ptr) cudaFree(ptr); }
-    void alloc(size_t count) { check(cudaMalloc(&ptr,count*sizeof(T)),"allocate TP buffer"); }
+    Buffer& operator=(const Buffer&)=delete;
+    void reset() noexcept { if(ptr) { cudaFree(ptr); ptr=nullptr; } }
+    ~Buffer() { reset(); }
+    void alloc(size_t count) {
+        if(ptr) throw std::runtime_error("TP buffer already allocated");
+        check(cudaMalloc(&ptr,count*sizeof(T)),"allocate TP buffer");
+    }
     void load(const void* data,size_t count) {
         alloc(count);
         check(cudaMemcpy(ptr,data,count*sizeof(T),cudaMemcpyHostToDevice),"load TP tensor");
@@ -283,6 +288,8 @@ struct Rank {
         {
             if(!router_top10_variant(logits,n,E,K,ids,prob,s,1))
                 throw std::runtime_error("TP top-8 routing failed");
+            if(n<1 || n*K>64)
+                throw std::invalid_argument("TP routed batch exceeds 64 entries");
             Routes* m=routes.ptr;
             route<<<1,n*K,0,s>>>(ids,w.ptr.ptr,m,n*K);
             check(cudaGetLastError(),"TP route");
@@ -445,6 +452,13 @@ void load_rank(int id,int device,const strata::GgufModel& model,Rank& rank,Exper
 #include "frost_prompt_tp.cuh"
 
 struct Native final : Parallel, Recurrent {
+    // Declared first so its destructor runs AFTER all device-owning members
+    // (ctx[0..1], prompt_peer, kv, scale, pages, ranks, second) unwind.
+    struct TeardownRestore {
+        int prev=-1;
+        void save() noexcept { (void)cudaGetDevice(&prev); }
+        ~TeardownRestore() { if(prev>=0) (void)cudaSetDevice(prev); }
+    } teardown_restore;
     const int begin,end;
     int devices[2];
     const int capacity;
@@ -463,6 +477,8 @@ struct Native final : Parallel, Recurrent {
     Native(const std::string& path,ExpertCache& first,int64_t context,int rows,int lb,int le,int root)
         : begin(lb),end(le),devices{root,root+1},capacity(std::max(2048,rows)) {
         if(capacity>8192) throw std::invalid_argument("TP prompt tile exceeds 8192");
+        if(context<=0 || lb<0 || lb>=le || le>Layers || ((le-lb)%4)!=0)
+            throw std::invalid_argument("invalid TP context or layer range");
         Restore restore;
         auto model=strata::GgufModel::open(path);
         if(first.slots()!=(end-begin)*E) throw std::runtime_error("TP2 requires all experts resident");
@@ -491,6 +507,7 @@ struct Native final : Parallel, Recurrent {
             shape.page_size=4;
             cells=(size_t(context)+3)/4*4;
             check(cudaSetDevice(devices[1]),"KV rank");
+            ctx[1].device=devices[1];
             if(!begin) {
                 size_t idx=0;
                 auto* table=model.find("token_embd.weight",&idx);
@@ -541,19 +558,28 @@ struct Native final : Parallel, Recurrent {
         }
     }
     ~Native() {
-        Restore restore;
+        teardown_restore.save();
         cudaSetDevice(devices[1]);
         if(peer.stream) cudaStreamSynchronize(peer.stream);
         for(auto& row:exec) for(auto g:row) if(g) cudaGraphExecDestroy(g);
         if(pending) cudaGraphDestroy(pending);
         if(peer_window_done) cudaEventDestroy(peer_window_done);
-        if(ready) cudaEventDestroy(ready);
+        kv.reset();
+        scale.reset();
+        pages.reset();
         ranks[1].reset();
         second.reset();
         cudaSetDevice(devices[0]);
+        if(ready) cudaEventDestroy(ready);
+        diverged.reset();
+        times.reset();
         ranks[0].reset();
         if(first_recurrent==this) { first_recurrent=nullptr; first_stage=nullptr; }
         if(recurrent==this) { recurrent=nullptr; active=nullptr; }
+        // Leave devices[1] active so prompt_peer (including pp::Gemm) and
+        // ctx[1] destruct on devices[1]; ~Local() switches ctx[0] to
+        // devices[0], and teardown_restore restores the caller's device last.
+        cudaSetDevice(devices[1]);
     }
     void stage(const void* src,void* dest,size_t bytes,cudaStream_t* s) {
         if (bus) bus->transfer(0,src,1,dest,bytes,s);
@@ -577,9 +603,11 @@ struct Native final : Parallel, Recurrent {
         int c=x.channels;
         int words=x.stride();
         restore_local<<<dim3((words+255)/256,x.gdns),256,0,s[0]>>>(checkpoint,stride,ctx[0].memory.ptr,c,0);
+        check(cudaGetLastError(),"TP restore local 0");
         auto* tmp=ranks[0]->parts.ptr;
         for(int i=0;i<x.gdns;++i) {
             restore_local<<<(words+255)/256,256,0,s[0]>>>(checkpoint+i*stride,stride,tmp,c,1);
+            check(cudaGetLastError(),"TP restore local 1");
             stage(tmp,x.memory.ptr+i*words,words*4,s);
         }
         if(!begin) stage(session->ple.hist,x.hist.ptr,HS*4,s);
@@ -611,6 +639,8 @@ struct Native final : Parallel, Recurrent {
         // Outside capture the caller may be requesting logits for a prefix
         // without a verifier window. There is no replica input in that case.
         if(!peer_head) return false;
+        if(n<1 || n>8 || vocab!=248320)
+            throw std::invalid_argument("unsupported TP full_head geometry");
         Restore restore;
         cudaStream_t s[]={static_cast<cudaStream_t>(stream),peer.stream};
         fork(s[0]);
