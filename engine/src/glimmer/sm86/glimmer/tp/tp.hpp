@@ -39,4 +39,6 @@ cudaError_t sum16(Rank,const float*,float*,int n,Algorithm,int blocks,int thread
 void amax(Rank,const float*,float*,cudaStream_t,int rows=16);
 // Inputs are sorted by descending score then ascending global ID.
 void merge(Rank,const Candidate*,Candidate*,bool draft,cudaStream_t);
+// CUDA-Graph-safe small all-gather (<= 8 KiB/rank, 16-byte aligned, disjoint src/dst).
+cudaError_t all_gather_small(Rank,const void*,void*,size_t bytes,cudaStream_t);
 }

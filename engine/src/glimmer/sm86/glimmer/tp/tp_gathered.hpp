@@ -131,10 +131,12 @@ cudaError_t compute_gate_sigmoid(const __nv_bfloat16* gate, __nv_bfloat16* out,
 cudaError_t exchange_attn_tp3(RankLink link, const __nv_bfloat16* local_part,
                               __nv_bfloat16* full_out, int rows, cudaStream_t st);
 
-// Exact candidate and FP64 Gumbel reduction across 2 or 3 ranks.
+// Exact candidate, FP64 Gumbel, and small-buffer (<= 8 KiB/rank) exchanges across 2 or 3 ranks.
 cudaError_t merge_candidates(RankLink link, const draft::Candidate* local_in,
                              draft::Candidate* out, int rows, bool draft16, cudaStream_t st);
 cudaError_t merge_gumbel(RankLink link, const GumbelItem* local_in,
                          draft::Candidate* out, int rows, cudaStream_t st);
+cudaError_t all_gather_small(RankLink link, const void* local_src,
+                             void* all_dst, size_t bytes, cudaStream_t st);
 
 } // namespace glimmer::tp_gathered

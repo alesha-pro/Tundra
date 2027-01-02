@@ -16,7 +16,7 @@ constexpr int kGatherCtas = 16;
 // Max shard per rank in one gather: 512 rows x 9984 BF16 = 10,223,616 bytes = 638,976 uint4s.
 constexpr size_t kMaxShardVecs = 655360; // 10 MiB in uint4s
 constexpr size_t kCtaSlotVecs = kMaxShardVecs / kGatherCtas; // 40,960 uint4s per CTA
-constexpr size_t kSmallSlotVecs = 256; // 4 KiB per rank for candidate / Gumbel fanout
+constexpr size_t kSmallSlotVecs = 512; // 8 KiB per rank for candidate / Gumbel / top-64 fanout
 // Bank layout for peer push: [ng=4][kGatherCtas][kCtaSlotVecs] + [4][kSmallSlotVecs]
 // Bank layout for host slot: [kGatherCtas][kCtaSlotVecs] + [kSmallSlotVecs]
 constexpr size_t kPeerBankVecs = 4 * kMaxShardVecs + 4 * kSmallSlotVecs;
@@ -558,6 +558,59 @@ __global__ void merge_gumbel_kernel(RankLink l, const GumbelItem* src,
     }
 }
 
+__global__ void all_gather_small_kernel(RankLink l, const uint4* src,
+                                        uint4* dst, int words) {
+    __shared__ unsigned epoch;
+    __shared__ unsigned bad;
+
+    const int r = l.id;
+    const int ng = l.size;
+    const int t = int(threadIdx.x);
+
+    if (t == 0) {
+        epoch = ++l.counter->fan;
+        bad = atomicAdd(&l.counter->fault, 0u);
+    }
+    __syncthreads();
+    if (bad) return;
+
+    const size_t peer_base = size_t(epoch & 1u) * kPeerBankVecs + 4 * kMaxShardVecs + size_t(r) * kSmallSlotVecs;
+    const size_t host_base = size_t(epoch & 1u) * kHostBankVecs + kMaxShardVecs;
+    for (int i = t; i < words; i += int(blockDim.x)) {
+        const uint4 v = src[i];
+        dst[size_t(r) * size_t(words) + size_t(i)] = v;
+        if (l.peer) {
+            for (int p = 0; p < ng; ++p) {
+                if (p != r) rank_data(l, p)[peer_base + size_t(i)] = v;
+            }
+        } else {
+            rank_data(l, r)[host_base + size_t(i)] = v;
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    if (t < ng && t != r) {
+        sys_signal(&rank_bell(l, t)->fan[r].ready, epoch);
+        if (!sys_await(&rank_bell(l, r)->fan[t].ready, epoch, l.counter, l.timeout_cycles)) {
+            atomicExch(&bad, 1u);
+        }
+    }
+    __syncthreads();
+    if (bad) return;
+
+    uint4* my_data = rank_data(l, r);
+    for (int p = 0; p < ng; ++p) {
+        if (p == r) continue;
+        const uint4* peer_src = l.peer
+            ? (my_data + size_t(epoch & 1u) * kPeerBankVecs + 4 * kMaxShardVecs + size_t(p) * kSmallSlotVecs)
+            : (rank_data(l, p) + host_base);
+        for (int i = t; i < words; i += int(blockDim.x)) {
+            dst[size_t(p) * size_t(words) + size_t(i)] = peer_src[i];
+        }
+    }
+}
+
 } // namespace
 
 bool Group::init(const std::vector<int>& devices, bool allow_p2p) {
@@ -771,6 +824,19 @@ cudaError_t merge_gumbel(RankLink link, const GumbelItem* local_in,
         return cudaErrorInvalidValue;
     }
     merge_gumbel_kernel<<<1, 32, 0, st>>>(link, local_in, out, rows);
+    return cudaGetLastError();
+}
+
+cudaError_t all_gather_small(RankLink link, const void* local_src,
+                             void* all_dst, size_t bytes, cudaStream_t st) {
+    if ((link.size != 2 && link.size != 3) || bytes == 0 || (bytes & 15u) != 0u ||
+        bytes > kSmallSlotVecs * sizeof(uint4) || !local_src || !all_dst || local_src == all_dst ||
+        ((uintptr_t(local_src) | uintptr_t(all_dst)) & 15u) != 0u) {
+        return cudaErrorInvalidValue;
+    }
+    const int words = int(bytes / sizeof(uint4));
+    all_gather_small_kernel<<<1, 256, 0, st>>>(
+        link, reinterpret_cast<const uint4*>(local_src), reinterpret_cast<uint4*>(all_dst), words);
     return cudaGetLastError();
 }
 

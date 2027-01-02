@@ -10,7 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 namespace glimmer::comm {
-constexpr int capacity=128*6656, vecs=capacity/4, small=120;
+constexpr int capacity=128*6656, vecs=capacity/4, small=512;
 constexpr int bank_size=4*vecs+4*small;
 constexpr int panel=16*6656/8,aux=6*panel;
 struct alignas(128) Bell {unsigned ready;};
@@ -531,5 +531,40 @@ void amax(Rank l,const float* x,float* y,cudaStream_t st,int rows){
 void merge(Rank l,const Candidate* x,Candidate* y,bool draft,cudaStream_t st){
     if(draft)fanout<15,16><<<1,128,0,st>>>(l,(const uint4*)x,(uint4*)y);
     else fanout<16,1><<<1,32,0,st>>>(l,(const uint4*)x,(uint4*)y);
+}
+__global__ void fanout_all_gather(const __grid_constant__ Rank l,const uint4* src,uint4* dst,int words){
+    __shared__ unsigned epoch,bad;
+    int r=l.id,t=int(threadIdx.x);
+    if(!t){
+        bad=atomicAdd(&l.counter->fault,0u);
+        epoch=++l.counter->fan;
+    }
+    __syncthreads();if(bad)return;
+    int base=(epoch&1)*bank_size+4*vecs;
+    for(int i=t;i<words;i+=int(blockDim.x)){
+        uint4 v=src[i];
+        dst[size_t(r)*size_t(words)+size_t(i)]=v;
+        for(int p=0;p<l.size;p++)if(p!=r)l.data[p][base+r*small+i]=v;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if(t<l.size&&t!=r){
+        signal(&l.bell[t]->fan[r].ready,epoch);
+        if(!await(&l.bell[r]->fan[t].ready,epoch,l.counter))atomicExch(&bad,1u);
+    }
+    __syncthreads();if(bad)return;
+    for(int p=0;p<l.size;p++){
+        if(p==r)continue;
+        for(int i=t;i<words;i+=int(blockDim.x))
+            dst[size_t(p)*size_t(words)+size_t(i)]=l.data[r][base+p*small+i];
+    }
+}
+cudaError_t all_gather_small(Rank l,const void* src,void* dst,size_t bytes,cudaStream_t st){
+    if((l.size!=2&&l.size!=4)||bytes==0||(bytes&15u)!=0u||bytes>size_t(small)*sizeof(uint4)||
+       !src||!dst||src==dst||((uintptr_t(src)|uintptr_t(dst))&15u)!=0u)
+        return cudaErrorInvalidValue;
+    fanout_all_gather<<<1,256,0,st>>>(l,reinterpret_cast<const uint4*>(src),
+                                      reinterpret_cast<uint4*>(dst),int(bytes/sizeof(uint4)));
+    return cudaGetLastError();
 }
 }
