@@ -42,6 +42,26 @@ for the fastest prompt processing. Both modes use GSQ-RCO IQ3_XXS.
 Medians of four runs at 300 W. Decode used 36 input and 256 output
 tokens. The separate prefill test used 2048 input tokens.
 
+### RTX 3060 12 GB
+
+Tundra v0.3.2 with GSQ-RCO IQ3_XXS (`trunk40.gguf`, SHA-256 prefix
+`9d64929a3823`) on a physical 12 GB card. Each rate is the median of six
+requests in tokens/s, from two `bench run` standard-v1 passes per mode.
+
+| Draft | Prefill 4K | Prefill 16K | Decode, short | Decode, 4K | Decode, 16K |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DFlash-2 Q4_0 | 2170 | 2435 | 132.5 | 137.3 | 128.1 |
+| Off | 2180 | 2434 | 85.4 | 84.0 | 83.3 |
+
+Decode ranged from 117 to 155 with DFlash-2 and from 83 to 86 without it.
+The prompts had 48, 4,064 and 16,358 input tokens. Each answer stopped at 512
+output tokens, with thinking on and temperature 1.0.
+
+The 32K window used INT8 KV, automatic expert caching in VRAM and direct NVMe
+reads for the n-gram table. VRAM peaked at 10,315 MiB, sampled every 2 seconds.
+The Windows 11 host has a Ryzen 5 8600G, 32 GB DDR5-4800 and driver 621.47.
+The card ran at 170 W on PCIe 4.0 x8.
+
 ## Qwen3.8-Flash-Next
 
 **Two cards** deliver 96% of the four-card code rate. Three nearly
