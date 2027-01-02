@@ -44,7 +44,7 @@ static_assert(sizeof(HipGgufExpertHeader) == 32, "HipGgufExpertHeader must be 32
 
 __host__ __device__ inline bool gguf_type_has_hip_kernel(uint32_t t) noexcept {
     switch (t) {
-        case 0: case 1: case 2: case 8:
+        case 0: case 1: case 2: case 6: case 8:
         case 10: case 11: case 12: case 13: case 14:
         case 18: case 20: case 23: case 30: case 39:
         case 16: case 17: case 19: case 21: case 22: case 42:   // GSQ-RCO types (ink_hip_iq_codecs.hip.h)
@@ -59,6 +59,7 @@ __host__ __device__ inline size_t hip_gguf_row_bytes(uint32_t t, int K) noexcept
         case 12: return static_cast<size_t>(K >> 8) * 144u;
         case 13: return static_cast<size_t>(K >> 8) * 176u;
         case 14: return static_cast<size_t>(K >> 8) * 210u;
+        case 6:  return static_cast<size_t>(K >> 5) * 22u;
         case 8:  return static_cast<size_t>(K >> 5) * 34u;
         case 23: return static_cast<size_t>(K >> 8) * 136u;
         case 18: return static_cast<size_t>(K >> 8) * 98u;
@@ -199,6 +200,17 @@ __device__ __forceinline__ uint4 hip_gguf_decode_8_f16(uint32_t t, const uint8_t
             const int q = static_cast<int>(((static_cast<uint32_t>(qlh[k]) >> qsh) & 15u) |
                                            (((static_cast<uint32_t>(qhh[k]) >> hsh) & 3u) << 4)) - 32;
             w[k] = dl * static_cast<float>(q);
+        }
+    } else if (t == 6u) {  // Q5_0: 32 elements = 22 B (fp16 d, 4 high-bit bytes, 16 packed low nibbles)
+        const int b = col >> 5, in32 = col & 31;
+        const uint8_t* blk = row + static_cast<size_t>(b) * 22u;
+        const float d = ld_fp16_as_f32(blk) * ext_scale;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const unsigned j = static_cast<unsigned>(in32 + k);
+            const unsigned lo = (blk[6 + (j & 15)] >> (j >= 16 ? 4u : 0u)) & 15u;
+            const unsigned hi = (blk[2 + (j >> 3)] >> (j & 7)) & 1u;
+            w[k] = static_cast<float>(static_cast<int>(lo | (hi << 4)) - 16) * d;
         }
     } else if (t == 8u) {  // Q8_0: 32 elems = 34 B
         const int b = col >> 5, in32 = col & 31;
