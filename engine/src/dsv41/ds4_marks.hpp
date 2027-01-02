@@ -136,4 +136,11 @@ inline int mark_victim(const std::vector<MarkUse>& v) {
     return -1;
 }
 
+// Choose the shared prefix restore point: an explicit pin=N always wins over an
+// inferred shared=N (preserving the >= 256 pin floor).
+inline int64_t resolve_shared(int64_t pin, int64_t shared) {
+    if (pin > 0) return pin >= 256 ? pin : -1;
+    return shared >= 0 ? shared : -1;
+}
+
 }  // namespace strata::ds4

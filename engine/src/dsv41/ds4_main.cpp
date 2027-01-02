@@ -1331,7 +1331,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     said_off = true;
                 }
             }
-            const long long shared = r.shared >= 0 ? r.shared : (r.pin >= 256 ? r.pin : -1);
+            const long long shared = strata::ds4::resolve_shared(r.pin, r.shared);
             if (!asked.empty() || shared >= 0) {
                 std::vector<std::pair<int64_t, int64_t>> spans;
                 for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});

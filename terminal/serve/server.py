@@ -2194,7 +2194,7 @@ class StrataEngine:
         return ""
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False, dsv41: bool = False) -> str:
         # Only emit the opt-out. Never override a process-wide disable with a
         # request default, or send unfamiliar keys to split and Ling engines.
         skip_cache = not split and not ling32 and sampling.get("cache_prompt", True) in (False, 0)
@@ -2382,6 +2382,11 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        if dsv41 and not split:
+            keys += dsv41_kind.restore_keys(
+                sampling.get("_dsv41_restore"),
+                has_pin=dsv41_kind.has_explicit_pin(sampling),
+            )
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)
@@ -4306,14 +4311,16 @@ class StrataEngine:
                 self._dsv41_next_rid = rid
             rid_map = self._dsv41_rids
             rid_map[rid] = slot
-            dsv_sampling = sampling or {}
+            dsv_sampling = dsv41_kind.with_restore_points(
+                ids, sampling, getattr(self, "_dsv41_special_ids", None)
+            )
             dsv_lora_key = effective_lora_key(dsv_sampling)
             if dsv_lora_key is not None:
                 prev_dsv = getattr(self, "_last_dsv41_lora_key", None)
                 if prev_dsv is not None and prev_dsv != dsv_lora_key and not dsv_sampling.get(LORA_EXPLICIT_KEY):
                     dsv_sampling = {**dsv_sampling, LORA_FORCE_SEND_KEY: True}
                 self._last_dsv41_lora_key = dsv_lora_key
-            line = f"{int(max_new)}{self.sampling_keys(dsv_sampling, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} rid={rid}"
+            line = f"{int(max_new)}{self.sampling_keys(dsv_sampling, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))} rid={rid}"
             if embeddings:
                 head = f"GENI {line} {embeddings}"
             else:
@@ -4516,6 +4523,10 @@ class StrataEngine:
         if hold_use > 0 and born != expected_use_gen:
             solo_sampling = {k: v for k, v in solo_sampling.items() if k != HOLD_USE_KEY}
             hold_use = 0
+        if getattr(self, "dsv41_engine", False):
+            solo_sampling = dsv41_kind.with_restore_points(
+                ids, solo_sampling, getattr(self, "_dsv41_special_ids", None)
+            )
         solo_lora_key = effective_lora_key(solo_sampling)
         if solo_lora_key is not None:
             prev_solo = getattr(self, "_last_solo_lora_key", None)
@@ -4541,7 +4552,8 @@ class StrataEngine:
                                    ling32=getattr(self, 'ling32_engine', False),
                                    nemochonk=getattr(self, 'nemochonk_engine', False),
                                    muse=getattr(self, 'muse_engine', False),
-                                   split=getattr(self, 'split_engine', False))
+                                   split=getattr(self, 'split_engine', False),
+                                   dsv41=getattr(self, 'dsv41_engine', False))
         head = f"GENI {int(max_new)}{skeys} {embeddings}" if embeddings else f"GEN {int(max_new)}{skeys}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
@@ -6787,6 +6799,7 @@ class Service:
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(tokenizer)
             if isinstance(engine, StrataEngine):
                 engine._model_eos_ids = self.stop_ids.copy()
+                engine._dsv41_special_ids = dsv41_kind.special_ids(tokenizer)
         if self.hy4:
             self.stop_ids |= hy4_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + hy4_kind.literal_tags(tokenizer))
@@ -6843,6 +6856,8 @@ class Service:
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
+            if isinstance(self.engine, StrataEngine):
+                self.engine._dsv41_special_ids = dsv41_kind.special_ids(self.tok)
         if family == "nemochonk":
             self.think_end = nemochonk_dialect.THINK_CLOSE
         import serve.frontend as _frontend
