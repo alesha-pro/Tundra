@@ -182,10 +182,16 @@ Probe probe(int ranks, const int* devices, TransportConfig config) {
         ++result.peer_calls;
         if (cudaDeviceCanAccessPeer(&can,a,b) != cudaSuccess || !can) return false;
         check(cudaSetDevice(a),"probe source");
-        ++result.peer_calls;
-        const auto rc = cudaDeviceEnablePeerAccess(b,0);
-        if (rc == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-        else if (rc != cudaSuccess) return false;
+        // Multiple stage groups may share a peer mapping. As in
+        // connect_devices, skip a redundant enable but still test the link.
+        cudaPointerAttributes peer{};
+        if (cudaPointerGetAttributes(&peer,tmp[j].ptr) != cudaSuccess) return false;
+        if (!peer.devicePointer) {
+            ++result.peer_calls;
+            const auto rc = cudaDeviceEnablePeerAccess(b,0);
+            if (rc == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            else if (rc != cudaSuccess) return false;
+        }
         const Word magic = 0x69e8f20a44bb0000ULL | (i << 8) | j;
         for (int k=0;k<256;++k) host[k]=magic^k;
         check(cudaMemcpy(tmp[i].ptr,host,sizeof(host),cudaMemcpyHostToDevice),"seed");
