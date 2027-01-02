@@ -22670,7 +22670,9 @@ int main(int argc, char** argv) {
                 M.engine("engine", stages.empty() ? "native-single-gpu" : "native-layer-split");
                 M.engine("stages", std::to_string(stages.size() + 1));
                 M.engine("kv_format", o.kv);
-                M.engine("drafter", !o.mtp.empty() ? "mtp" : "none-or-lookup");
+                // Report the initialized serve policy after DFlash2 setup and any fallback to MTP.
+                M.engine("drafter", use_df2 ? (o.draft_auto ? "auto" : "dflash2")
+                                            : (!o.mtp.empty() ? "mtp" : "none-or-lookup"));
                 M.engine("spec_window", std::to_string(o.spec));
                 M.engine("pipeline_windows", std::to_string(o.pipeline_windows));
                 M.engine("ple_io", o.ple_io);
